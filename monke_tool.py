@@ -460,51 +460,22 @@ def auto_setup(config: Config):
     console.print()
     
     try:
-        # Find Roblox apps by their LocalStorage file - only Roblox packages
-        # have /data/data/<pkg>/files/appData/LocalStorage/appStorage.json.
-        # dumpsys/pm can't detect renamed clones without root, so we glob
-        # the storage path directly via su instead.
-        result = subprocess.run(
-            f"{shell_prefix()} 'ls /data/data/*/files/appData/LocalStorage/appStorage.json 2>/dev/null'",
-            shell=True,
-            text=True,
-            timeout=30,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE
-        )
-
-        if result.returncode != 0:
-            logger.error(f"Error listing packages: {result.stderr}")
-            show_message(f"Error: {result.stderr}", "red")
-            return
-
-        packages = []
-        for line in result.stdout.splitlines():
-            parts = line.strip().split("/")
-            # Expected: /data/data/<package>/files/appData/LocalStorage/appStorage.json
-            if len(parts) >= 4 and parts[1] == "data" and parts[2] == "data":
-                packages.append(parts[3])
-        if not packages:
+        # Find Roblox apps by their LocalStorage file. Scan both the owner
+        # profile and other Android profiles so renamed clones (e.g. free.nokaA)
+        # installed under /data/user/<uid> are found too.
+        found = discover_roblox_packages()
+        if not found:
             show_message("No Roblox packages found", "yellow")
             return
-        
-        # Extract package names (may be com.roblox.* or renamed clones like free.nokaA)
         clients = []
         clear_screen()
         banner()
         console.print()
         print_centered("Found Packages:", "bold green")
         console.print()
-        for line in packages:
-            package = line.strip()
-            if not package:
-                continue
-            client_name = package
-            json_path = f"/data/data/{package}/files/appData/LocalStorage/appStorage.json"
-            clients.append((client_name, json_path))
-            print_centered(f"📦 {client_name}", "cyan")
-
+        for package, json_path in found.items():
+            clients.append((package, json_path))
+            print_centered(f"📦 {package}", "cyan")
         pause()
         
         
@@ -595,7 +566,7 @@ def auto_setup(config: Config):
                     server = ""
                     print_centered("Skipping server configuration", "yellow")
                     console.print()
-                    time.sleep(1)
+                    pause()
                 
                 # Add user
                 new_user = User(
@@ -1259,32 +1230,43 @@ def execute_command(command: str, description: str) -> bool:
         logger.error(f"Error executing {description}: {e}")
         return False
 
-_roblox_packages_cache: Optional[Set[str]] = None
+_roblox_packages_cache: Optional[Dict[str, str]] = None
 
 
-def discover_roblox_packages() -> Set[str]:
-    """Find every installed Roblox client via its LocalStorage marker (cached)."""
+def discover_roblox_packages() -> Dict[str, str]:
+    """Map every installed Roblox package to its appStorage.json path (cached).
+
+    Scans both the owner profile (/data/data) and other Android profiles
+    (/data/user/<uid>), which is where clones like free.nokaA often live.
+    """
     global _roblox_packages_cache
     if _roblox_packages_cache is not None:
-        return set(_roblox_packages_cache)
+        return dict(_roblox_packages_cache)
 
-    packages: Set[str] = set()
+    found: Dict[str, str] = {}
     try:
         result = subprocess.run(
-            f"{shell_prefix()} 'ls /data/data/*/files/appData/LocalStorage/appStorage.json 2>/dev/null'",
+            f"{shell_prefix()} 'ls /data/data/*/files/appData/LocalStorage/appStorage.json /data/user/*/*/files/appData/LocalStorage/appStorage.json 2>/dev/null'",
             shell=True, text=True, timeout=30,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
         for line in result.stdout.splitlines():
-            parts = line.strip().split("/")
-            # /data/data/<package>/files/appData/LocalStorage/appStorage.json
+            path = line.strip()
+            parts = path.split("/")
+            package = ""
             if len(parts) >= 4 and parts[1] == "data" and parts[2] == "data":
-                packages.add(parts[3])
+                # /data/data/<package>/files/...
+                package = parts[3]
+            elif len(parts) >= 5 and parts[1] == "data" and parts[2] == "user":
+                # /data/user/<uid>/<package>/files/...
+                package = parts[4]
+            if package:
+                found.setdefault(package, path)
     except Exception as e:
         logger.error(f"Roblox package discovery failed: {e}")
 
-    _roblox_packages_cache = packages
-    return set(packages)
+    _roblox_packages_cache = found
+    return dict(found)
 
 
 def kill_package(package: str) -> bool:
@@ -1300,7 +1282,7 @@ def kill_package(package: str) -> bool:
 def kill_all_roblox(config: Config = None, exclude: Set[str] = None) -> Set[str]:
     """Force-kill every Roblox package except ones already launched this session."""
     exclude = exclude or set()
-    packages = discover_roblox_packages()
+    packages = set(discover_roblox_packages())
     if config:
         for user in config.users:
             package = resolve_package(user.client_name)
