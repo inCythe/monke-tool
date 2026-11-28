@@ -210,6 +210,10 @@ def show_message(message: str, style: str = "yellow", duration: int = 2):
     if duration:
         time.sleep(duration)
 
+def pause(seconds: int = 2) -> None:
+    """Hold the current output on screen without showing any prompt."""
+    time.sleep(seconds)
+
 def _exit_on_eof():
     """Exit gracefully when stdin is closed (e.g. piped installer)."""
     print_centered("Input closed - run the script directly in a terminal", "red")
@@ -500,6 +504,8 @@ def auto_setup(config: Config):
             json_path = f"/data/data/{package}/files/appData/LocalStorage/appStorage.json"
             clients.append((client_name, json_path))
             print_centered(f"📦 {client_name}", "cyan")
+
+        pause()
         
         
         # Separate existing and new clients
@@ -522,6 +528,7 @@ def auto_setup(config: Config):
             for client in existing:
                 print_centered(f"• {client}", "cyan")
             console.print()
+        pause()
         
         if not new_clients:
             show_message("No new clients to add", "yellow")
@@ -553,6 +560,7 @@ def auto_setup(config: Config):
                     print_centered(f"Failed to read storage file for {client_name}", "red")
                     print_centered(f"Error: {stderr}", "dim")
                     console.print()
+                    pause()
                     continue
                 
                 data = json.loads(result.stdout)
@@ -562,6 +570,7 @@ def auto_setup(config: Config):
                 if not user_id or user_id == "-1":
                     print_centered(f"No user logged in for {client_name}", "yellow")
                     console.print()
+                    pause()
                     continue
                 
                 console.print()
@@ -579,6 +588,7 @@ def auto_setup(config: Config):
                 if not validate_server_input(server):
                     print_centered("Invalid server format", "red")
                     console.print()
+                    pause()
                     continue
                 
                 if server.lower() == "none":
@@ -602,19 +612,23 @@ def auto_setup(config: Config):
                 banner()
                 console.print()
                 print_centered(f"✓ Added {username} successfully!", "green")
+                pause()
                 
             except json.JSONDecodeError:
                 logger.error(f"Invalid JSON for {client_name}")
                 print_centered(f"Invalid storage data for {client_name}", "red")
                 console.print()
+                pause()
             except subprocess.TimeoutExpired:
                 logger.error(f"Timeout reading {client_name}")
                 print_centered(f"Timeout reading {client_name}", "red")
                 console.print()
+                pause()
             except Exception as e:
                 logger.error(f"Error processing {client_name}: {e}")
                 print_centered(f"Error: {e}", "red")
                 console.print()
+                pause()
         
         if added:
             if save_config(config):
@@ -1795,18 +1809,13 @@ def main_menu():
             configuration_menu(config)
             save_config(config)
         elif choice == "7" or choice.lower() == "exit":
-            clear_screen()
-            banner()
-            console.print()
-            print_centered("Exit Monke Tool?", "bold yellow")
-            console.print()
-            
             logger.info("Program terminated by user")
             clear_screen()
             banner()
             console.print()
             print_centered(f"Uptime: {get_uptime()} | Goodbye! 👋", "bold green")
             console.print()
+            pause()
             sys.exit(0)
         else:
             show_message("Invalid option", "red")
@@ -1829,6 +1838,7 @@ def main():
         console.print()
         print_centered(f"Uptime: {get_uptime()} | Goodbye! 👋", "bold yellow")
         console.print()
+        pause()
         sys.exit(0)
     except Exception as e:
         logger.exception(f"Fatal error: {e}")
@@ -1837,6 +1847,7 @@ def main():
         console.print()
         print_centered(f"Fatal error: {e}", "bold red")
         console.print()
+        pause()
         sys.exit(1)
 
 if __name__ == "__main__":
