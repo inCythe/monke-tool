@@ -165,6 +165,7 @@ user_failures: Dict[str, int] = {}
 _status_lock = threading.Lock()
 _monitoring_active = True
 _stop_event = threading.Event()  # Avoids busy-wait polling loops
+_launched_packages: Set[str] = set()  # Clients already launched this session
 _start_time = time.time()  # Track program start time for uptime
 _last_webhook_time = 0  # Track last webhook send time
 
@@ -215,14 +216,8 @@ def _exit_on_eof():
     sys.exit(0)
 
 def wait_for_input(message: str = "Press Enter to continue..."):
-    """Wait for user input with centered prompt."""
-    console.print()
-    print_centered(message, "dim")
-    console.print()
-    try:
-        input()
-    except EOFError:
-        _exit_on_eof()
+    """No-op: confirmation pauses are disabled."""
+    return
 
 def centered_prompt(message: str, default: str = None, password: bool = False) -> str:
     """Show a centered prompt and return user input."""
@@ -245,20 +240,8 @@ def centered_prompt(message: str, default: str = None, password: bool = False) -
         _exit_on_eof()
 
 def centered_confirm(message: str, default: str = "n") -> bool:
-    """Show a centered confirmation prompt."""
-    console.print()
-    print_centered(message, "bold yellow")
-    print_centered("y/n", "bold cyan")
-    console.print()
-
-    width = console.width
-    padding = " " * (width // 3)
-
-    try:
-        response = Prompt.ask(padding, choices=["y", "n", "Y", "N"], default=default)
-    except EOFError:
-        _exit_on_eof()
-    return response.lower() == "y"
+    """No-op confirmation: always proceed without asking."""
+    return True
 
 def get_uptime() -> str:
     """Get formatted uptime string showing hours and minutes."""
@@ -832,9 +815,6 @@ def edit_user(config: Config):
     banner()
     console.print()
     print_centered(f"Editing: {user.username}", "bold cyan")
-    print_centered("Press Enter to keep current value", "dim")
-    console.print()
-    
     # Edit identifier
     new_identifier = centered_prompt(
         "User ID/Username:",
@@ -1289,6 +1269,57 @@ def execute_command(command: str, description: str) -> bool:
         logger.error(f"Error executing {description}: {e}")
         return False
 
+_roblox_packages_cache: Optional[Set[str]] = None
+
+
+def discover_roblox_packages() -> Set[str]:
+    """Find every installed Roblox client via its LocalStorage marker (cached)."""
+    global _roblox_packages_cache
+    if _roblox_packages_cache is not None:
+        return set(_roblox_packages_cache)
+
+    packages: Set[str] = set()
+    try:
+        result = subprocess.run(
+            f"{shell_prefix()} 'ls /data/data/*/files/appData/LocalStorage/appStorage.json 2>/dev/null'",
+            shell=True, text=True, timeout=30,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        for line in result.stdout.splitlines():
+            parts = line.strip().split("/")
+            # /data/data/<package>/files/appData/LocalStorage/appStorage.json
+            if len(parts) >= 4 and parts[1] == "data" and parts[2] == "data":
+                packages.add(parts[3])
+    except Exception as e:
+        logger.error(f"Roblox package discovery failed: {e}")
+
+    _roblox_packages_cache = packages
+    return set(packages)
+
+
+def kill_package(package: str) -> bool:
+    """SIGKILL every PID of a package (TERM is not reliable for Roblox)."""
+    if not package:
+        return False
+    return execute_command(
+        f"{shell_prefix()} 'for p in $(pidof {package}); do kill -9 $p 2>/dev/null; done'",
+        f"force kill {package}"
+    )
+
+
+def kill_all_roblox(config: Config = None, exclude: Set[str] = None) -> Set[str]:
+    """Force-kill every Roblox package except ones already launched this session."""
+    exclude = exclude or set()
+    packages = discover_roblox_packages()
+    if config:
+        for user in config.users:
+            package = resolve_package(user.client_name)
+            if package:
+                packages.add(package)
+    for package in sorted(packages - exclude):
+        kill_package(package)
+    return packages
+
 def restart_roblox(client_name: str, user: User, users: List[User],
                    server: str, action: str, config: Config):
     """Force restart Roblox."""
@@ -1397,10 +1428,10 @@ def initial_launch(user: User, config: Config):
         update_user_status(config, user.user_id, "Initializing")
 
         package = resolve_package(user.client_name)
-        execute_command(
-            f"{shell_prefix()} 'kill $(pidof {package}) 2>/dev/null'",
-            f"kill {package}"
-        )
+        # Force-kill every Roblox client except ones launched earlier in this
+        # session, so stale/online clients can't survive and interfere.
+        kill_all_roblox(config, exclude=_launched_packages)
+        _launched_packages.add(package)
         time.sleep(2)
 
         update_user_status(config, user.user_id, "Launching")
@@ -1450,18 +1481,10 @@ def monitor_all_users(config: Config):
     
     show_message("Starting Monitoring", "bold blue", 1)
 
-    # Kill all configured Roblox clients first so monitoring starts clean
-    killed = set()
-    for user in config.users:
-        package = resolve_package(user.client_name)
-        if package and package not in killed:
-            killed.add(package)
-            execute_command(
-                f"{shell_prefix()} 'kill $(pidof {package}) 2>/dev/null'",
-                f"kill {package}"
-            )
-    if killed:
-        time.sleep(2)
+    # Force-kill every Roblox package on the device before starting
+    _launched_packages.clear()
+    kill_all_roblox(config)
+    time.sleep(2)
 
     # Initial launches
     for user in config.users:
