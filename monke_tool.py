@@ -215,10 +215,6 @@ def _exit_on_eof():
     print_centered("Input closed - run the script directly in a terminal", "red")
     sys.exit(0)
 
-def wait_for_input(message: str = "Press Enter to continue..."):
-    """No-op: confirmation pauses are disabled."""
-    return
-
 def centered_prompt(message: str, default: str = None, password: bool = False) -> str:
     """Show a centered prompt and return user input."""
     console.print()
@@ -238,10 +234,6 @@ def centered_prompt(message: str, default: str = None, password: bool = False) -
             return Prompt.ask(padding, default=default)
     except EOFError:
         _exit_on_eof()
-
-def centered_confirm(message: str, default: str = "n") -> bool:
-    """No-op confirmation: always proceed without asking."""
-    return True
 
 def get_uptime() -> str:
     """Get formatted uptime string showing hours and minutes."""
@@ -455,10 +447,6 @@ def auto_setup(config: Config):
     print_centered("⚠️  Make sure you're logged into Roblox instances before using this feature!", "bold yellow")
     console.print()
     
-    if not centered_confirm("Continue with auto setup?"):
-        show_message("Auto setup cancelled", "yellow")
-        return
-
     clear_screen()
     banner()
     console.print()
@@ -513,7 +501,6 @@ def auto_setup(config: Config):
             clients.append((client_name, json_path))
             print_centered(f"📦 {client_name}", "cyan")
         
-        wait_for_input()
         
         # Separate existing and new clients
         existing = []
@@ -535,7 +522,6 @@ def auto_setup(config: Config):
             for client in existing:
                 print_centered(f"• {client}", "cyan")
             console.print()
-            wait_for_input()
         
         if not new_clients:
             show_message("No new clients to add", "yellow")
@@ -567,7 +553,6 @@ def auto_setup(config: Config):
                     print_centered(f"Failed to read storage file for {client_name}", "red")
                     print_centered(f"Error: {stderr}", "dim")
                     console.print()
-                    wait_for_input()
                     continue
                 
                 data = json.loads(result.stdout)
@@ -577,7 +562,6 @@ def auto_setup(config: Config):
                 if not user_id or user_id == "-1":
                     print_centered(f"No user logged in for {client_name}", "yellow")
                     console.print()
-                    wait_for_input()
                     continue
                 
                 console.print()
@@ -595,7 +579,6 @@ def auto_setup(config: Config):
                 if not validate_server_input(server):
                     print_centered("Invalid server format", "red")
                     console.print()
-                    wait_for_input()
                     continue
                 
                 if server.lower() == "none":
@@ -619,23 +602,19 @@ def auto_setup(config: Config):
                 banner()
                 console.print()
                 print_centered(f"✓ Added {username} successfully!", "green")
-                wait_for_input()
                 
             except json.JSONDecodeError:
                 logger.error(f"Invalid JSON for {client_name}")
                 print_centered(f"Invalid storage data for {client_name}", "red")
                 console.print()
-                wait_for_input()
             except subprocess.TimeoutExpired:
                 logger.error(f"Timeout reading {client_name}")
                 print_centered(f"Timeout reading {client_name}", "red")
                 console.print()
-                wait_for_input()
             except Exception as e:
                 logger.error(f"Error processing {client_name}: {e}")
                 print_centered(f"Error: {e}", "red")
                 console.print()
-                wait_for_input()
         
         if added:
             if save_config(config):
@@ -766,14 +745,11 @@ def remove_user(config: Config):
     print_centered(f"Remove {user.username}?", "bold yellow")
     console.print()
     
-    if centered_confirm("Confirm removal?"):
-        config.users.pop(idx)
-        if save_config(config):
-            show_message(f"✓ Removed {user.username}", "green")
-        else:
-            show_message("Failed to save configuration", "red")
+    config.users.pop(idx)
+    if save_config(config):
+        show_message(f"✓ Removed {user.username}", "green")
     else:
-        show_message("Removal cancelled", "yellow")
+        show_message("Failed to save configuration", "red")
 
 def edit_user(config: Config):
     """Edit an existing user."""
@@ -1825,14 +1801,13 @@ def main_menu():
             print_centered("Exit Monke Tool?", "bold yellow")
             console.print()
             
-            if centered_confirm("Confirm exit?"):
-                logger.info("Program terminated by user")
-                clear_screen()
-                banner()
-                console.print()
-                print_centered(f"Uptime: {get_uptime()} | Goodbye! 👋", "bold green")
-                console.print()
-                sys.exit(0)
+            logger.info("Program terminated by user")
+            clear_screen()
+            banner()
+            console.print()
+            print_centered(f"Uptime: {get_uptime()} | Goodbye! 👋", "bold green")
+            console.print()
+            sys.exit(0)
         else:
             show_message("Invalid option", "red")
 
