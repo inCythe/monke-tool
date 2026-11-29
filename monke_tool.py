@@ -1285,39 +1285,35 @@ def app_storage_candidates(package: str, preferred: str = "") -> List[str]:
 
 
 def read_app_storage(package: str, preferred: str = "") -> Tuple[Optional[bytes], List[str]]:
-    """Read appStorage.json via a root-side copy, then read it unprivileged.
+    """Read appStorage.json in 256 KB chunks through the root shell.
 
-    The vu/xu root shim used on cloud phones truncates stdout above ~512 KB,
-    so `cat <big appStorage.json>` fails silently. Copying to /data/local/tmp
-    as root and reading that copy avoids the limit entirely.
+    The vu/xu root shim on cloud phones silently fails on stdout above ~512 KB,
+    so `cat <big appStorage.json>` returns nothing. Small dd chunks stay well
+    under that limit and work for any file size. No temp files are involved.
     """
     attempts: List[str] = []
-    tmp_path = f"/data/local/tmp/.monke_storage_{os.getpid()}.json"
-    try:
-        for path in app_storage_candidates(package, preferred):
-            try:
-                copied = subprocess.run(
-                    f"{shell_prefix()} 'cp \"{path}\" {tmp_path}'",
-                    shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    stdin=subprocess.PIPE, timeout=15
-                )
-            except Exception as e:
-                attempts.append(f"{path}: {e}")
-                continue
-            if copied.returncode == 0:
-                try:
-                    with open(tmp_path, "rb") as f:
-                        return f.read(), attempts
-                except OSError as e:
-                    attempts.append(f"{path}: read copy failed - {e}")
-                continue
-            err = copied.stderr.decode(errors="replace").strip() or "(no stderr)"
-            attempts.append(f"{path}: copy failed - {err}")
-    finally:
+    chunk_size = 256 * 1024
+    for path in app_storage_candidates(package, preferred):
         try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+            data = b""
+            block = 0
+            while True:
+                result = subprocess.run(
+                    f"{shell_prefix()} 'dd if=\"{path}\" bs={chunk_size} count=1 skip={block} 2>/dev/null'",
+                    shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    stdin=subprocess.PIPE, timeout=20
+                )
+                if result.returncode != 0:
+                    break
+                data += result.stdout
+                if len(result.stdout) < chunk_size:
+                    break
+                block += 1
+            if data:
+                return data, attempts
+            attempts.append(f"{path}: read returned no data")
+        except Exception as e:
+            attempts.append(f"{path}: {e}")
     return None, attempts
 
 
