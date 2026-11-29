@@ -15,7 +15,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 import requests
 from discord_webhook import DiscordEmbed, DiscordWebhook
@@ -515,26 +515,17 @@ def auto_setup(config: Config):
             console.print()
             
             try:
-                # Read appStorage.json with proper subprocess configuration
-                result = subprocess.run(
-                    f"{shell_prefix()} 'cat {json_path}'",
-                    shell=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    stdin=subprocess.PIPE,
-                    timeout=10
-                )
-                
-                if result.returncode != 0:
-                    logger.error(f"Failed to read {json_path}")
-                    stderr = result.stderr.decode().strip() if result.stderr else "Unknown error"
+                raw, attempts = read_app_storage(client_name, json_path)
+                if raw is None:
+                    logger.error(f"Failed to read storage for {client_name}: {attempts}")
                     print_centered(f"Failed to read storage file for {client_name}", "red")
-                    print_centered(f"Error: {stderr}", "dim")
+                    for line in attempts:
+                        print_centered(line, "dim")
                     console.print()
                     pause()
                     continue
-                
-                data = json.loads(result.stdout)
+
+                data = json.loads(raw)
                 username = data.get("Username")
                 user_id = data.get("UserId")
                 
@@ -1267,6 +1258,50 @@ def discover_roblox_packages() -> Dict[str, str]:
 
     _roblox_packages_cache = found
     return dict(found)
+
+
+def app_storage_candidates(package: str, preferred: str = "") -> List[str]:
+    """Every plausible appStorage.json path for a package, including profiles."""
+    candidates: List[str] = []
+    for path in (
+        preferred,
+        f"/data/data/{package}/files/appData/LocalStorage/appStorage.json",
+    ):
+        if path and path not in candidates:
+            candidates.append(path)
+    try:
+        result = subprocess.run(
+            f"{shell_prefix()} 'ls /data/user/*/{package}/files/appData/LocalStorage/appStorage.json 2>/dev/null'",
+            shell=True, text=True, timeout=10,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        for line in result.stdout.splitlines():
+            path = line.strip()
+            if path and path not in candidates:
+                candidates.append(path)
+    except Exception as e:
+        logger.debug(f"Profile storage lookup failed for {package}: {e}")
+    return candidates
+
+
+def read_app_storage(package: str, preferred: str = "") -> Tuple[Optional[bytes], List[str]]:
+    """Try each candidate path; return raw JSON and a log of failed attempts."""
+    attempts: List[str] = []
+    for path in app_storage_candidates(package, preferred):
+        try:
+            result = subprocess.run(
+                f"{shell_prefix()} 'cat \"{path}\"'",
+                shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                stdin=subprocess.PIPE, timeout=10
+            )
+        except Exception as e:
+            attempts.append(f"{path}: {e}")
+            continue
+        if result.returncode == 0:
+            return result.stdout, attempts
+        err = result.stderr.decode(errors="replace").strip() or "(no stderr)"
+        attempts.append(f"{path}: {err}")
+    return None, attempts
 
 
 def kill_package(package: str) -> bool:
