@@ -1285,22 +1285,39 @@ def app_storage_candidates(package: str, preferred: str = "") -> List[str]:
 
 
 def read_app_storage(package: str, preferred: str = "") -> Tuple[Optional[bytes], List[str]]:
-    """Try each candidate path; return raw JSON and a log of failed attempts."""
+    """Read appStorage.json via a root-side copy, then read it unprivileged.
+
+    The vu/xu root shim used on cloud phones truncates stdout above ~512 KB,
+    so `cat <big appStorage.json>` fails silently. Copying to /data/local/tmp
+    as root and reading that copy avoids the limit entirely.
+    """
     attempts: List[str] = []
-    for path in app_storage_candidates(package, preferred):
+    tmp_path = f"/data/local/tmp/.monke_storage_{os.getpid()}.json"
+    try:
+        for path in app_storage_candidates(package, preferred):
+            try:
+                copied = subprocess.run(
+                    f"{shell_prefix()} 'cp \"{path}\" {tmp_path}'",
+                    shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    stdin=subprocess.PIPE, timeout=15
+                )
+            except Exception as e:
+                attempts.append(f"{path}: {e}")
+                continue
+            if copied.returncode == 0:
+                try:
+                    with open(tmp_path, "rb") as f:
+                        return f.read(), attempts
+                except OSError as e:
+                    attempts.append(f"{path}: read copy failed - {e}")
+                continue
+            err = copied.stderr.decode(errors="replace").strip() or "(no stderr)"
+            attempts.append(f"{path}: copy failed - {err}")
+    finally:
         try:
-            result = subprocess.run(
-                f"{shell_prefix()} 'cat \"{path}\"'",
-                shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                stdin=subprocess.PIPE, timeout=10
-            )
-        except Exception as e:
-            attempts.append(f"{path}: {e}")
-            continue
-        if result.returncode == 0:
-            return result.stdout, attempts
-        err = result.stderr.decode(errors="replace").strip() or "(no stderr)"
-        attempts.append(f"{path}: {err}")
+            os.remove(tmp_path)
+        except OSError:
+            pass
     return None, attempts
 
 
