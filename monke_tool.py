@@ -474,6 +474,9 @@ def auto_setup(config: Config):
         if not found:
             show_message("No Roblox packages found", "yellow")
             return
+
+        # Auto Setup replaces the whole configured user list every run.
+        config.users.clear()
         clients = []
         clear_screen()
         banner()
@@ -486,35 +489,8 @@ def auto_setup(config: Config):
         pause()
         
         
-        # Separate existing and new clients
-        existing = []
-        new_clients = []
-        
-        for client_name, json_path in clients:
-            if any(resolve_package(u.client_name) == resolve_package(client_name)
-                   for u in config.users):
-                existing.append(client_name)
-            else:
-                new_clients.append((client_name, json_path))
-        
-        if existing:
-            clear_screen()
-            banner()
-            console.print()
-            print_centered("Already Configured", "bold yellow")
-            console.print()
-            for client in existing:
-                print_centered(f"• {client}", "cyan")
-            console.print()
-        pause()
-        
-        if not new_clients:
-            show_message("No new clients to add", "yellow")
-            return
-        
         # Process new clients one by one
-        added = []
-        for client_name, json_path in new_clients:
+        for client_name, json_path in clients:
             clear_screen()
             banner()
             console.print()
@@ -555,7 +531,6 @@ def auto_setup(config: Config):
                 )
                 new_user.update_user_info()
                 config.users.append(new_user)
-                added.append(new_user)
                 
                 clear_screen()
                 banner()
@@ -579,12 +554,10 @@ def auto_setup(config: Config):
                 console.print()
                 pause()
         
-        if added:
-            if save_config(config):
-                show_message(f"✓ Added {len(added)} user(s) successfully!", "green")
-            else:
-                show_message("Failed to save configuration", "red")
-        
+        if save_config(config):
+            show_message(f"✓ Saved {len(config.users)} user(s) - Auto Setup complete", "green")
+        else:
+            show_message("Failed to save configuration", "red")
     except subprocess.TimeoutExpired:
         show_message("Package listing timeout", "red")
     except Exception as e:
@@ -1785,7 +1758,7 @@ def display_config_menu(config: Config):
         f"[5] Webhook URL             [cyan]{'Set' if config.webhook_url else 'None'}[/cyan]",
         f"[6] Webhook Interval        [cyan]{config.webhook_interval}s[/cyan]",
         f"[7] Max Failures            [cyan]{config.max_failures}[/cyan]",
-        f"[8] Default Server         [cyan]{config.default_server or 'None'}[/cyan]",
+        f"[8] Default Server          [cyan]{config.default_server or 'None'}[/cyan]",
         "[9] Back to Main Menu"
     ]
     
