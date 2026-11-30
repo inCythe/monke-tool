@@ -101,8 +101,9 @@ def shell_prefix() -> str:
 
 # Serialization keys
 SERIALIZED_CONFIG_KEYS: Set[str] = frozenset([
-    "users", "check_interval", "double_check_interval", "double_check_count",
-    "launch_timeout", "webhook_url", "webhook_interval", "max_failures"
+    "users", "default_server", "check_interval", "double_check_interval",
+    "double_check_count", "launch_timeout", "webhook_url", "webhook_interval",
+    "max_failures"
 ])
 
 SERIALIZED_USER_KEYS: Set[str] = frozenset([
@@ -330,6 +331,7 @@ class User:
 class Config:
     """Application configuration."""
     users: List[User] = field(default_factory=list)
+    default_server: str = ""
     check_interval: int = DEFAULT_CHECK_INTERVAL
     double_check_interval: int = DEFAULT_DOUBLE_CHECK_INTERVAL
     double_check_count: int = DEFAULT_DOUBLE_CHECK_COUNT
@@ -337,6 +339,11 @@ class Config:
     webhook_url: str = ""
     webhook_interval: int = DEFAULT_WEBHOOK_INTERVAL
     max_failures: int = MAX_CONSECUTIVE_FAILURES
+
+
+def effective_server(user: User, config: Config) -> str:
+    """A user's own server overrides the shared default server."""
+    return user.server or config.default_server
 
 # --- CONFIGURATION MANAGEMENT ---
 
@@ -538,32 +545,12 @@ def auto_setup(config: Config):
                 console.print()
                 print_centered(f"Found user: {username}", "bold green")
                 console.print()
-                print_centered("Enter 'none' to skip, 'exit' to cancel", "dim")
-                console.print()
-                
-                server = centered_prompt("Enter server link or place ID:", default="none")
-                
-                if server.lower() == "exit":
-                    show_message("Auto setup cancelled", "yellow")
-                    return
-                
-                if not validate_server_input(server):
-                    print_centered("Invalid server format", "red")
-                    console.print()
-                    pause()
-                    continue
-                
-                if server.lower() == "none":
-                    server = ""
-                    print_centered("Skipping server configuration", "yellow")
-                    console.print()
-                    pause()
-                
+                # Server comes from the shared default in Configuration.
                 # Add user
                 new_user = User(
                     username=username,
                     user_id=user_id,
-                    server=server,
+                    server="",
                     client_name=client_name,
                 )
                 new_user.update_user_info()
@@ -827,6 +814,38 @@ def edit_user(config: Config):
         show_message("Failed to save configuration", "red")
 
 # --- CONFIGURATION OPTIONS ---
+
+def set_default_server(config: Config):
+    """Set the shared server/place ID used by every user without an override."""
+    logger.info("Setting default server")
+
+    clear_screen()
+    banner()
+    console.print()
+    print_centered("Default Server", "bold cyan")
+    shown = config.default_server or "None"
+    if len(shown) > 50:
+        shown = shown[:50] + "..."
+    print_centered(f"Current: {shown}", "blue")
+    console.print()
+    print_centered("Enter 'none' to clear it", "dim")
+    console.print()
+
+    value = centered_prompt("Server link or place ID:", default="exit")
+    if value.lower() == "exit":
+        show_message("Operation cancelled", "yellow")
+        return
+    if value.lower() == "none":
+        value = ""
+    if not validate_server_input(value):
+        show_message("Invalid server format", "red")
+        return
+
+    config.default_server = value
+    if save_config(config):
+        show_message("✓ Default server updated", "green")
+    else:
+        show_message("Failed to save configuration", "red")
 
 def set_interval(config: Config, interval_type: str):
     """Set check interval."""
@@ -1401,7 +1420,8 @@ def monitor_user(user: User, config: Config):
 
     while _monitoring_active:
         try:
-            if not user.server:
+            server = effective_server(user, config)
+            if not server:
                 logger.debug(f"{user.username} has no server, sleeping")
                 _stop_event.wait(config.check_interval)
                 continue
@@ -1419,7 +1439,7 @@ def monitor_user(user: User, config: Config):
                     continue
 
                 restart_roblox(user.client_name, user, config.users,
-                               user.server, "Restarting", config)
+                               server, "Restarting", config)
             else:
                 # User is online - reset failures
                 with _status_lock:
@@ -1441,7 +1461,8 @@ def initial_launch(user: User, config: Config):
     logger.info(f"Initial launch for {user.username}")
 
     try:
-        if not user.server:
+        server = effective_server(user, config)
+        if not server:
             logger.warning(f"{user.username} has no server")
             return
 
@@ -1464,10 +1485,10 @@ def initial_launch(user: User, config: Config):
         time.sleep(5)
 
         # VIEW action required or Roblox ignores the deep link
-        if user.server.isdigit():
-            join_cmd = f"{shell_prefix()} 'am start -a android.intent.action.VIEW -n {package}/{ROBLOX_ACTIVITY} -d roblox://placeID={user.server}'"
+        if server.isdigit():
+            join_cmd = f"{shell_prefix()} 'am start -a android.intent.action.VIEW -n {package}/{ROBLOX_ACTIVITY} -d roblox://placeID={server}'"
         else:
-            join_cmd = f"{shell_prefix()} 'am start -a android.intent.action.VIEW -n {package}/{ROBLOX_ACTIVITY} -d \"{user.server}\"'"
+            join_cmd = f"{shell_prefix()} 'am start -a android.intent.action.VIEW -n {package}/{ROBLOX_ACTIVITY} -d \"{server}\"'"
 
         if not execute_command(join_cmd, "join game"):
             return
@@ -1764,7 +1785,8 @@ def display_config_menu(config: Config):
         f"[5] Webhook URL             [cyan]{'Set' if config.webhook_url else 'None'}[/cyan]",
         f"[6] Webhook Interval        [cyan]{config.webhook_interval}s[/cyan]",
         f"[7] Max Failures            [cyan]{config.max_failures}[/cyan]",
-        "[8] Back to Main Menu"
+        f"[8] Default Server         [cyan]{config.default_server or 'None'}[/cyan]",
+        "[9] Back to Main Menu"
     ]
     
     panel = Panel(
@@ -1784,7 +1806,7 @@ def configuration_menu(config: Config):
         console.print()
         display_config_menu(config)
         
-        choice = centered_prompt("Choose option:", default="8")
+        choice = centered_prompt("Choose option:", default="9")
         
         if choice == "1":
             set_interval(config, "Check")
@@ -1800,7 +1822,9 @@ def configuration_menu(config: Config):
             set_webhook_interval(config)
         elif choice == "7":
             set_max_failures(config)
-        elif choice == "8" or choice.lower() == "back":
+        elif choice == "8":
+            set_default_server(config)
+        elif choice == "9" or choice.lower() == "back":
             break
         elif choice.lower() == "exit":
             sys.exit(0)
