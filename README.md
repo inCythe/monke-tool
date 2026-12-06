@@ -2,18 +2,22 @@
 
 **Roblox Auto-Rejoin Tool for Android (Termux)**
 
-Monke Tool monitors your Roblox accounts and automatically rejoins them into their configured game servers if they disconnect or crash. Built for multi-instance setups — works with normal `com.roblox.*` packages **and renamed clones** (e.g. `free.nokaA`, `free.nokaB`).
+Monke Tool monitors your Roblox accounts and force-restarts them into the configured game when they disconnect or crash. Built for multi-instance setups — works with normal `com.roblox.*` packages **and renamed clones** (e.g. `free.nokaA`, `free.nokaB`).
+
+The current GitHub build hash is shown under the banner. It is resolved automatically at runtime (from git when available, otherwise from the repo's public commits feed).
 
 ---
 
 ## ✨ Features
 
-- 🔄 **Auto rejoin** — detects disconnects/crashes and relaunches Roblox automatically
+- 🔄 **Auto rejoin** — detects offline users and force-restarts Roblox into the server
+- 💀 **Clean start** — kills every Roblox client before the initial launch, and on stop
 - 👥 **Multi-account** — monitor multiple Roblox instances at once
 - 📦 **Clone support** — works with renamed Roblox packages, not just `com.roblox.client`
-- 📊 **Live status dashboard** — real-time user status display
+- 🌐 **Shared default server** — set one place ID/server for all users, with optional per-user overrides
+- 📊 **Live status dashboard** — user table with status and uptime
 - 📨 **Discord webhooks** — optional status updates + screenshots
-- ⚙️ **Configurable** — check intervals, launch timeouts, failure limits
+- ⚙️ **Configurable** — check intervals, launch timeout, failure limit
 - 💾 **Auto backup** — config backups before changes
 
 ---
@@ -22,7 +26,7 @@ Monke Tool monitors your Roblox accounts and automatically rejoins them into the
 
 - **Android** phone/tablet
 - **Termux** (F-Droid version recommended)
-- **Root access** (`su`) — required for launching apps and reading app data
+- **Root access** — `su`, or an equivalent root wrapper such as `vu`/`xu` on cloud phones. Needed to read app data and kill processes.
 - Roblox logged in on the device
 
 ---
@@ -33,12 +37,7 @@ Monke Tool monitors your Roblox accounts and automatically rejoins them into the
 curl -fsSL "https://raw.githubusercontent.com/inCythe/monke-tool/main/install.sh" | bash
 ```
 
-The installer will:
-1. Update Termux packages
-2. Install Python + pip
-3. Install dependencies (`requests`, `discord-webhook`, `rich`)
-4. Download `monke_tool.py`
-5. Launch the tool
+The installer only installs what's missing — if Python and the dependencies are already present it skips `pkg update`/`upgrade` and `pip`. It then downloads the latest `monke_tool.py` and runs it. Re-run it any time to update.
 
 ---
 
@@ -70,18 +69,17 @@ python monke_tool.py
 
 | # | Option | Description |
 |---|--------|-------------|
-| 1 | **Auto Setup** | Scans the device for installed Roblox packages (including renamed clones like `free.nokaA`) and auto-configures logged-in users |
+| 1 | **Auto Setup** | Scans the device for installed Roblox packages and **replaces** the configured user list with every logged-in account it finds. No server prompt — users inherit the shared default server. |
 | 2 | **Start Monitoring** | Begins the auto-rejoin monitoring loop |
 | 3 | **Add User** | Manually add a user — enter the **full package name** (e.g. `com.roblox.client`, `free.nokaA`) |
 | 4 | **Remove User** | Remove a configured user |
-| 5 | **Edit User** | Edit user ID, server, or package name |
-| 6 | **Configuration** | Intervals, webhook, timeouts, failure limits |
-| 7 | **Exit** | Quit |
+| 5 | **Edit User** | Edit user ID, per-user server, or package name |
+| 6 | **Configuration** | Intervals, webhook, timeouts, failure limits, default server |
+| 7 | **Exit** | Quit (no confirmation prompt) |
 
-### Adding Users
+### Server setup
 
-- **Auto Setup** is the easiest way — it finds all Roblox packages on the device and reads the logged-in account from each app's storage.
-- **Manual**: enter the Roblox username or user ID, the server link/place ID (`none` to skip), and the **full package name**.
+Set the server once in **Configuration → Default Server** (place ID or full link). Every user with no per-user server uses it. In **Add User** / **Edit User**, entering a server creates a per-user override; enter `none` to use the shared default.
 
 ### Package Names
 
@@ -98,16 +96,28 @@ Settings are saved to `config.json` in the script directory (auto-created).
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| Check Interval | 300s | How often to check user status |
-| Double Check Interval | 60s | Delay between offline re-checks |
-| Double Check Count | 2 | Number of re-checks before declaring offline |
+| Check Interval | 60s | How often to check user status |
+| Double Check Interval | 15s | Delay before the single offline re-check |
+| Double Check Count | 1 | Number of re-checks before declaring offline |
 | Launch Timeout | 120s | Max wait for a user to come online after launch |
 | Webhook Interval | 600s | Discord status update frequency |
-| Max Failures | 5 | Consecutive failures before giving up |
+| Max Failures | 5 | Consecutive offline checks before giving up |
+| Default Server | none | Shared server/place ID used by all users without an override |
 
 ### Discord Webhook (optional)
 
-Set a webhook URL in **Configuration → Webhook URL** to get status updates and screenshots in Discord.
+Set a webhook URL in **Configuration → Webhook URL** to get status updates and screenshots in Discord. Webhooks fire immediately on status changes and periodically at the configured interval.
+
+---
+
+## 🔍 How monitoring works
+
+1. Every configured Roblox client is force-killed.
+2. Each user is launched fresh: kill → `am start` main activity → join the server deep link → wait for presence.
+3. Every 60s, presence is checked. If a user is offline, the client is force-restarted (`am start -S`, switching to the next configured client first).
+4. `Ctrl+C` stops monitoring and force-kills all Roblox clients before exiting.
+
+Large `appStorage.json` files (over ~512 KB) are read in 256 KB chunks through the root shell, which works around the stdout limit of `vu`/`xu`-style root shims.
 
 ---
 
@@ -115,8 +125,8 @@ Set a webhook URL in **Configuration → Webhook URL** to get status updates and
 
 - Logs are written to `monke.log` (rotates automatically)
 - Config backups are stored in `backups/`
-- Press `Ctrl+C` to stop monitoring
-- The tool uses `su` for app launching — make sure root works in Termux first (`su` should give a root shell)
+- Result messages stay on screen for 2 seconds; there are no y/n confirmation prompts
+- The tool probes for a working root shell once (`su`, `vu`, `xu`, …) and reuses it
 
 ---
 
