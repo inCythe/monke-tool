@@ -7,6 +7,7 @@ Automatically monitors and rejoins Roblox games if disconnected or crashed.
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -45,9 +46,8 @@ LOG_FILE = SCRIPT_DIR / "monke.log"
 CONFIG_FILE = SCRIPT_DIR / "config.json"
 BACKUP_DIR = SCRIPT_DIR / "backups"
 
-# GitHub build hash shown under the banner. git is used when running from a
-# repo; the constant is the commit this file was published from.
-BUILD_COMMIT = "a686899"
+# GitHub repo used to look up the current build hash at runtime.
+GITHUB_REPO = "inCythe/monke-tool"
 
 # Default values
 DEFAULT_CHECK_INTERVAL = 60
@@ -259,8 +259,16 @@ def get_uptime() -> str:
         return f"{minutes} min"
 
 
+_build_hash_cache: Optional[str] = None
+
+
 def build_hash() -> str:
-    """Return the GitHub build hash, preferring git when available."""
+    """Return the current GitHub build hash, resolved once per process."""
+    global _build_hash_cache
+    if _build_hash_cache is not None:
+        return _build_hash_cache
+
+    # Running from a git checkout: use the local HEAD.
     try:
         result = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
@@ -268,10 +276,27 @@ def build_hash() -> str:
         )
         commit = result.stdout.strip()
         if result.returncode == 0 and commit:
+            _build_hash_cache = commit
             return commit
     except Exception:
         pass
-    return BUILD_COMMIT
+
+    # Downloaded script (Termux): read the public commits feed (no API limit).
+    try:
+        response = http_session().get(
+            f"https://github.com/{GITHUB_REPO}/commits/main.atom",
+            timeout=10
+        )
+        if response.status_code == 200:
+            match = re.search(r"Grit::Commit/([0-9a-f]{7,40})", response.text)
+            if match:
+                _build_hash_cache = match.group(1)[:7]
+                return _build_hash_cache
+    except Exception as e:
+        logger.debug(f"Could not fetch GitHub build hash: {e}")
+
+    _build_hash_cache = "unknown"
+    return _build_hash_cache
 
 # --- DATACLASSES ---
 @dataclass
