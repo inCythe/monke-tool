@@ -1554,7 +1554,9 @@ def monitor_all_users(config: Config):
         logger.info("Monitoring stopped by user")
         _monitoring_active = False
         _stop_event.set()
-        show_message("Monitoring stopped", "yellow")
+        # Leave the device clean: force-kill every Roblox client on stop.
+        kill_all_roblox(config)
+        show_message("Monitoring stopped - Roblox killed", "yellow")
 
 # --- WEBHOOK FUNCTIONS ---
 
@@ -1758,7 +1760,7 @@ def display_config_menu(config: Config):
         f"[5] Webhook URL             [cyan]{'Set' if config.webhook_url else 'None'}[/cyan]",
         f"[6] Webhook Interval        [cyan]{config.webhook_interval}s[/cyan]",
         f"[7] Max Failures            [cyan]{config.max_failures}[/cyan]",
-        f"[8] Default Server          [cyan]{config.default_server or 'None'}[/cyan]",
+        f"[8] Default Server           [cyan]{config.default_server or 'None'}[/cyan]",
         "[9] Back to Main Menu"
     ]
     
