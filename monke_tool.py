@@ -45,6 +45,10 @@ LOG_FILE = SCRIPT_DIR / "monke.log"
 CONFIG_FILE = SCRIPT_DIR / "config.json"
 BACKUP_DIR = SCRIPT_DIR / "backups"
 
+# GitHub build hash shown under the banner. git is used when running from a
+# repo; the constant is the commit this file was published from.
+BUILD_COMMIT = "a686899"
+
 # Default values
 DEFAULT_CHECK_INTERVAL = 60
 DEFAULT_DOUBLE_CHECK_INTERVAL = 15
@@ -253,6 +257,21 @@ def get_uptime() -> str:
             return f"{hours} hours {minutes} min"
     else:
         return f"{minutes} min"
+
+
+def build_hash() -> str:
+    """Return the GitHub build hash, preferring git when available."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=3
+        )
+        commit = result.stdout.strip()
+        if result.returncode == 0 and commit:
+            return commit
+    except Exception:
+        pass
+    return BUILD_COMMIT
 
 # --- DATACLASSES ---
 @dataclass
@@ -1691,8 +1710,9 @@ def periodic_webhook_thread(config: Config):
 # --- DISPLAY FUNCTIONS ---
 
 def banner():
-    """Display the main banner."""
+    """Display the main banner and GitHub build hash."""
     console.print(Align.center(Panel(ASCII_ART, box=box.ROUNDED)))
+    print_centered(f"Build: {build_hash()}", "dim")
 
 def display_users(users: List[User]):
     """Display users in a formatted table."""
