@@ -1,0 +1,173 @@
+# Monke Tool
+
+Roblox auto-rejoin app for Android. Monitors the Roblox clients on a phone and
+re-launches / rejoins accounts when they crash, disconnect or lose their
+executor, using a native Rust engine and a Kotlin/Compose UI.
+
+> **Android 10+ (arm64-v8a) · root required.** Works with official
+> `com.roblox.client` packages and renamed clones (e.g. `free.nokaA`,
+> `free.nokaB`).
+
+---
+
+## Features
+
+- **Auto-rejoin** — per-client state from the Roblox client's own log
+  (in game / teleporting / disconnected / dead), safe kill → deep-link launch →
+  task-focus switching. No presence API needed.
+- **Executor check** — a Lua heartbeat runs inside the executor; a missing or
+  silent heartbeat marks the account *Not loaded* and restarts the client after
+  `exec_wait_s` (debounced, so a single missed poll does not flip the state).
+- **Multi-account** — every logged-in client on the phone is detected
+  automatically (account `Username` / `UserId` from `appStorage.json`).
+- **Foreground service** — keeps monitoring alive while Roblox owns the screen;
+  restores monitoring on boot / package update.
+- **Live dashboard** — status pills, uptime, timers, executor state and a log
+  feed; dark monochrome theme with custom window chrome.
+- **No overlay / no accessibility hacks** — state lives in the app and the
+  ongoing notification.
+- **Discord webhooks** (optional) and per-account place overrides.
+
+## Repository layout
+
+```
+├── android/            Kotlin + Jetpack Compose app (Gradle project)
+│   └── app/src/main/   MainActivity, MonkeService, BootReceiver, Native (JNI)
+├── engine/             Rust engine + desktop eframe UI (cargo package)
+│   ├── src/            state machine, device control, JNI bridge, icons
+│   ├── android-res/    launcher icons used by cargo-apk
+│   └── icons/          Lucide SVG sources
+├── examples/           sanitized example monke-config.json
+├── docs/               architecture notes
+├── README.md
+└── LICENSE (MIT)
+```
+
+## How it works
+
+```
+┌────────────────────────── Android app (Kotlin/Compose) ─────────────────────────┐
+│ MainActivity  ──  Native (JNI)  ──  MonkeService (foreground service)           │
+└───────────────────────────────────┬─────────────────────────────────────────────┘
+                                    │ JNI: startEngine / status / accounts / logs
+┌───────────────────────────────────┴─────────────────────────────────────────────┐
+│                         Rust engine (libmonke_app.so)                           │
+│  engine loop ── device::client_probes()  → per-client log state                │
+│              ── device::read_heartbeats() → executor loaded / missing          │
+│              ── safe launch/kill scripts (root shell: su / vu / sh)            │
+│              ── config: /data/data/com.monke.tool/files/monke-config.json      │
+└─────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **State detection** is log-only: each client's
+  `/data/data/<pkg>/files/appData/logs/*_last.log` supplies join lines,
+  place ids, teleport/disconnect markers. The engine keeps a single writer for
+  every resolved state (`Online` / `Teleporting` / `Backgrounded` /
+  `Restarting` / `Disconnected` / `Offline`) with monotonic timers.
+- **Foreground switching** uses `am task focus <taskId>` on existing tasks;
+  launching uses a direct VIEW deep link to
+  `<pkg>/com.roblox.client.ActivityProtocolLaunch`.
+- **Executor heartbeat**: `engine::HEARTBEAT_LUA` is installed into every
+  autoexec folder and writes `monke_exec_<user>.json` every 0.5 s once the game
+  is loaded and `LocalPlayer` exists.
+
+More detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+## Build
+
+### Requirements
+
+- Rust (stable, or the toolchain pinned in `engine/rust-toolchain.toml`)
+- Android SDK (platform 34, build-tools 35) + NDK `27.2.12479018`
+- JDK 17+ and Gradle 8.x
+- `cargo-apk` (`cargo install cargo-apk`)
+
+### 1. Build the Rust engine (Android `.so`)
+
+```bash
+cd engine
+export ANDROID_HOME=/path/to/Android/Sdk
+export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
+cargo apk build --release --lib
+```
+
+Copy the native library out of the cargo-apk output into the Gradle project:
+
+```bash
+mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
+unzip -o -j target/release/apk/monke-app.apk lib/arm64-v8a/libmonke_app.so \
+  -d ../android/app/src/main/jniLibs/arm64-v8a/
+```
+
+(Plain `cargo build` cannot configure the NDK for `aws-lc-sys`; `cargo apk`
+does. Check the `.so` is fresh with `strings <so> | grep "settings saved"`.)
+
+### 2. Build the APK (Gradle)
+
+```bash
+cd ../android
+export ANDROID_HOME=/path/to/Android/Sdk
+export JAVA_HOME=/path/to/jdk
+gradle --no-daemon assembleDebug
+# → app/build/outputs/apk/debug/app-debug.apk
+```
+
+### Desktop engine (optional)
+
+The same Rust crate also builds a desktop eframe window:
+
+```bash
+cd engine && cargo run --release
+```
+
+## Install
+
+Download the latest `monke-app.apk` from
+[Releases](../../releases/latest) and sideload it (`adb install` or
+`vs file push <pad> --url <url> --install --package com.monke.tool`).
+
+Post-install on a phone:
+
+```bash
+cmd appops set com.monke.tool SYSTEM_ALERT_WINDOW allow
+cmd appops set com.monke.tool GET_USAGE_STATS allow
+am start-foreground-service -n com.monke.tool/.MonkeService
+```
+
+## Configuration
+
+Saved on the phone at
+`/data/data/com.monke.tool/files/monke-config.json` (see
+[`examples/monke-config.example.json`](examples/monke-config.example.json)):
+
+| Key | Meaning |
+| --- | --- |
+| `accounts[]` | `username`, `user_id`, `package`, optional `server` / `pad_code` |
+| `default_server` | place id used when an account has no override |
+| `exec_check` | enable the executor heartbeat check |
+| `exec_wait_s` | seconds to wait for the heartbeat after joining |
+| `launch_timeout` | max seconds to wait for a client launch |
+| `poll_secs` | state poll interval |
+| `kill_all_before_launch` | stop every client before the queue starts |
+| `kill_all_after_min` | scheduled full restart period (0 = off) |
+| `webhook_url` | optional Discord webhook |
+
+## Tests
+
+```bash
+cd engine && cargo test --lib
+```
+
+Unit tests cover the state resolver, foreground scripts (`sh -n` parse check),
+teleport/disconnect handling, icon rendering and executor-heartbeat debouncing.
+
+## Notes
+
+- Root is required (`su`, or a vendor wrapper such as `/system/bin/vu` on cloud
+  phones). Without root the dashboard shows a blocking warning and Start refuses.
+- Cloud phones that expose `/system/bin/vu` work the same way as Magisk `su`.
+- Logs: `logcat -d | grep monke_app`.
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).

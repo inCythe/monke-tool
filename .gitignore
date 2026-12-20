@@ -1,0 +1,26 @@
+# Rust / cargo
+/engine/target/
+**/*.rs.bk
+
+# Android / Gradle
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/app/src/main/jniLibs/
+/android/app/release/
+/android/app/debug/
+*.apk
+*.aab
+
+# Local app data
+monke-config.json
+*.log
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
