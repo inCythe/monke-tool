@@ -16,9 +16,14 @@ class BootReceiver : BroadcastReceiver() {
                 Native.load()
                 Native.ensureDisplay()
             }
-            // Always open the Monke UI via `am start MainActivity`, then
-            // start monitoring.
-            runCatching { Native.openMonke() }
+            // On boot there are no running Roblox clients, so opening the UI
+            // is harmless. On a package update (installing a new APK) the
+            // clients are still running: opening Monke fullscreen would
+            // background them and make Roblox end the game, so only start the
+            // service and let the engine attach to the running clients.
+            if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) {
+                runCatching { Native.openMonke() }
+            }
             runCatching { MonkeService.start(context) }
             pending.finish()
         }.apply { isDaemon = true }.start()
