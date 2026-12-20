@@ -1318,22 +1318,66 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>) {
             continue;
         }
 
+        // Never kill/relaunch a client that is already running: after an app
+        // update or engine restart healthy clients keep playing untouched and
+        // the monitor simply attaches to them. Only dead clients are queued.
+        let queue_pkgs: Vec<String> = queue
+            .iter()
+            .map(|(_, acc, _)| acc.package_or_default().to_string())
+            .collect();
+        let states = crate::device::client_states(cfg, &pad, &queue_pkgs).unwrap_or_default();
+        let before = queue.len();
+        queue.retain(|(idx, acc, _)| {
+            let pkg = acc.package_or_default().to_string();
+            let alive = states
+                .get(&pkg)
+                .map(|s| *s != crate::device::ClientState::Dead)
+                .unwrap_or(false);
+            if alive {
+                // Drop launch ownership so the resolver picks up the real
+                // probe state (In game / Teleporting / ...) on the next tick.
+                let mut g = lock(shared);
+                if let Some(rt) = g.accounts.get_mut(*idx) {
+                    if rt.status == Status::Launching {
+                        rt.status = Status::Offline;
+                        rt.detail.clear();
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if queue.len() != before {
+            log(
+                shared,
+                Level::Info,
+                format!(
+                    "{pad}: {} client(s) already running - left untouched",
+                    before - queue.len()
+                ),
+            );
+        }
+        if queue.is_empty() {
+            continue;
+        }
+
         // Arrange AppCloner floating windows into fixed 2x2 grid slots
         // (TL, TR, BL, BR) on their next launch/restart.
         crate::device::apply_window_layout(cfg, &pad);
 
-        // One kill pass up front, then a launch per account.
+        // One kill pass up front over the dead packages only (running clients
+        // were filtered out above, so no foreground switch is needed).
         if cfg.kill_all_before_launch {
-            let mut packages: Vec<&str> = queue
+            let mut pkg_names = queue_pkgs
                 .iter()
-                .map(|(_, acc, _)| acc.package_or_default())
-                .collect();
-            packages.sort_unstable();
-            packages.dedup();
-            let pkg_names: Vec<String> = packages.iter().map(|p| p.to_string()).collect();
+                .filter(|p| queue.iter().any(|(_, a, _)| a.package_or_default() == p.as_str()))
+                .cloned()
+                .collect::<Vec<String>>();
+            pkg_names.sort_unstable();
+            pkg_names.dedup();
             let kill = crate::device::kill_all_script(&pkg_names);
-            let away = crate::device::monke_foreground_script();
-            let _ = run_script(cfg, &pad, &format!("{away}; {kill}"));
+            let _ = run_script(cfg, &pad, &kill);
         }
 
         log(

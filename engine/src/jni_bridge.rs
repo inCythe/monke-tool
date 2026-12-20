@@ -43,6 +43,11 @@ fn runtime() -> MutexGuard<'static, Runtime> {
 /// - a package changed account (username / user_id) -> update that account
 /// - a new client package appeared -> add it
 /// - the default place is empty -> adopt the place a client is in
+/// How often the Android engine rescans appStorage and reloads the config
+/// while monitoring. Kept in step with the poll interval so a manual logout or
+/// a fresh sign-in is picked up within one loop instead of after a delay.
+const SYNC_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub(crate) fn sync_accounts(shared: &SharedRef) {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -52,7 +57,7 @@ pub(crate) fn sync_accounts(shared: &SharedRef) {
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = *last {
-            if t.elapsed() < Duration::from_secs(15) {
+            if t.elapsed() < SYNC_EVERY {
                 return;
             }
         }
