@@ -1678,17 +1678,6 @@ fn restart(
 }
 
 /// Poll presence until the account is in a game, the timeout expires, or we stop.
-/// A freshly relaunched client that reports Disconnected (stuck join error,
-/// e.g. Roblox Join Error 529) or Dead for consecutive polls is not coming
-/// back by waiting: let the engine kill and relaunch it right away instead of
-/// sitting in Restarting until `launch_timeout` (plus log-active extensions).
-fn wait_poll_failed(st: crate::device::ClientState) -> bool {
-    matches!(
-        st,
-        crate::device::ClientState::Disconnected | crate::device::ClientState::Dead
-    )
-}
-
 fn wait_online(
     cfg: &Config,
     shared: &SharedRef,
@@ -1700,9 +1689,7 @@ fn wait_online(
     let step = cfg.poll_secs.clamp(1, 10) as f32;
     let pkg = account.package_or_default().to_string();
     let pad = cfg.effective_pad(account);
-    let launch_started = Instant::now();
-    let mut deadline = launch_started + Duration::from_secs(cfg.launch_timeout);
-    let mut bad_streak: u32 = 0;
+    let mut deadline = Instant::now() + Duration::from_secs(cfg.launch_timeout);
     loop {
         if !sleep_interruptible(stop, step) {
             return;
@@ -1724,24 +1711,6 @@ fn wait_online(
             .ok()
             .and_then(|m| m.get(&pkg).copied())
             .unwrap_or(crate::device::ClientState::Dead);
-        if wait_poll_failed(st) && launch_started.elapsed() >= Duration::from_secs(8) {
-            bad_streak += 1;
-            if bad_streak >= 2 {
-                log(
-                    shared,
-                    Level::Warn,
-                    format!(
-                        "{}: client is not joining (state={:?}) after {}s - killing and relaunching",
-                        display_name(account),
-                        st,
-                        launch_started.elapsed().as_secs()
-                    ),
-                );
-                return;
-            }
-        } else if !wait_poll_failed(st) {
-            bad_streak = 0;
-        }
         if st == crate::device::ClientState::InGame {
             // Resolver sets Online on its next tick; only announce here.
             log(
@@ -1772,8 +1741,7 @@ fn wait_online(
                     .map(|rt| rt.launch_extra_s)
                     .unwrap_or(0)
             };
-            if bad_streak == 0
-                && extra < cfg.launch_timeout
+            if extra < cfg.launch_timeout
                 && crate::device::client_log_active(cfg, &pad, &pkg, 45)
             {
                 let add = cfg.launch_timeout.min(120);
@@ -2028,18 +1996,6 @@ mod tests {
         // A genuinely fresh beat does promote it again.
         let o = w.apply_beat(Some(1013), 1015, true);
         assert!(o.loaded_now && o.just_loaded);
-    }
-
-    #[test]
-    fn rejoin_wait_aborts_promptly_on_failed_join_states() {
-        // Stuck Join Error 529 -> probe reports Disconnected; process gone -> Dead.
-        assert!(wait_poll_failed(ClientState::Disconnected));
-        assert!(wait_poll_failed(ClientState::Dead));
-        // Slow but healthy startup states must keep waiting.
-        assert!(!wait_poll_failed(ClientState::Starting));
-        assert!(!wait_poll_failed(ClientState::InGame));
-        assert!(!wait_poll_failed(ClientState::Teleporting));
-        assert!(!wait_poll_failed(ClientState::Backgrounded));
     }
 
     #[test]
