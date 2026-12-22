@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use jni::objects::JClass;
-use jni::sys::jstring;
+use jni::sys::{jint, jstring};
 use jni::JNIEnv;
 
 use crate::engine::Engine;
@@ -360,6 +360,161 @@ pub extern "system" fn Java_com_monke_tool_Native_stopEngine<'l>(
     }
     crate::state::clear_runtime_state();
     jstring_out(&mut env, "")
+}
+
+/// Applies the logical landscape resolution with `wm size` / `wm density`.
+/// The base override is the portrait pair (min x max) because the Kotlin
+/// orientation overlay rotates the display to landscape.
+fn apply_display_now(width: i32, height: i32, smallest_width_dp: i32) -> Result<String, String> {
+    if width <= 0 || height <= 0 {
+        return Err("resolution not set".to_string());
+    }
+    let (base_w, base_h) = if width <= height {
+        (width, height)
+    } else {
+        (height, width)
+    };
+    let mut parts = vec![
+        format!("wm size {base_w}x{base_h}"),
+        "wm set-fix-to-user-rotation disabled".to_string(),
+        "wm set-user-rotation free".to_string(),
+    ];
+    let mut note = String::new();
+    if smallest_width_dp > 0 {
+        let d = ((base_w as f64) * 160.0 / (smallest_width_dp as f64)).round() as i32;
+        parts.push(format!("wm density {d}"));
+        note = format!(" (sw {smallest_width_dp}dp)");
+    }
+    let script = parts.join("; ");
+    crate::device::run_on_this_device(&script)?;
+    Ok(format!("{script}{note}"))
+}
+
+/// True when the phone already has the configured override size and density.
+fn display_matches(width: i32, height: i32, smallest_width_dp: i32) -> bool {
+    if width <= 0 || height <= 0 {
+        return true;
+    }
+    let (base_w, base_h) = if width <= height {
+        (width, height)
+    } else {
+        (height, width)
+    };
+    let want_density = if smallest_width_dp > 0 {
+        Some(((base_w as f64) * 160.0 / (smallest_width_dp as f64)).round() as i32)
+    } else {
+        None
+    };
+    let Ok(out) = crate::device::run_on_this_device("wm size; wm density") else {
+        return false;
+    };
+    let want_size = format!("Override size: {base_w}x{base_h}");
+    let mut size_ok = false;
+    let mut density_ok = want_density.is_none();
+    for line in out.lines() {
+        let l = line.trim();
+        if l == want_size {
+            size_ok = true;
+        }
+        if let Some(d) = want_density {
+            if l == format!("Override density: {d}") {
+                density_ok = true;
+            }
+        }
+    }
+    size_ok && density_ok
+}
+
+/// Apply a display resolution override from the settings screen.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_applyDisplay<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    width: jint,
+    height: jint,
+    smallest_width_dp: jint,
+) -> jstring {
+    init_logging();
+    if width > 0 && height > 0 {
+        let mut cfg = Config::load();
+        cfg.screen_width = width.max(0) as u32;
+        cfg.screen_height = height.max(0) as u32;
+        cfg.screen_dpi = smallest_width_dp.max(0) as u32;
+        if let Err(e) = cfg.save() {
+            return jstring_out(&mut env, &format!("save failed: {e}"));
+        }
+        let rt = runtime();
+        crate::state::lock(&rt.shared).config = cfg;
+    }
+    match apply_display_now(width, height, smallest_width_dp) {
+        Ok(desc) => {
+            let rt = runtime();
+            crate::state::log(
+                &rt.shared,
+                crate::model::Level::Action,
+                format!("display set: {desc}"),
+            );
+            jstring_out(&mut env, "")
+        }
+        Err(e) => jstring_out(&mut env, &e),
+    }
+}
+
+/// Called when the app opens: apply the saved resolution automatically.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_autoDisplay<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+) -> jstring {
+    init_logging();
+    let cfg = Config::load();
+    if cfg.screen_width > 0 && cfg.screen_height > 0 {
+        let w = cfg.screen_width as i32;
+        let h = cfg.screen_height as i32;
+        let d = cfg.screen_dpi as i32;
+        let _ = apply_display_now(w, h, d);
+    }
+    jstring_out(&mut env, "")
+}
+
+/// Background display watchdog: reapply the saved resolution only when the
+/// phone drifted (reboot, VM reset, another app changed it).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_ensureDisplay<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+) -> jstring {
+    init_logging();
+    let cfg = Config::load();
+    let w = cfg.screen_width as i32;
+    let h = cfg.screen_height as i32;
+    let d = cfg.screen_dpi as i32;
+    if w > 0 && h > 0 && !display_matches(w, h, d) {
+        let _ = apply_display_now(w, h, d);
+    }
+    jstring_out(&mut env, "")
+}
+
+/// Clear display overrides back to the panel defaults.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_resetDisplay<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+) -> jstring {
+    init_logging();
+    let script = "wm size reset; wm density reset; wm set-fix-to-user-rotation disabled; wm set-user-rotation free";
+    match crate::device::run_on_this_device(script) {
+        Ok(_) => {
+            let rt = runtime();
+            crate::state::log(
+                &rt.shared,
+                crate::model::Level::Action,
+                "display reset to defaults".to_string(),
+            );
+            jstring_out(&mut env, "")
+        }
+        Err(e) => jstring_out(&mut env, &e),
+    }
 }
 
 /// Cached root status summary for the UI ("root via ..." when ok).

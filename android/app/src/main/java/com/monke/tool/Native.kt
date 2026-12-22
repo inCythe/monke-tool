@@ -75,6 +75,12 @@ object Native {
     external fun logoutAllAccounts(): String
     external fun deleteAccount(user: String): String
 
+    /** wm size / wm density override; 0 leaves that part alone. "" on success. */
+    external fun applyDisplay(width: Int, height: Int, dpi: Int): String
+    external fun autoDisplay(): String
+    /** Reapply saved resolution only if the phone drifted from it. */
+    external fun ensureDisplay(): String
+    external fun resetDisplay(): String
     /** BootReceiver: open Monke via `am start com.monke.tool/.MainActivity`. */
     external fun openMonke(): String
     /** Current resumed activity component (launcher or package/activity). */

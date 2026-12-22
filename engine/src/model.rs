@@ -252,6 +252,12 @@ pub struct Config {
     pub launch_in_game_delay_s: u64,
     /// Force landscape through the app's transparent orientation overlay.
     pub landscape: bool,
+    /// Logical landscape resolution applied with `wm size` / `wm density`
+    /// (0 = leave alone). The base override is min x max, rotated by the
+    /// orientation overlay into width x height landscape.
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub screen_dpi: u32,
 }
 
 impl Default for Config {
@@ -287,6 +293,11 @@ impl Default for Config {
             check_ban: true,
             launch_in_game_delay_s: 10,
             landscape: true,
+            // 1600x900 landscape at 540dp smallest width -> base 900x1600,
+            // density 900 * 160 / 540 = 267.
+            screen_width: 1600,
+            screen_height: 900,
+            screen_dpi: 540,
         }
     }
 }

@@ -37,6 +37,7 @@ class MonkeService : Service() {
                     .putBoolean(KEY_WANT_RUNNING, false).apply()
                 stopSelf()
             } else {
+                runCatching { Native.ensureDisplay() }
                 runCatching { OrientationOverlay.applyFromConfig(this) }
             }
         }.apply { isDaemon = true }.start()
