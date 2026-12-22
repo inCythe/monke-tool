@@ -812,7 +812,7 @@ const FG_REFRESH: &str = r#"FG=$(dumpsys window 2>/dev/null | grep -m1 mCurrentF
 fn resume_script(pkg: &str) -> String {
     let pkg = pkg.trim();
     format!(
-        r#"A=$(dumpsys activity activities 2>/dev/null | grep -oE "u0 {pkg}/[A-Za-z0-9_.]+" | head -1 | cut -d' ' -f2); [ -n "$A" ] && am start -f 0x10020000 -n "$A" >/dev/null 2>&1"#
+        r#"A=$(dumpsys activity activities 2>/dev/null | grep -oE "u0 {pkg}/[A-Za-z0-9_.]+" | head -1 | cut -d' ' -f2); case "$A" in ""|*/ActivityProtocolLaunch) ;; *) am start -f 0x10020000 -n "$A" >/dev/null 2>&1 ;; esac"#
     )
 }
 
@@ -1563,11 +1563,13 @@ fn wait_dead_task_script(package: &str) -> String {
 }
 
 /// Bring the freshly launched deep link to the front when another app is
-/// still focused: `am start` creates the task in the background then.
-fn focus_after(pkg: &str) -> String {
+/// still focused: `am start` creates the task in the background then. The
+/// VIEW deep link is re-sent with `-f 0x10020000` (never a bare component
+/// start: ActivityProtocolLaunch needs its data URI).
+fn focus_after(pkg: &str, link: &str) -> String {
     format!(
-        r#"sleep 1; {FG_REFRESH}; case "$FG" in {pkg}/*) ;; *) {resume}; esac"#,
-        resume = resume_script(pkg)
+        r#"sleep 1; {FG_REFRESH}; case "$FG" in {pkg}/*) ;; *) am start -f 0x10020000 -a android.intent.action.VIEW -n {pkg}/{act} -d "{link}" >/dev/null 2>&1 ;; esac"#,
+        act = crate::model::ROBLOX_ACTIVITY
     )
 }
 
@@ -1584,7 +1586,7 @@ pub fn join_command(cfg: &Config, package: &str, server: &str, force_stop: bool)
         return format!("echo \"BAD_TARGET {pkg}\"; false");
     }
     let data = format!("\"{link}\"");
-    let focus = focus_after(pkg);
+    let focus = focus_after(pkg, &link);
     if force_stop {
         // Restart: switch away + force-stop the target so its task/services are
         // gone, wait for task cleanup, then open the deep link.
