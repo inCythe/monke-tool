@@ -107,6 +107,12 @@ class MainActivity : ComponentActivity() {
         OrientationOverlay.applyFromConfig(this)
         setContent { MonkeTheme { App() } }
     }
+
+    override fun onResume() {
+        super.onResume()
+        // Re-apply after returning from the overlay permission screen.
+        OrientationOverlay.applyFromConfig(this)
+    }
 }
 
 // ---- Model ---------------------------------------------------------------
