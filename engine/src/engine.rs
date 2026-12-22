@@ -1,28 +1,25 @@
-//! Monitoring engine: the worker thread that polls presence, relaunches dropped
-//! clients and keeps the dashboard's data fresh.
+//! Monitoring engine: the worker thread that folds each client's Roblox
+//! logcat output into a state, relaunches dropped clients and keeps the
+//! dashboard's data fresh.
 //!
 //! Design rules learned the hard way:
 //! - Never join the worker from the UI thread (it can be inside a 150 s cloud
 //!   round trip, which froze the window). `Engine::stop_async` hands the join to
 //!   a throwaway thread.
-//! - Never wait for one account before starting the next: launches are batched
-//!   per device and nobody blocks on presence during startup.
-//! - Every sleep and presence probe must honour the stop flag.
+//! - Launches are serial per device (one client at a time) but never block the
+//!   monitor loop.
+//! - Every sleep and probe must honour the stop flag.
 
 use crate::apis;
 use crate::device::{join_command, run_script, truncate};
 use crate::model::{fmt_duration, Account, Config, Level, Status};
 use crate::state::{self, lock, log, set_status, SharedRef};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-// --- rejoin guards, ported from RoALT's instances/rejoin.rs -----------------
-const WAVE_K: usize = 3;
-const WAVE_WINDOW: Duration = Duration::from_secs(30);
-const OUTAGE_PAUSE: Duration = Duration::from_secs(300);
+// --- rejoin guard -----------------------------------------------------------
 const REJOIN_COOLDOWN: Duration = Duration::from_secs(15);
 const TELEMETRY_EVERY: Duration = Duration::from_secs(30);
 /// A running executor rewrites its heartbeat every 0.5s. If it goes silent
@@ -34,45 +31,62 @@ const EXEC_STALE_SECS: i64 = 12;
 /// way so a stale deep link cannot overwrite the login page.
 pub static LOGOUT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
+/// Clients the resume pass adopted, `(pad, package, probed state)`, waiting to
+/// be seeded into the monitor loop's session views. logd prunes a spamming
+/// Roblox client's older lines within minutes, so after an engine restart the
+/// join/ready markers of a long-running client are usually gone from logcat;
+/// without a seed the fold would report it as still loading and the launch
+/// watchdog would restart a client that is actually in game.
+static ADOPTED: std::sync::Mutex<Vec<(String, String, crate::device::ClientState)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Session view for an adopted client: its probed state, anchored at now so
+/// the executor watch arms on fresh heartbeats only.
+fn adopted_view(state: crate::device::ClientState, now: f64) -> crate::logscan::SessionView {
+    use crate::device::ClientState;
+    use crate::logscan::LogState;
+    let log_state = match state {
+        ClientState::Teleporting => LogState::Teleporting,
+        ClientState::Backgrounded => LogState::Backgrounded,
+        _ => LogState::InGame,
+    };
+    crate::logscan::SessionView {
+        state: log_state,
+        join_epoch: now,
+        ready_epoch: now,
+        last_epoch: now,
+        teleporting: state == ClientState::Teleporting,
+        bg_leave: state == ClientState::Backgrounded,
+        ..Default::default()
+    }
+}
+
+/// Move this pad's adopted clients into its session views.
+fn seed_adopted(
+    pad: &str,
+    views: &mut std::collections::HashMap<String, crate::logscan::SessionView>,
+    now: f64,
+) {
+    let mut pending = ADOPTED.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|(p, pkg, state)| {
+        if p == pad {
+            views.insert(pkg.clone(), adopted_view(*state, now));
+            false
+        } else {
+            true
+        }
+    });
+}
+
 struct Guard {
-    drops: VecDeque<(Instant, usize)>,
-    paused_until: Option<Instant>,
     last_rejoin: Vec<Option<Instant>>,
 }
 
 impl Guard {
     fn new(accounts: usize) -> Self {
         Self {
-            drops: VecDeque::new(),
-            paused_until: None,
             last_rejoin: vec![None; accounts],
         }
-    }
-
-    fn record_drop(&mut self, idx: usize, now: Instant) -> bool {
-        self.drops.push_back((now, idx));
-        while let Some(front) = self.drops.front() {
-            if now.duration_since(front.0) > WAVE_WINDOW {
-                self.drops.pop_front();
-            } else {
-                break;
-            }
-        }
-        let mut distinct: Vec<usize> = self.drops.iter().map(|(_, i)| *i).collect();
-        distinct.sort_unstable();
-        distinct.dedup();
-        if distinct.len() >= WAVE_K {
-            self.paused_until = Some(now + OUTAGE_PAUSE);
-            self.drops.clear();
-            return true;
-        }
-        false
-    }
-
-    fn paused(&self, now: Instant) -> Option<Duration> {
-        self.paused_until
-            .filter(|t| now < *t)
-            .map(|t| t.duration_since(now))
     }
 
     fn ready(&self, idx: usize, now: Instant) -> bool {
@@ -95,7 +109,10 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(cfg: Config, shared: SharedRef) -> Self {
+    /// `resume`: monitoring was already on before this process started
+    /// (process killed, APK updated). Clients still running are adopted
+    /// instead of being killed and relaunched.
+    pub fn start(cfg: Config, shared: SharedRef, resume: bool) -> Self {
         {
             let mut s = lock(&shared);
             s.config = cfg;
@@ -105,7 +122,7 @@ impl Engine {
         let handle = {
             let shared = shared.clone();
             let stop = stop.clone();
-            thread::spawn(move || run(shared, stop))
+            thread::spawn(move || run(shared, stop, resume))
         };
         Self {
             stop,
@@ -145,14 +162,6 @@ fn sleep_interruptible(stop: &Arc<AtomicBool>, secs: f32) -> bool {
         thread::sleep(Duration::from_millis(200));
     }
     !stop.load(Ordering::Relaxed)
-}
-
-fn jitter() -> Duration {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    Duration::from_millis((nanos % 900) as u64)
 }
 
 fn now_epoch() -> i64 {
@@ -558,8 +567,9 @@ fn account_status_label(rt: &crate::model::AccountRuntime) -> String {
     state::account_label(rt.status, &rt.detail).to_string()
 }
 
-fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
+fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
     log(&shared, Level::Info, "engine started");
+    ADOPTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
     let cfg = { lock(&shared).config.clone() };
     let mut guard = Guard::new(snapshot(&shared).len());
@@ -643,7 +653,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
     }
 
     // Fire every client now; nothing waits for a slow account.
-    launch_all(&cfg, &shared, &stop);
+    launch_all(&cfg, &shared, &stop, resume);
 
     {
         let mut s = lock(&shared);
@@ -677,7 +687,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
             }
         }
 
-        // Everything with a user id and a place, in one batched presence call.
+        // Every account with a user id and a place is monitored.
         let targets: Vec<(usize, Account)> = accounts
             .into_iter()
             .filter(|(_, a)| {
@@ -715,7 +725,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
             guard = Guard::new(snapshot(&shared).len());
             exec_watch.clear();
             prev_session.clear();
-            launch_all(&cfg, &shared, &stop);
+            launch_all(&cfg, &shared, &stop, false);
             continue;
         }
 
@@ -783,6 +793,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                     let fg_ref = &fg_map;
                     let pad_ref = &pad_map;
                     let mut views = probe_views.remove(&pad_c).unwrap_or_default();
+                    seed_adopted(&pad_c, &mut views, now_epoch() as f64);
                     let mut pkgs: Vec<String> = by_pad
                         .iter()
                         .filter(|(p, _)| *p == pad_c)
@@ -1891,7 +1902,7 @@ impl Drop for LaunchQueueGuard {
 /// Public entry: marks the queue as Launching right away and runs the serial
 /// launch loop on its own thread so the engine keeps polling and the UI keeps
 /// updating per client during the initial launch.
-fn launch_all(cfg: &Config, shared: &SharedRef, stop: &Arc<AtomicBool>) {
+fn launch_all(cfg: &Config, shared: &SharedRef, stop: &Arc<AtomicBool>, resume: bool) {
     let accounts = snapshot(shared);
     for (idx, acc) in accounts {
         let uid = acc.user_id.trim();
@@ -1916,11 +1927,11 @@ fn launch_all(cfg: &Config, shared: &SharedRef, stop: &Arc<AtomicBool>) {
     let stop2 = stop.clone();
     thread::spawn(move || {
         let _guard = LaunchQueueGuard;
-        launch_worker(cfg2, shared2, stop2);
+        launch_worker(cfg2, shared2, stop2, resume);
     });
 }
 
-fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>) {
+fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
     let cfg = &cfg;
     let shared = &shared;
     let stop = &stop;
@@ -1976,6 +1987,53 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>) {
             queue.push((*idx, acc.clone(), server));
         }
 
+        // Resume: adopt clients that are still alive instead of resetting
+        // them; only the dead ones go through the launch queue.
+        if resume && !queue.is_empty() {
+            let pkgs: Vec<String> = queue
+                .iter()
+                .map(|(_, acc, _)| acc.package_or_default().to_string())
+                .collect();
+            let states = crate::device::client_states(cfg, &pad, &pkgs).unwrap_or_default();
+            let mut adopted = 0usize;
+            queue.retain(|(idx, acc, _)| {
+                let probed = states.get(acc.package_or_default()).copied();
+                let alive = matches!(
+                    probed,
+                    Some(
+                        crate::device::ClientState::InGame
+                            | crate::device::ClientState::Teleporting
+                            | crate::device::ClientState::Backgrounded
+                            | crate::device::ClientState::Starting
+                    )
+                );
+                if alive {
+                    adopted += 1;
+                    if let Some(st) = probed {
+                        ADOPTED
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((pad.clone(), acc.package_or_default().to_string(), st));
+                    }
+                    let mut g = lock(shared);
+                    if let Some(rt) = g.accounts.get_mut(*idx) {
+                        rt.status = Status::Online;
+                        rt.detail = "in game".into();
+                        rt.online_since = Some(Instant::now());
+                        rt.launching_since = None;
+                    }
+                }
+                !alive
+            });
+            if adopted > 0 {
+                log(
+                    shared,
+                    Level::Info,
+                    format!("monitoring resumed: adopted {adopted} running client(s)"),
+                );
+            }
+        }
+
         if queue.is_empty() {
             continue;
         }
@@ -1986,7 +2044,7 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>) {
 
         // Start-monitoring flow: foreground Monke, wait 2 s, kill every
         // configured Roblox client, wait 2 s, then launch them one at a time.
-        if cfg.kill_all_before_launch {
+        if cfg.kill_all_before_launch && !resume {
             let mut pkg_names: Vec<String> = queue
                 .iter()
                 .map(|(_, acc, _)| acc.package_or_default().to_string())
@@ -2084,7 +2142,7 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>) {
             // actually in a game. Bounded by launch_timeout, but extended in
             // chunks while the client's own log is still making progress.
             let base = cfg.launch_timeout.clamp(5, 900) as u64;
-            let mut deadline = Instant::now() + Duration::from_secs(base);
+            let deadline = Instant::now() + Duration::from_secs(base);
             let mut joined = false;
             let mut join_failed = false;
             let mut dead_since: Option<Instant> = None;
@@ -2281,7 +2339,7 @@ fn restart(
                     server
                 ),
             );
-            wait_online(cfg, shared, idx, account, stop);
+            wait_online(cfg, shared, account, stop);
         }
         Err(e) => {
             set_status(shared, idx, Status::Error, e.clone());
@@ -2294,18 +2352,17 @@ fn restart(
     }
 }
 
-/// Poll presence until the account is in a game, the timeout expires, or we stop.
+/// Probe the client until it is in a game, the timeout expires, or we stop.
 fn wait_online(
     cfg: &Config,
     shared: &SharedRef,
-    idx: usize,
     account: &Account,
     stop: &Arc<AtomicBool>,
 ) {
     let step = 0.5f32;
     let pkg = account.package_or_default().to_string();
     let pad = cfg.effective_pad(account);
-    let mut deadline = Instant::now() + Duration::from_secs(cfg.launch_timeout);
+    let deadline = Instant::now() + Duration::from_secs(cfg.launch_timeout);
     loop {
         if !sleep_interruptible(stop, step) {
             return;
@@ -2628,5 +2685,34 @@ mod tests {
         }
         assert!(!w.loaded);
         assert!(w.last_beat.is_none());
+    }
+}
+
+#[cfg(test)]
+mod adopt_tests {
+    use super::*;
+    use crate::device::ClientState;
+    use crate::logscan::LogState;
+
+    #[test]
+    fn adopted_clients_are_seeded_per_pad_once() {
+        ADOPTED.lock().unwrap().clear();
+        ADOPTED.lock().unwrap().push(("PAD1".into(), "free.nokaA".into(), ClientState::Starting));
+        ADOPTED.lock().unwrap().push(("PAD2".into(), "free.nokaB".into(), ClientState::Teleporting));
+        let mut views = std::collections::HashMap::new();
+        seed_adopted("PAD1", &mut views, 1000.0);
+        // A live client with pruned log history counts as in game, anchored now.
+        let v = views.get("free.nokaA").expect("seeded");
+        assert_eq!(v.state, LogState::InGame);
+        assert_eq!(v.join_epoch, 1000.0);
+        assert!(!views.contains_key("free.nokaB"), "other pad untouched");
+        // Drained: a second pass does not overwrite a live view.
+        views.get_mut("free.nokaA").unwrap().state = LogState::Disconnected;
+        seed_adopted("PAD1", &mut views, 2000.0);
+        assert_eq!(views["free.nokaA"].state, LogState::Disconnected);
+        let mut v2 = std::collections::HashMap::new();
+        seed_adopted("PAD2", &mut v2, 1000.0);
+        assert_eq!(v2["free.nokaB"].state, LogState::Teleporting);
+        assert!(v2["free.nokaB"].teleporting);
     }
 }

@@ -12,20 +12,22 @@ executor, using a native Rust engine and a Kotlin/Compose UI.
 
 ## Features
 
-- **Auto-rejoin** — per-client state from the Roblox client's own log
-  (in game / teleporting / disconnected / dead), safe kill → deep-link launch →
-  task-focus switching. No presence API needed.
+- **Auto-rejoin** — per-client state from the Roblox client's own logcat
+  output (in game / teleporting / disconnected / banned / dead), safe switch
+  away → kill → deep-link launch. No presence API needed.
 - **Executor check** — a Lua heartbeat runs inside the executor; a missing or
   silent heartbeat marks the account *Not loaded* and restarts the client after
   `exec_wait_s` (debounced, so a single missed poll does not flip the state).
 - **Multi-account** — every logged-in client on the phone is detected
   automatically (account `Username` / `UserId` from `appStorage.json`).
-- **Foreground service** — keeps monitoring alive while Roblox owns the screen;
-  restores monitoring on boot / package update.
-- **Live dashboard** — status pills, uptime, timers, executor state and a log
-  feed; dark monochrome theme with custom window chrome.
-- **No overlay / no accessibility hacks** — state lives in the app and the
-  ongoing notification.
+- **Background service** — keeps monitoring alive while Roblox owns the screen
+  (deviceidle whitelist + partial wake lock, no notification). If Android kills
+  the process or an APK update replaces it, monitoring resumes on its own and
+  adopts the clients that are still in a game instead of restarting them.
+- **Live dashboard** — responsive Compose UI (bottom bar on portrait phones,
+  icon rail or sidebar on wider screens): status pills, uptime, timers,
+  executor state, per-account actions with progress, and a filterable log.
+- **No accessibility hacks** — a 1x1 transparent overlay only forces landscape.
 - **Discord webhooks** (optional) and per-account place overrides.
 
 ## Repository layout
@@ -38,7 +40,7 @@ executor, using a native Rust engine and a Kotlin/Compose UI.
 │   ├── android-res/    launcher icons used by cargo-apk
 │   └── icons/          Lucide SVG sources
 ├── examples/           sanitized example monke-config.json
-├── docs/               architecture notes
+
 ├── README.md
 └── LICENSE (MIT)
 ```
@@ -47,12 +49,12 @@ executor, using a native Rust engine and a Kotlin/Compose UI.
 
 ```
 ┌────────────────────────── Android app (Kotlin/Compose) ─────────────────────────┐
-│ MainActivity  ──  Native (JNI)  ──  MonkeService (foreground service)           │
+│ MainActivity  ──  Native (JNI)  ──  MonkeService (background service)           │
 └───────────────────────────────────┬─────────────────────────────────────────────┘
                                     │ JNI: startEngine / status / accounts / logs
 ┌───────────────────────────────────┴─────────────────────────────────────────────┐
 │                         Rust engine (libmonke_app.so)                           │
-│  engine loop ── device::client_probes()  → per-client log state                │
+│  engine loop ── device::probe_script()   → per-client logcat state             │
 │              ── device::read_heartbeats() → executor loaded / missing          │
 │              ── safe launch/kill scripts (root shell: su / vu / sh)            │
 │              ── config: /data/data/com.monke.tool/files/monke-config.json      │
@@ -60,18 +62,16 @@ executor, using a native Rust engine and a Kotlin/Compose UI.
 ```
 
 - **State detection** is log-only: each client's
-  `/data/data/<pkg>/files/appData/logs/*_last.log` supplies join lines,
-  place ids, teleport/disconnect markers. The engine keeps a single writer for
+  `logcat -s Roblox --pid=<pid>` output supplies join lines, place ids,
+  ready/teleport/disconnect markers. The engine keeps a single writer for
   every resolved state (`Online` / `Teleporting` / `Backgrounded` /
   `Restarting` / `Disconnected` / `Offline`) with monotonic timers.
-- **Foreground switching** uses `am task focus <taskId>` on existing tasks;
-  launching uses a direct VIEW deep link to
+- **Foreground switching** resumes existing tasks with
+  `am start -f 0x10020000`; launching uses a direct VIEW deep link to
   `<pkg>/com.roblox.client.ActivityProtocolLaunch`.
 - **Executor heartbeat**: `engine::HEARTBEAT_LUA` is installed into every
   autoexec folder and writes `monke_exec_<user>.json` every 0.5 s once the game
   is loaded and `LocalPlayer` exists.
-
-More detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Build
 
@@ -131,8 +131,10 @@ Post-install on a phone:
 ```bash
 cmd appops set com.monke.tool SYSTEM_ALERT_WINDOW allow
 cmd appops set com.monke.tool GET_USAGE_STATS allow
-am start-foreground-service -n com.monke.tool/.MonkeService
 ```
+
+Then open Monke and press **Start monitoring** (or reboot: the boot receiver
+starts monitoring).
 
 ## Configuration
 

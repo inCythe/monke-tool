@@ -274,7 +274,7 @@ fn sample_round_rect(x: f32, y: f32, w: f32, h: f32, rx: f32) -> Vec<(f32, f32)>
 fn tokenize(d: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut num = String::new();
-    let mut push = |n: &mut String, out: &mut Vec<String>| {
+    let push = |n: &mut String, out: &mut Vec<String>| {
         if !n.is_empty() {
             out.push(std::mem::take(n));
         }
@@ -373,7 +373,7 @@ fn parse_path(d: &str) -> Vec<Vec<(f32, f32)>> {
     let mut i = 0usize;
     let mut cmd = 'M';
 
-    let mut num = |i: &mut usize| -> f32 {
+    let num = |i: &mut usize| -> f32 {
         let v = toks.get(*i).and_then(|t| t.parse::<f32>().ok()).unwrap_or(0.0);
         *i += 1;
         v

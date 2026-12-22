@@ -17,15 +17,15 @@ class BootReceiver : BroadcastReceiver() {
                 Native.ensureDisplay()
                 OrientationOverlay.applyFromConfig(context)
             }
-            // On boot there are no running Roblox clients, so opening the UI
-            // and starting monitoring is fine. On a package update (installing
-            // a new APK) the clients are still running: do NOT open Monke and
-            // do NOT auto-start monitoring (Start monitoring foregrounds Monke
-            // and kills/relaunches every client), so the clients keep playing
-            // untouched until the user starts monitoring.
-            if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) {
+            if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+                // APK update: the Roblox clients are still playing. Do not open
+                // Monke and do not reset anything; if monitoring was on before
+                // the update, resume it and adopt the running clients.
+                MonkeService.resume(context)
+            } else {
+                // Boot: no client is running yet, so a fresh start is safe.
                 runCatching { Native.openMonke() }
-                runCatching { MonkeService.start(context) }
+                MonkeService.start(context)
             }
             pending.finish()
         }.apply { isDaemon = true }.start()

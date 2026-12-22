@@ -1,8 +1,8 @@
 //! Domain types and persistence for Monke Tool.
 //!
-//! Mirrors the behaviour of the original Python tool: accounts are Roblox
-//! users monitored through the presence API; when one drops offline the app
-//! force-restarts the matching client package into a configured place.
+//! Accounts are Roblox clients (one package each) whose state comes from the
+//! client's logcat output; when one drops, the engine relaunches that package
+//! into its configured place.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -76,6 +76,9 @@ pub fn parse_target(server: &str) -> String {
         None => format!("roblox://placeId={place}"),
     }
 }
+
+/// Serializes load-modify-save of `monke-config.json` (see `Config::update`).
+static CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub const DEFAULT_CHECK_INTERVAL: u64 = 60;
 pub const DEFAULT_DOUBLE_CHECK_INTERVAL: u64 = 15;
@@ -207,8 +210,6 @@ pub struct Config {
     pub kill_all_before_launch: bool,
     /// Seconds the engine waits for a launched client's pid to appear.
     pub launch_wait_s: u32,
-    /// Pause between staggered client launches, in seconds.
-    pub launch_gap_s: u32,
     /// How long a teleport may stay in flight before it is treated as a
     /// failed teleport and the client is rejoined.
     pub teleport_grace_s: u64,
@@ -274,7 +275,6 @@ impl Default for Config {
             adb_serial: String::new(),
             kill_all_before_launch: true,
             launch_wait_s: 30,
-            launch_gap_s: 6,
             teleport_grace_s: 180,
             exec_wait_s: 180,
             exec_check: true,
@@ -361,6 +361,38 @@ impl Config {
             },
             Err(_) => Self::default(),
         }
+    }
+
+    /// Load, change and save the config as one step. Every writer on the
+    /// phone (account sync, Settings, account buttons) goes through here so
+    /// two of them cannot interleave and drop each other's changes.
+    /// Keep shell calls out of `f`: it runs while the lock is held.
+    pub fn update<R>(f: impl FnOnce(&mut Config) -> R) -> Result<(Config, R), String> {
+        let _guard = CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = Self::load();
+        let out = f(&mut cfg);
+        cfg.save()?;
+        Ok((cfg, out))
+    }
+
+    /// Overlay every key of a settings JSON object onto this config, except
+    /// `accounts`: the account list belongs to account sync and the account
+    /// buttons, so a Settings save can never undo a scan or a logout that
+    /// happened while the screen was open. Unknown keys are ignored.
+    pub fn merge_settings(
+        &mut self,
+        incoming: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), String> {
+        let mut base = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
+        if let Some(obj) = base.as_object_mut() {
+            for (k, v) in incoming {
+                if k != "accounts" {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        *self = serde_json::from_value(base).map_err(|e| format!("invalid settings: {e}"))?;
+        Ok(())
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -510,5 +542,38 @@ pub fn fmt_duration(secs: u64) -> String {
         format!("{m}m {s:02}s")
     } else {
         format!("{s}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_settings_keeps_accounts_and_applies_keys() {
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            username: "A".into(),
+            package: "free.nokaA".into(),
+            ..Default::default()
+        });
+        let incoming = serde_json::json!({
+            "exec_wait_s": 99,
+            "webhook_url": "https://example.invalid/hook",
+            "accounts": [],
+            "not_a_setting": true
+        });
+        cfg.merge_settings(incoming.as_object().unwrap()).unwrap();
+        assert_eq!(cfg.exec_wait_s, 99);
+        assert_eq!(cfg.webhook_url, "https://example.invalid/hook");
+        assert_eq!(cfg.accounts.len(), 1, "settings must never replace accounts");
+    }
+
+    #[test]
+    fn merge_settings_rejects_wrong_types() {
+        let mut cfg = Config::default();
+        let incoming = serde_json::json!({ "exec_wait_s": "soon" });
+        assert!(cfg.merge_settings(incoming.as_object().unwrap()).is_err());
+        assert_eq!(cfg.exec_wait_s, 180, "failed merge leaves the config alone");
     }
 }

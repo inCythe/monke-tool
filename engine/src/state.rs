@@ -193,11 +193,10 @@ fn push_log(s: &mut Shared, level: Level, msg: impl Into<String>) {
     }
     s.logs.push(LogEntry { at, level, msg });
     if s.logs.len() > MAX_LOGS {
-        let drop = s.logs.len() - MAX_LOGS;
-        s.logs.drain(0..drop);
+        let excess = s.logs.len() - MAX_LOGS;
+        s.logs.drain(0..excess);
     }
     s.revision = s.revision.wrapping_add(1);
-    drop(s);
     wake();
 }
 

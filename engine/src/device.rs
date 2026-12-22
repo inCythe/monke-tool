@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[cfg_attr(not(windows), allow(unused_mut))]
 fn hidden(mut cmd: Command) -> Command {
     #[cfg(windows)]
     {
@@ -625,11 +626,15 @@ const LOG_MARKERS: &str = concat!(
 /// One shell round trip: pid + activity record, then Roblox logcat lines that
 /// match a marker. `incremental` reads only lines after the per-package cursor
 /// (the engine's poll loop); otherwise the newest markers in the buffer are
-/// returned (one-off UI queries). Output is capped well under the transport's
-/// 2000-char limit; never echoes a marker word (the shell's own stdout lands
-/// in logcat under another tag).
-fn probe_script(pkgs: &[&str], incremental: bool) -> String {
-    let mut script = String::from(
+/// returned (one-off UI queries). `cold` packages have no session view in
+/// this engine process yet (fresh start, process restart, APK update): their
+/// cursor file is ignored and the scan starts at the client's process start,
+/// so a client that joined before this engine existed is still seen in game.
+/// Output is capped well under the transport's 2000-char limit; never echoes
+/// a marker word (the shell's own stdout lands in logcat under another tag).
+fn probe_script(pkgs: &[&str], cold: &[&str], incremental: bool) -> String {
+    let mut script = format!("COLD=\" {} \"; ", cold.join(" "));
+    script.push_str(
         "if [ ! -s /data/local/tmp/.monke_act ] || [ $(( $(date +%s) - $(stat -c %Y /data/local/tmp/.monke_act 2>/dev/null || echo 0) )) -gt 2 ]; then if mkdir /data/local/tmp/.monke_act.lock 2>/dev/null; then T=/data/local/tmp/.monke_act.$$; dumpsys activity activities > $T 2>/dev/null && mv $T /data/local/tmp/.monke_act; rmdir /data/local/tmp/.monke_act.lock 2>/dev/null; else sleep 1; fi; fi; for p in ",
     );
     script.push_str(&pkgs.join(" "));
@@ -638,7 +643,7 @@ fn probe_script(pkgs: &[&str], incremental: bool) -> String {
     );
     if incremental {
         script.push_str(
-            r#"C=/data/local/tmp/monke_lc_$p; W=/data/local/tmp/monke_lc_new_$p; CP=$(cut -d' ' -f1 $C 2>/dev/null); CE=$(cut -d' ' -f2 $C 2>/dev/null); if [ "$CP" != "$pid" ]; then echo "NEW|$p"; CE=$(stat -c %Y /proc/$pid 2>/dev/null); fi; logcat -d -v epoch -s Roblox --pid=$pid 2>/dev/null | awk -v c="$CE" -v w="$W" -v p="$p" '$1+0>c { t=$1; last=t; sub(/^[ 	]*[0-9.]+ +[0-9]+ +[0-9]+ +[A-Z] +[A-Za-z0-9_.]+ *: ?/, ""); if ($0 ~ /"#,
+            r#"C=/data/local/tmp/monke_lc_$p; W=/data/local/tmp/monke_lc_new_$p; CP=$(cut -d' ' -f1 $C 2>/dev/null); CE=$(cut -d' ' -f2 $C 2>/dev/null); case "$COLD" in *" $p "*) CP="";; esac; if [ "$CP" != "$pid" ]; then echo "NEW|$p"; CE=$(stat -c %Y /proc/$pid 2>/dev/null); fi; logcat -d -v epoch -s Roblox --pid=$pid 2>/dev/null | awk -v c="$CE" -v w="$W" -v p="$p" '$1+0>c { t=$1; last=t; sub(/^[ 	]*[0-9.]+ +[0-9]+ +[0-9]+ +[A-Z] +[A-Za-z0-9_.]+ *: ?/, ""); if ($0 ~ /"#,
         );
     } else {
         script.push_str(
@@ -719,7 +724,12 @@ fn probe_round(
     pkgs.sort_unstable();
     pkgs.dedup();
 
-    let script = probe_script(&pkgs, incremental);
+    let cold: Vec<&str> = pkgs
+        .iter()
+        .copied()
+        .filter(|p| !views.contains_key(*p))
+        .collect();
+    let script = probe_script(&pkgs, &cold, incremental);
     let out = run_script(cfg, pad_code, &script)?;
     let mut states: std::collections::HashMap<String, ClientState> =
         std::collections::HashMap::new();
@@ -849,7 +859,7 @@ pub fn window_slot_rects() -> [(i32, i32, i32, i32); 4] {
 
 /// Shell script that writes each package's AppCloner window prefs to its slot
 /// (top-left, top-right, bottom-left, bottom-right). Preserves file owner/mode.
-pub fn layout_window_script(cfg: &Config, packages: &[String]) -> String {
+pub fn layout_window_script(packages: &[String]) -> String {
     let mut pkgs: Vec<String> = Vec::new();
     for p in packages {
         let p = p.trim().to_string();
@@ -889,7 +899,7 @@ pub fn apply_window_layout(cfg: &Config, pad_code: &str) {
     if pkgs.is_empty() {
         return;
     }
-    let script = layout_window_script(cfg, &pkgs);
+    let script = layout_window_script(&pkgs);
     let _ = run_script(cfg, pad_code, &script);
 }
 
@@ -1788,7 +1798,7 @@ mod tests {
     #[test]
     fn probe_scripts_stay_small_and_watch_markers() {
         for incremental in [true, false] {
-            let s = super::probe_script(&["free.nokaA", "free.nokaB"], incremental);
+            let s = super::probe_script(&["free.nokaA", "free.nokaB"], &["free.nokaB"], incremental);
             assert!(s.len() < 4096, "probe script too long: {}", s.len());
             assert!(s.contains("head -c 1750"));
             assert!(s.contains("raiseTeleportInitFailedEvent"));
@@ -1801,6 +1811,16 @@ mod tests {
                 assert!(!s.contains("monke_lc_"));
             }
         }
+    }
+
+    #[test]
+    fn cold_packages_ignore_the_cursor_file() {
+        let s = super::probe_script(&["free.nokaA", "free.nokaB"], &["free.nokaA"], true);
+        assert!(s.starts_with("COLD=\" free.nokaA \"; "));
+        assert!(s.contains(r#"case "$COLD" in *" $p "*) CP="";; esac"#));
+        // A package with a session view keeps its cursor.
+        let warm = super::probe_script(&["free.nokaA"], &[], true);
+        assert!(warm.starts_with("COLD=\"  \"; "));
     }
 
     fn cfg_with(accounts: &[(&str, &str)]) -> crate::model::Config {
@@ -1820,14 +1840,13 @@ mod tests {
 
     #[test]
     fn window_layout_slots_cover_quadrants_and_write_prefs() {
-        let cfg = cfg_with(&[("a", "free.nokaA"), ("b", "free.nokaB")]);
         let r = super::window_slot_rects();
         assert_eq!(r[0], (0, 80, 800, 470));
         assert_eq!(r[1], (800, 80, 1600, 470));
         assert_eq!(r[2], (0, 510, 800, 900));
         assert_eq!(r[3], (800, 510, 1600, 900));
         let script =
-            super::layout_window_script(&cfg, &["free.nokaB".into(), "free.nokaA".into()]);
+            super::layout_window_script(&["free.nokaB".into(), "free.nokaA".into()]);
         assert!(script.contains("app_cloner_current_window_left\" value=\"0\""));
         assert!(script.contains("app_cloner_current_window_left\" value=\"800\""));
         assert!(script.contains("chown $U:$G"));
@@ -1907,8 +1926,8 @@ mod tests {
             ("restart", super::join_command(&cfg, "free.nokaB", "8304191830", true)),
             ("launch", super::launch_sequence(&cfg, "free.nokaB", "8304191830")),
             ("logout", super::logout_script(&cfg, "free.nokaB")),
-            ("probe", super::probe_script(&["free.nokaA", "free.nokaB"], true)),
-            ("probe_tail", super::probe_script(&["free.nokaA"], false)),
+            ("probe", super::probe_script(&["free.nokaA", "free.nokaB"], &["free.nokaA"], true)),
+            ("probe_tail", super::probe_script(&["free.nokaA"], &[], false)),
         ];
         for (name, s) in &scripts {
             let out = std::process::Command::new("sh")

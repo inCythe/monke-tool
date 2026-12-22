@@ -4,8 +4,9 @@ package com.monke.tool
  * Thin JNI surface over the Rust engine (`libmonke_app.so`).
  *
  * The Rust side owns the rejoin loop, root shell probing and client detection;
- * Kotlin owns everything that needs a Looper: the foreground service, the
- * notification and the floating overlay.
+ * Kotlin owns everything that needs a Looper: the service and the orientation
+ * overlay. Almost every call can reach a root shell, so call them off the main
+ * thread.
  */
 object Native {
     @Volatile
@@ -19,16 +20,17 @@ object Native {
 
     external fun version(): String
 
-    /** Starts the engine; returns "" on success or a reason it refused. */
-    external fun startEngine(): String
+    /**
+     * Starts the engine; returns "" on success or a reason it refused.
+     * `resume = true` adopts clients that are still running instead of
+     * resetting them (process restart, APK update).
+     */
+    external fun startEngine(resume: Boolean): String
 
     external fun stopEngine(): String
 
-    /** "online|total|rejoins|running(0/1)" — cheap snapshot for the UI. */
+    /** "online|total|rejoins|running(0/1)|sessionSecs" — cheap snapshot for the UI. */
     external fun status(): String
-
-    /** Most recent engine log line, for the dashboard ticker. */
-    external fun lastLog(): String
 
     /** Cached root probe summary: "root via <shell>" or "no root (...)". */
     external fun rootStatus(): String
@@ -36,17 +38,11 @@ object Native {
     /** Probe root again after the user grants it; returns the new summary. */
     external fun reprobeRoot(): String
 
-    /** Records joined by U+001E, fields by U+001F: user, status, uptime, package. */
+    /** Records joined by U+001E, fields by U+001F: user, status, uptime, package, exec, timer. */
     external fun accounts(): String
 
-    /** "avg|peak|used|total|load|diskUsed|diskTotal|clients" */
-    external fun telemetry(): String
-
-    /** Fast live metrics: "ramUsedMb|ramTotalMb|ramPct|cpuPct". */
+    /** Fast live metrics: "ramUsedMb|ramTotalMb|ramPct10|cpuPct". */
     external fun liveTelemetry(): String
-
-    /** Diagnostics: path, size and parse result of the saved config. */
-    external fun debugConfig(): String
 
     /** Log entries: "at\u001flevel\u001fmsg" joined by U+001E. */
     external fun logs(): String
@@ -54,11 +50,18 @@ object Native {
     /** The saved configuration as JSON. */
     external fun configJson(): String
 
-    /** Persists a full config JSON; returns "" on success or the error. */
-    external fun saveConfig(json: String): String
+    /**
+     * Merges a settings JSON object into the saved config. The `accounts`
+     * key is ignored, so a settings save never undoes an account change.
+     * Returns "" on success or the error.
+     */
+    external fun saveSettings(json: String): String
 
-    /** Clients found signed in on this phone. */
+    /** Clients found signed in on this phone: "user\u001fuserId\u001fpackage" joined by U+001E. */
     external fun detectAccounts(): String
+
+    /** Adds a scanned client to the config; "" on success. */
+    external fun addAccount(user: String, userId: String, pkg: String): String
 
     /** Built-in defaults as JSON, for Restore defaults. */
     external fun defaultConfig(): String
@@ -77,12 +80,9 @@ object Native {
 
     /** wm size / wm density override; 0 leaves that part alone. "" on success. */
     external fun applyDisplay(width: Int, height: Int, dpi: Int): String
-    external fun autoDisplay(): String
     /** Reapply saved resolution only if the phone drifted from it. */
     external fun ensureDisplay(): String
     external fun resetDisplay(): String
     /** BootReceiver: open Monke via `am start com.monke.tool/.MainActivity`. */
     external fun openMonke(): String
-    /** Current resumed activity component (launcher or package/activity). */
-    external fun foregroundApp(): String
 }

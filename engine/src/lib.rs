@@ -50,6 +50,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
 }
 
 fn viewport_options() -> eframe::NativeOptions {
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Monke Tool")
         // Stable id for eframe storage; keeps a stale maximized window
@@ -222,7 +223,7 @@ impl App {
         device::wake_lock::hold(true);
         // And keep the process out of Doze so the engine is never frozen.
         device::ensure_unrestricted();
-        self.engine = Some(engine::Engine::start(self.cfg.clone(), self.shared.clone()));
+        self.engine = Some(engine::Engine::start(self.cfg.clone(), self.shared.clone(), false));
     }
 
     fn stop_monitoring(&mut self) {

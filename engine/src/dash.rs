@@ -307,7 +307,7 @@ pub fn settings_page(ui: &mut egui::Ui, cfg: &mut Config) -> bool {
     ui.add_space(GAP);
     let mut exec_wait = cfg.exec_wait_s;
     let mut wait = cfg.launch_wait_s as u64;
-    let mut gap = cfg.launch_gap_s as u64;
+    let mut settle = cfg.launch_in_game_delay_s;
     ui.columns(3, |c| {
         tile(&mut c[0], "Executor wait", "Heartbeat window after each loaded join", |ui| {
             dirty |= stepper(ui, &mut exec_wait, 10, 300, 5, " s");
@@ -315,8 +315,8 @@ pub fn settings_page(ui: &mut egui::Ui, cfg: &mut Config) -> bool {
         tile(&mut c[1], "Wait for pid", "Launch wait per client", |ui| {
             dirty |= stepper(ui, &mut wait, 5, 120, 5, " s");
         });
-        tile(&mut c[2], "Launch gap", "Pause between clients", |ui| {
-            dirty |= stepper(ui, &mut gap, 0, 60, 1, " s");
+        tile(&mut c[2], "In-game settle", "Wait after a join before the next launch", |ui| {
+            dirty |= stepper(ui, &mut settle, 0, 60, 1, " s");
         });
     });
     ui.add_space(GAP);
@@ -349,7 +349,7 @@ pub fn settings_page(ui: &mut egui::Ui, cfg: &mut Config) -> bool {
     cfg.teleport_grace_s = grace;
     cfg.exec_wait_s = exec_wait;
     cfg.launch_wait_s = wait as u32;
-    cfg.launch_gap_s = gap as u32;
+    cfg.launch_in_game_delay_s = settle;
 
     ui.add_space(GAP);
     section(ui, "Webhook", "Discord status message and event alerts");

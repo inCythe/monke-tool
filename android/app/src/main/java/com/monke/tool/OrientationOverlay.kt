@@ -47,8 +47,6 @@ object OrientationOverlay {
         view = null
     }
 
-    fun orientationEnabled(): Boolean = view != null
-
     /** Shows or hides the overlay from the saved `landscape` config flag. */
     fun applyFromConfig(ctx: Context) {
         Native.load()

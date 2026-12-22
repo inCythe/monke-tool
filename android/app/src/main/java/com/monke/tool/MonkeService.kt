@@ -4,44 +4,116 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
+import java.io.File
 
 /**
  * Keeps the process alive while monitoring is on. No notification: the
  * service runs as a plain background service and the engine holds its own
  * partial wake lock (deviceidle whitelist is applied when monitoring starts).
+ *
+ * `want_running` records whether the user left monitoring on. When Android
+ * kills the process (memory pressure) and restarts this sticky service, or an
+ * APK update replaces the app, monitoring is resumed in place: clients that
+ * are still in a game are adopted, not killed and relaunched.
  */
 class MonkeService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putBoolean(KEY_WANT_RUNNING, false).apply()
-            // Stopping touches root shells; keep it off the main thread so the
-            // UI stays responsive.
-            Thread {
-                runCatching { Native.stopEngine() }
-                stopSelf()
-            }.apply { isDaemon = true }.start()
-            return START_NOT_STICKY
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        when (intent?.action) {
+            ACTION_STOP -> {
+                prefs.edit().putBoolean(KEY_WANT_RUNNING, false).apply()
+                // Stopping touches root shells; keep it off the main thread.
+                Thread {
+                    runCatching { Native.stopEngine() }
+                    stopSelf()
+                }.apply { isDaemon = true }.start()
+                return START_NOT_STICKY
+            }
+            ACTION_START -> {
+                prefs.edit().putBoolean(KEY_WANT_RUNNING, true).apply()
+                startEngine(resume = false)
+            }
+            ACTION_COMMAND -> {
+                // The process may have been restarted just for this command:
+                // pick monitoring back up if it was left on (no-op if running).
+                if (prefs.getBoolean(KEY_WANT_RUNNING, false)) startEngine(resume = true)
+                runCommand(intent, startId)
+                return if (prefs.getBoolean(KEY_WANT_RUNNING, false)) START_STICKY else START_NOT_STICKY
+            }
+            else -> {
+                // Sticky restart after a process kill (null intent) or an
+                // explicit resume: only if monitoring was left on.
+                if (!prefs.getBoolean(KEY_WANT_RUNNING, false)) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                startEngine(resume = true)
+            }
         }
+        return START_STICKY
+    }
 
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-            .putBoolean(KEY_WANT_RUNNING, true).apply()
-        // Native.startEngine() runs root-shell probes and an account scan, so
-        // it must never block the main thread.
+    /** Native.startEngine() runs root-shell probes and an account scan, so it
+     *  must never block the main thread. */
+    private fun startEngine(resume: Boolean) {
         Thread {
             Native.load()
-            val refusal = runCatching { Native.startEngine() }.getOrElse { it.message ?: "engine failed" }
+            val refusal = runCatching { Native.startEngine(resume) }
+                .getOrElse { it.message ?: "engine failed" }
             if (refusal.isNotEmpty()) {
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putBoolean(KEY_WANT_RUNNING, false).apply()
+                    .putBoolean(KEY_WANT_RUNNING, false)
+                    .putString(KEY_LAST_ERROR, refusal)
+                    .apply()
                 stopSelf()
             } else {
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove(KEY_LAST_ERROR).apply()
                 runCatching { Native.ensureDisplay() }
                 runCatching { OrientationOverlay.applyFromConfig(this) }
             }
         }.apply { isDaemon = true }.start()
-        return START_STICKY
+    }
+
+    /**
+     * One account/config command from outside the UI (the desktop dashboard
+     * over a root shell): `am startservice -n com.monke.tool/.MonkeService
+     * -a com.monke.tool.COMMAND --es op <op> [--es user <name>] --es id <id>`.
+     * The engine code that the app's own buttons use does the work, so every
+     * kill goes through the foreground guard and every config write through
+     * the config lock. The result lands in `files/cmd/<id>` as `OK <msg>` or
+     * `ERR <msg>`; the caller reads and deletes it.
+     */
+    private fun runCommand(intent: Intent, startId: Int) {
+        val op = intent.getStringExtra("op").orEmpty()
+        val user = intent.getStringExtra("user").orEmpty()
+        val id = intent.getStringExtra("id").orEmpty().filter { it.isLetterOrDigit() || it == '-' }.take(40)
+        Thread {
+            Native.load()
+            val err = runCatching {
+                when (op) {
+                    "launch" -> Native.launchAccount(user)
+                    "stop" -> Native.stopAccount(user)
+                    "rejoin" -> Native.rejoinAccount(user)
+                    "kill" -> Native.killAccount(user)
+                    "logout" -> Native.logoutAccount(user)
+                    "delete" -> Native.deleteAccount(user)
+                    "logout_all" -> Native.logoutAllAccounts()
+                    "sync" -> { Native.syncAccounts(); "" }
+                    else -> "unknown op '$op'"
+                }
+            }.getOrElse { it.message ?: "failed" }
+            if (id.isNotEmpty()) {
+                runCatching {
+                    val dir = File(filesDir, "cmd").apply { mkdirs() }
+                    val tmp = File(dir, "$id.tmp")
+                    tmp.writeText(if (err.isEmpty()) "OK $op ${user.ifEmpty { "all" }}" else "ERR $err")
+                    tmp.renameTo(File(dir, id))
+                }
+            }
+            // A command alone must not keep the service alive.
+            if (!getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_WANT_RUNNING, false)) stopSelfResult(startId)
+        }.apply { isDaemon = true }.start()
     }
 
     override fun onDestroy() {
@@ -56,14 +128,34 @@ class MonkeService : Service() {
     companion object {
         const val PREFS = "monke_prefs"
         const val KEY_WANT_RUNNING = "want_running"
+        /** Why the last start was refused (no root, no accounts), for the UI. */
+        const val KEY_LAST_ERROR = "last_error"
+        const val ACTION_START = "com.monke.tool.START"
         const val ACTION_STOP = "com.monke.tool.STOP"
+        const val ACTION_RESUME = "com.monke.tool.RESUME"
+        const val ACTION_COMMAND = "com.monke.tool.COMMAND"
 
-        fun start(ctx: Context) {
-            ctx.startService(Intent(ctx, MonkeService::class.java))
+        fun wantRunning(ctx: Context): Boolean =
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_WANT_RUNNING, false)
+
+        fun lastError(ctx: Context): String =
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LAST_ERROR, "") ?: ""
+
+        /** Fresh start from the Start button or boot: resets every client. */
+        fun start(ctx: Context) = send(ctx, ACTION_START)
+
+        fun stop(ctx: Context) = send(ctx, ACTION_STOP)
+
+        /** Resume monitoring that was left on, adopting running clients.
+         *  Does nothing when monitoring is off or the engine already runs. */
+        fun resume(ctx: Context) {
+            if (wantRunning(ctx)) send(ctx, ACTION_RESUME)
         }
 
-        fun stop(ctx: Context) {
-            ctx.startService(Intent(ctx, MonkeService::class.java).setAction(ACTION_STOP))
+        private fun send(ctx: Context, action: String) {
+            runCatching {
+                ctx.startService(Intent(ctx, MonkeService::class.java).setAction(action))
+            }
         }
     }
 }

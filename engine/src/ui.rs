@@ -40,15 +40,6 @@ impl Page {
         }
     }
 
-    fn hint(self) -> &'static str {
-        match self {
-            Page::Dashboard => "Live fleet health, per device and per account",
-            Page::Accounts => "Accounts are grouped by the phone they run on",
-            Page::Devices => "Where shell commands run",
-            Page::Settings => "Intervals, place and webhook",
-            Page::Logs => "Everything the engine has done this session",
-        }
-    }
 
     fn key(self) -> &'static str {
         match self {
@@ -102,7 +93,7 @@ pub fn card(
         .response;
 
     let hover = ui.ctx().animate_bool_with_time(
-        egui::Id::new(("card-hover", id)),
+        egui::Id::unique(("card-hover", id)),
         resp.hovered(),
         t::ANIM_FAST,
     );
@@ -120,20 +111,6 @@ pub fn card(
         );
     }
     resp
-}
-
-/// Fixed-size cell for manual grids: the child reports the full cell rect so
-/// column widths and row heights stay exactly where we put them.
-fn fixed_cell<R>(
-    ui: &mut egui::Ui,
-    w: f32,
-    h: f32,
-    add: impl FnOnce(&mut egui::Ui) -> R,
-) -> egui::InnerResponse<R> {
-    ui.allocate_ui_with_layout(vec2(w, h), Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_size(vec2(w, h));
-        add(ui)
-    })
 }
 
 /// Row with a flexing left block and a right-hand action cluster.
@@ -163,7 +140,7 @@ fn field_width(ui: &egui::Ui) -> f32 {
 }
 
 pub fn page_enter(ctx: &egui::Context, page: Page) -> f32 {
-    let id = egui::Id::new(("page-start", page.key()));
+    let id = egui::Id::unique(("page-start", page.key()));
     let now = ctx.input(|i| i.time);
     let start = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || now));
     t::ease_out(((now - start) as f32) / t::ANIM)
@@ -303,6 +280,8 @@ pub fn icon_button(
     resp
 }
 
+// Desktop window chrome only; the Android build has no title bar buttons.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn win_button(ui: &mut egui::Ui, icon: icons::Icon, danger: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 26.0), Sense::click());
     if resp.hovered() {
@@ -358,10 +337,11 @@ pub fn titlebar(
     total: usize,
     maximized: bool,
 ) -> TitlebarAction {
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
     let mut act = TitlebarAction::default();
     let bar = ui.max_rect();
 
-    let drag = ui.interact(bar, ui.id().with("titlebar_drag"), Sense::click_and_drag());
+    let drag = ui.interact(bar, ui.scope_id().with("titlebar_drag"), Sense::click_and_drag());
     #[cfg(not(target_os = "android"))]
     {
         if drag.drag_started() {
@@ -444,7 +424,7 @@ fn nav(ui: &mut egui::Ui, bar: Rect, page: &mut Page) {
                 .size()
                 .x;
             let open = ui.ctx().animate_bool_with_time(
-                egui::Id::new(("nav-sel", p.key())),
+                egui::Id::unique(("nav-sel", p.key())),
                 *page == p,
                 t::ANIM,
             );
@@ -481,7 +461,7 @@ fn nav(ui: &mut egui::Ui, bar: Rect, page: &mut Page) {
         let rect = Rect::from_min_size(pos2(x, island.top() + 3.0), vec2(w, H));
         x += w + 2.0;
         let resp = ui
-            .interact(rect, ui.id().with(("nav", p.key())), Sense::click())
+            .interact(rect, ui.scope_id().with(("nav", p.key())), Sense::click())
             .on_hover_text(p.title());
         if resp.clicked() {
             *page = p;

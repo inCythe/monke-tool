@@ -4,11 +4,11 @@
 //! notification, floating overlay — while this side owns the rejoin engine:
 //! root shell probing, client detection and the launch/rejoin loop.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use jni::objects::JClass;
-use jni::sys::{jint, jstring};
+use jni::sys::{jboolean, jint, jstring};
 use jni::JNIEnv;
 
 use crate::engine::Engine;
@@ -22,6 +22,9 @@ struct Runtime {
 
 static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
 
+/// The runtime lock guards only the engine handle. Hold it for a field read or
+/// swap, never across a shell call: every UI poll needs the shared state, and a
+/// 120 s root-shell timeout under this lock froze the whole dashboard.
 fn runtime() -> MutexGuard<'static, Runtime> {
     RUNTIME
         .get_or_init(|| {
@@ -35,48 +38,38 @@ fn runtime() -> MutexGuard<'static, Runtime> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Clone of the shared-state handle, with the runtime lock already released.
+fn shared_ref() -> SharedRef {
+    runtime().shared.clone()
+}
 
-/// Keep the saved accounts in step with the clients on this phone.
-///
-/// Runs on a short throttle whenever the UI or engine asks for state:
-/// - the config has no accounts yet -> fill it from what the phone has
-/// - a package changed account (username / user_id) -> update that account
-/// - a new client package appeared -> add it
-/// - the default place is empty -> adopt the place a client is in
+fn engine_running() -> bool {
+    runtime().engine.is_some()
+}
+
+/// Set while `startEngine` is between its checks and the engine handle being
+/// stored, so a double tap cannot start two engines.
+static STARTING: AtomicBool = AtomicBool::new(false);
+
 /// How often the Android engine rescans appStorage and reloads the config
 /// while monitoring. Kept in step with the poll interval so a manual logout or
 /// a fresh sign-in is picked up within one loop instead of after a delay.
 const SYNC_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
-pub(crate) fn sync_accounts(shared: &SharedRef) {
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    static MISSING: Mutex<Option<std::collections::HashMap<String, u32>>> = Mutex::new(None);
-
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = *last {
-            if t.elapsed() < SYNC_EVERY {
-                return;
-            }
-        }
-        *last = Some(Instant::now());
-    }
-
-    let mut cfg = Config::load();
-    let pad = if cfg.pad_code.trim().is_empty() {
-        "local".to_string()
-    } else {
-        cfg.pad_code.trim().to_string()
-    };
+/// Apply one sync pass to a config. Returns true when anything changed.
+/// - a package changed account (username / user_id) -> update that account
+/// - a new client package appeared -> add it
+/// - a package confirmed gone 5 times in a row -> remove it
+/// - the default place is empty -> adopt the place a client is in
+fn apply_sync(
+    cfg: &mut Config,
+    detected: Option<&[crate::device::DetectedApp]>,
+    gone: &[String],
+    place: Option<&str>,
+    pad: &str,
+) -> bool {
     let mut changed = false;
-
-    // A successful scan may legitimately be empty (no clients), but transient
-    // shell failures are now retried inside detect_accounts. Only add valid
-    // entries; never remove accounts just because a scan missed them.
-    let detected = crate::device::detect_accounts(&cfg, &pad).ok();
-    if let Some(found) = &detected {
+    if let Some(found) = detected {
         for d in found {
             match cfg.accounts.iter_mut().find(|a| a.package == d.package) {
                 Some(existing) => {
@@ -92,135 +85,204 @@ pub(crate) fn sync_accounts(shared: &SharedRef) {
                         user_id: d.user_id.clone(),
                         package: d.package.clone(),
                         server: String::new(),
-                        pad_code: pad.clone(),
+                        pad_code: pad.to_string(),
                     });
                     changed = true;
                 }
             }
         }
     }
-
-    // Auto-remove an uninstalled client only after it has been confirmed
-    // missing several times in a row, and never while the engine is running.
-    // This prevents a single transient root-shell/package-check result from
-    // wiping the account list.
-    if !cfg.accounts.is_empty() {
-        let running = { crate::state::lock(shared).running };
-        let pkgs: Vec<String> = {
-            let mut v: Vec<String> = cfg
-                .accounts
-                .iter()
-                .map(|a| a.package_or_default().trim().to_string())
-                .filter(|p| !p.is_empty())
-                .collect();
-            v.sort();
-            v.dedup();
-            v
-        };
-        if !pkgs.is_empty() {
-            if running {
-                let mut m = MISSING.lock().unwrap_or_else(|e| e.into_inner());
-                *m = None;
-            } else {
-                let mut script = String::new();
-                for p in &pkgs {
-                    script.push_str(&format!(
-                        "if [ -d /data/data/{p} ] || [ -d /data/user/0/{p} ]; then echo \"PKG {p} yes\"; else echo \"PKG {p} no\"; fi; "
-                    ));
-                }
-                if let Ok(out) = crate::device::run_script(&cfg, &pad, &script) {
-                    let mut seen_any = false;
-                    let mut gone_now: Vec<String> = Vec::new();
-                    let mut present_now: Vec<String> = Vec::new();
-                    for line in out.lines() {
-                        if let Some(rest) = line.trim().strip_prefix("PKG ") {
-                            if let Some(pkg) = rest.strip_suffix(" yes") {
-                                seen_any = true;
-                                present_now.push(pkg.trim().to_string());
-                            } else if let Some(pkg) = rest.strip_suffix(" no") {
-                                seen_any = true;
-                                gone_now.push(pkg.trim().to_string());
-                            }
-                        }
-                    }
-                    if seen_any {
-                        let mut m = MISSING.lock().unwrap_or_else(|e| e.into_inner());
-                        let map = m.get_or_insert_with(std::collections::HashMap::new);
-                        // Detected accounts are proof the package/data exists.
-                        if let Some(found) = &detected {
-                            for d in found {
-                                present_now.push(d.package.clone());
-                            }
-                        }
-                        for p in &present_now {
-                            map.remove(p);
-                        }
-                        let mut gone: Vec<String> = Vec::new();
-                        for p in &gone_now {
-                            let streak = map.entry(p.clone()).or_insert(0);
-                            *streak += 1;
-                            if *streak >= 5 {
-                                gone.push(p.clone());
-                            }
-                        }
-                        if !gone.is_empty() {
-                            let before = cfg.accounts.len();
-                            cfg.accounts.retain(|a| {
-                                !gone.contains(&a.package_or_default().trim().to_string())
-                            });
-                            if cfg.accounts.len() != before {
-                                changed = true;
-                                for p in &gone {
-                                    map.remove(p);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if !gone.is_empty() {
+        let before = cfg.accounts.len();
+        cfg.accounts
+            .retain(|a| !gone.contains(&a.package_or_default().trim().to_string()));
+        changed |= cfg.accounts.len() != before;
     }
-
-    if cfg.default_server.trim().is_empty() && !cfg.accounts.is_empty() {
-        let pkgs: Vec<String> = cfg.accounts.iter().map(|a| a.package.clone()).collect();
-        if let Ok(probes) = crate::device::client_probes(&cfg, &pad, &pkgs) {
-            let mut names: Vec<&String> = probes.keys().collect();
-            names.sort();
-            if let Some(p) = names
-                .iter()
-                .filter_map(|n| probes.get(*n))
-                .find(|p| !p.place_id.is_empty() && p.place_id != "0")
-            {
-                cfg.default_server = p.place_id.clone();
-                changed = true;
-            }
+    if let Some(p) = place {
+        if cfg.default_server.trim().is_empty() && !cfg.accounts.is_empty() {
+            cfg.default_server = p.to_string();
+            changed = true;
         }
     }
     if cfg.pad_code.trim().is_empty() {
-        cfg.pad_code = pad;
+        cfg.pad_code = pad.to_string();
         changed = true;
     }
+    changed
+}
 
-    if changed {
-        match cfg.save() {
-            Ok(()) => log::info!(
-                "accounts synced: {} account(s), place {}",
-                cfg.accounts.len(),
-                cfg.default_server
-            ),
-            Err(e) => log::warn!("account sync save failed: {e}"),
+/// Keep the saved accounts in step with the clients on this phone.
+///
+/// All shell work (account scan, package check, place probe) runs first with
+/// no lock held; only the final merge into the config file is serialized
+/// through `Config::update`, so Settings edits made meanwhile are kept.
+pub(crate) fn sync_accounts(shared: &SharedRef) {
+    use std::time::Instant;
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    static MISSING: Mutex<Option<std::collections::HashMap<String, u32>>> = Mutex::new(None);
+
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = *last {
+            if t.elapsed() < SYNC_EVERY {
+                return;
+            }
+        }
+        *last = Some(Instant::now());
+    }
+
+    let snap = Config::load();
+    let pad = if snap.pad_code.trim().is_empty() {
+        "local".to_string()
+    } else {
+        snap.pad_code.trim().to_string()
+    };
+
+    // A successful scan may legitimately be empty (no clients); transient
+    // shell failures are retried inside detect_accounts. Only add valid
+    // entries; never remove accounts just because a scan missed them.
+    let detected = crate::device::detect_accounts(&snap, &pad).ok();
+
+    // Auto-remove an uninstalled client only after it has been confirmed
+    // missing five times in a row, and never while the engine is running.
+    let mut gone: Vec<String> = Vec::new();
+    let running = crate::state::lock(shared).running;
+    let pkgs: Vec<String> = {
+        let mut v: Vec<String> = snap
+            .accounts
+            .iter()
+            .map(|a| a.package_or_default().trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    if running {
+        *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    } else if !pkgs.is_empty() {
+        let mut script = String::new();
+        for p in &pkgs {
+            script.push_str(&format!(
+                "if [ -d /data/data/{p} ] || [ -d /data/user/0/{p} ]; then echo \"PKG {p} yes\"; else echo \"PKG {p} no\"; fi; "
+            ));
+        }
+        if let Ok(out) = crate::device::run_script(&snap, &pad, &script) {
+            let mut seen_any = false;
+            let mut gone_now: Vec<String> = Vec::new();
+            let mut present_now: Vec<String> = Vec::new();
+            for line in out.lines() {
+                if let Some(rest) = line.trim().strip_prefix("PKG ") {
+                    if let Some(pkg) = rest.strip_suffix(" yes") {
+                        seen_any = true;
+                        present_now.push(pkg.trim().to_string());
+                    } else if let Some(pkg) = rest.strip_suffix(" no") {
+                        seen_any = true;
+                        gone_now.push(pkg.trim().to_string());
+                    }
+                }
+            }
+            if seen_any {
+                let mut m = MISSING.lock().unwrap_or_else(|e| e.into_inner());
+                let map = m.get_or_insert_with(std::collections::HashMap::new);
+                // Detected accounts are proof the package/data exists.
+                if let Some(found) = &detected {
+                    present_now.extend(found.iter().map(|d| d.package.clone()));
+                }
+                for p in &present_now {
+                    map.remove(p);
+                }
+                for p in &gone_now {
+                    let streak = map.entry(p.clone()).or_insert(0);
+                    *streak += 1;
+                    if *streak >= 5 {
+                        gone.push(p.clone());
+                    }
+                }
+                for p in &gone {
+                    map.remove(p);
+                }
+            }
         }
     }
+
+    let mut place: Option<String> = None;
+    if snap.default_server.trim().is_empty() && !snap.accounts.is_empty() {
+        let pkgs: Vec<String> = snap.accounts.iter().map(|a| a.package.clone()).collect();
+        if let Ok(probes) = crate::device::client_probes(&snap, &pad, &pkgs) {
+            let mut names: Vec<&String> = probes.keys().collect();
+            names.sort();
+            place = names
+                .iter()
+                .filter_map(|n| probes.get(*n))
+                .find(|p| !p.place_id.is_empty() && p.place_id != "0")
+                .map(|p| p.place_id.clone());
+        }
+    }
+
+    // Write only when something actually differs (dry run on the snapshot).
+    let mut dry = snap.clone();
+    let would_change = apply_sync(&mut dry, detected.as_deref(), &gone, place.as_deref(), &pad);
+    let cfg = if would_change {
+        match Config::update(|c| apply_sync(c, detected.as_deref(), &gone, place.as_deref(), &pad)) {
+            Ok((c, _)) => {
+                log::info!(
+                    "accounts synced: {} account(s), place {}",
+                    c.accounts.len(),
+                    c.default_server
+                );
+                c
+            }
+            Err(e) => {
+                log::warn!("account sync save failed: {e}");
+                dry
+            }
+        }
+    } else {
+        snap
+    };
 
     let mut guard = crate::state::lock(shared);
     // While running, the engine's runtime rows must always mirror the config
     // (including when the list was empty after an earlier removal). When
     // stopped, keep runtime empty so the UI reads live client states instead.
-    let accounts = cfg.accounts.clone();
     if guard.running || !guard.accounts.is_empty() {
-        crate::state::sync_accounts(&mut guard, &accounts);
+        crate::state::sync_accounts(&mut guard, &cfg.accounts);
     }
     guard.config = cfg;
+}
+
+/// Client states while the engine is stopped, for `status` and `accounts`.
+/// Both are polled back to back every second; one probe serves both.
+fn stopped_states(
+    cfg: &Config,
+) -> std::collections::HashMap<String, crate::device::ClientState> {
+    use std::time::{Duration, Instant};
+    type Cache = Option<(
+        Instant,
+        Vec<String>,
+        std::collections::HashMap<String, crate::device::ClientState>,
+    )>;
+    static CACHE: Mutex<Cache> = Mutex::new(None);
+    let mut pkgs: Vec<String> = cfg
+        .accounts
+        .iter()
+        .map(|a| a.package_or_default().to_string())
+        .collect();
+    pkgs.sort();
+    pkgs.dedup();
+    if pkgs.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, key, states)) = cache.as_ref() {
+        if at.elapsed() < Duration::from_millis(1500) && *key == pkgs {
+            return states.clone();
+        }
+    }
+    let states = crate::device::client_states(cfg, "local", &pkgs).unwrap_or_default();
+    *cache = Some((Instant::now(), pkgs, states.clone()));
+    states
 }
 
 fn jstring_out(env: &mut JNIEnv, value: &str) -> jstring {
@@ -253,22 +315,46 @@ pub extern "system" fn Java_com_monke_tool_Native_version<'l>(
 }
 
 /// Returns "" when the engine started, otherwise the reason it refused.
+///
+/// `resume` is for recovering monitoring that was already on (process killed,
+/// APK updated): clients still in a game are adopted instead of being killed
+/// and relaunched.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_monke_tool_Native_startEngine<'l>(
     mut env: JNIEnv<'l>,
     _class: JClass<'l>,
+    resume: jboolean,
 ) -> jstring {
     init_logging();
-    let mut rt = runtime();
-    sync_accounts(&rt.shared);
-
-    if rt.engine.is_some() {
+    if engine_running() || STARTING.swap(true, Ordering::SeqCst) {
         return jstring_out(&mut env, "");
     }
+    struct StartingFlag;
+    impl Drop for StartingFlag {
+        fn drop(&mut self) {
+            STARTING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _starting = StartingFlag;
+    let resume = resume != 0;
+    let shared = shared_ref();
 
+    // Shell work first, with no lock held.
+    sync_accounts(&shared);
+    if !crate::device::have_root() {
+        crate::device::reprobe_root();
+    }
+    if !crate::device::have_root() {
+        let info = crate::device::probe_root().summary();
+        return jstring_out(&mut env, &format!("root required: {info}"));
+    }
     let cfg = Config::load();
+    if cfg.accounts.is_empty() {
+        return jstring_out(&mut env, "no accounts configured");
+    }
+
     {
-        let mut s = crate::state::lock(&rt.shared);
+        let mut s = crate::state::lock(&shared);
         s.config = cfg.clone();
         // The engine's launch queue is built from the *runtime* accounts, not
         // the config; without this it starts and then does nothing.
@@ -282,24 +368,9 @@ pub extern "system" fn Java_com_monke_tool_Native_startEngine<'l>(
         s.running = true;
         s.started = std::time::Instant::now();
     }
-
-    if !crate::device::have_root() {
-        crate::device::reprobe_root();
-    }
-    if !crate::device::have_root() {
-        crate::state::lock(&rt.shared).running = false;
-        let info = crate::device::probe_root().summary();
-        return jstring_out(&mut env, &format!("root required: {info}"));
-    }
-
-    if cfg.accounts.is_empty() {
-        crate::state::lock(&rt.shared).running = false;
-        return jstring_out(&mut env, "no accounts configured");
-    }
-
-    let shared = rt.shared.clone();
-    rt.engine = Some(Engine::start(cfg, shared));
-    log::info!("engine started from kotlin");
+    let engine = Engine::start(cfg, shared.clone(), resume);
+    runtime().engine = Some(engine);
+    log::info!("engine started from kotlin (resume={resume})");
     jstring_out(&mut env, "")
 }
 
@@ -308,22 +379,24 @@ pub extern "system" fn Java_com_monke_tool_Native_stopEngine<'l>(
     mut env: JNIEnv<'l>,
     _class: JClass<'l>,
 ) -> jstring {
-    let mut rt = runtime();
-    if let Some(engine) = rt.engine.take() {
+    let engine = runtime().engine.take();
+    if let Some(engine) = engine {
         engine.signal_stop();
         engine.stop_async();
     }
+    let shared = shared_ref();
     // Stopping monitoring closes every Roblox client, exactly the way the
-    // periodic kill-all does it: bring this app to the front, then pkill every
-    // configured package.
+    // periodic kill-all does it: bring this app to the front, then force-stop
+    // every configured package.
     let cfg = {
-        let s = crate::state::lock(&rt.shared);
+        let s = crate::state::lock(&shared);
         if s.config.accounts.is_empty() {
-            Config::load()
+            None
         } else {
-            s.config.clone()
+            Some(s.config.clone())
         }
-    };
+    }
+    .unwrap_or_else(Config::load);
     let pkgs: Vec<String> = cfg
         .accounts
         .iter()
@@ -331,21 +404,20 @@ pub extern "system" fn Java_com_monke_tool_Native_stopEngine<'l>(
         .filter(|p| !p.is_empty())
         .collect();
     if !pkgs.is_empty() {
-        // Stop is pressed from inside this app, so it is already foregrounded:
-        // no need to bring it forward again. Just kill every client (two passes
-        // to catch one that was mid-launch).
+        // The foreground guard exits the script (code 42) if Monke cannot be
+        // brought to the front, so the kill never hits the focused app.
         let fg = crate::device::monke_foreground_script();
         let kill = crate::device::kill_all_script(&pkgs);
         let script = format!("{fg}; {kill}");
         let res = crate::device::run_script(&cfg, &cfg.pad_code, &script);
         match res {
             Ok(_) => crate::state::log(
-                &rt.shared,
+                &shared,
                 crate::model::Level::Action,
                 format!("monitoring stopped: closed {} client(s)", pkgs.len()),
             ),
             Err(e) => crate::state::log(
-                &rt.shared,
+                &shared,
                 crate::model::Level::Error,
                 format!("monitoring stopped: kill failed: {e}"),
             ),
@@ -354,7 +426,7 @@ pub extern "system" fn Java_com_monke_tool_Native_stopEngine<'l>(
     {
         // Drop the engine's runtime rows: with the engine stopped the UI asks
         // the logs for each client's state instead of showing stale statuses.
-        let mut s = crate::state::lock(&rt.shared);
+        let mut s = crate::state::lock(&shared);
         s.running = false;
         s.accounts.clear();
     }
@@ -436,21 +508,22 @@ pub extern "system" fn Java_com_monke_tool_Native_applyDisplay<'l>(
 ) -> jstring {
     init_logging();
     if width > 0 && height > 0 {
-        let mut cfg = Config::load();
-        cfg.screen_width = width.max(0) as u32;
-        cfg.screen_height = height.max(0) as u32;
-        cfg.screen_dpi = smallest_width_dp.max(0) as u32;
-        if let Err(e) = cfg.save() {
-            return jstring_out(&mut env, &format!("save failed: {e}"));
-        }
-        let rt = runtime();
-        crate::state::lock(&rt.shared).config = cfg;
+        let cfg = match Config::update(|cfg| {
+            cfg.screen_width = width.max(0) as u32;
+            cfg.screen_height = height.max(0) as u32;
+            cfg.screen_dpi = smallest_width_dp.max(0) as u32;
+        }) {
+            Ok((cfg, ())) => cfg,
+            Err(e) => return jstring_out(&mut env, &format!("save failed: {e}")),
+        };
+        let shared = shared_ref();
+        crate::state::lock(&shared).config = cfg;
     }
     match apply_display_now(width, height, smallest_width_dp) {
         Ok(desc) => {
-            let rt = runtime();
+            let shared = shared_ref();
             crate::state::log(
-                &rt.shared,
+                &shared,
                 crate::model::Level::Action,
                 format!("display set: {desc}"),
             );
@@ -460,22 +533,6 @@ pub extern "system" fn Java_com_monke_tool_Native_applyDisplay<'l>(
     }
 }
 
-/// Called when the app opens: apply the saved resolution automatically.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_monke_tool_Native_autoDisplay<'l>(
-    mut env: JNIEnv<'l>,
-    _class: JClass<'l>,
-) -> jstring {
-    init_logging();
-    let cfg = Config::load();
-    if cfg.screen_width > 0 && cfg.screen_height > 0 {
-        let w = cfg.screen_width as i32;
-        let h = cfg.screen_height as i32;
-        let d = cfg.screen_dpi as i32;
-        let _ = apply_display_now(w, h, d);
-    }
-    jstring_out(&mut env, "")
-}
 
 /// Background display watchdog: reapply the saved resolution only when the
 /// phone drifted (reboot, VM reset, another app changed it).
@@ -505,9 +562,9 @@ pub extern "system" fn Java_com_monke_tool_Native_resetDisplay<'l>(
     let script = "wm size reset; wm density reset; wm set-fix-to-user-rotation disabled; wm set-user-rotation free";
     match crate::device::run_on_this_device(script) {
         Ok(_) => {
-            let rt = runtime();
+            let shared = shared_ref();
             crate::state::log(
-                &rt.shared,
+                &shared,
                 crate::model::Level::Action,
                 "display reset to defaults".to_string(),
             );
@@ -551,22 +608,6 @@ pub extern "system" fn Java_com_monke_tool_Native_openMonke<'l>(
     jstring_out(&mut env, "")
 }
 
-/// Current resumed activity component (e.g. launcher vs free.nokaA/...).
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_monke_tool_Native_foregroundApp<'l>(
-    mut env: JNIEnv<'l>,
-    _class: JClass<'l>,
-) -> jstring {
-    init_logging();
-    let cfg = Config::load();
-    let pad = if cfg.pad_code.trim().is_empty() {
-        "local".to_string()
-    } else {
-        cfg.pad_code.trim().to_string()
-    };
-    let fg = crate::device::foreground_component(&cfg, &pad);
-    jstring_out(&mut env, fg.trim())
-}
 
 /// "online|total|rejoins|running" — the four numbers the UI shows.
 #[unsafe(no_mangle)]
@@ -574,8 +615,8 @@ pub extern "system" fn Java_com_monke_tool_Native_status<'l>(
     mut env: JNIEnv<'l>,
     _class: JClass<'l>,
 ) -> jstring {
-    let rt = runtime();
-    let mut s = crate::state::lock(&rt.shared);
+    let shared = shared_ref();
+    let mut s = crate::state::lock(&shared);
     // The dashboard asks before the engine starts; load the saved config so the
     // totals are real instead of zero.
     if s.config.accounts.is_empty() {
@@ -595,53 +636,30 @@ pub extern "system" fn Java_com_monke_tool_Native_status<'l>(
         0
     };
     // Engine stopped: no runtime rows, ask the logs who is actually in game.
-    let online = if s.accounts.is_empty() {
-        let pkgs: Vec<String> = s
-            .config
-            .accounts
-            .iter()
-            .map(|a| a.package_or_default().to_string())
-            .collect();
-        crate::device::client_states(&s.config, "local", &pkgs)
-            .map(|st| {
-                st.values()
-                    .filter(|v| {
-                    matches!(
-                        v,
-                        crate::device::ClientState::InGame
-                            | crate::device::ClientState::Teleporting
-                            | crate::device::ClientState::Backgrounded
-                            | crate::device::ClientState::Starting
-                    )
-                })
-                    .count()
-            })
-            .unwrap_or(0)
-    } else {
-        online
-    };
+    // The probe is a shell call, so it runs after the state lock is released.
+    let stopped_cfg = s.accounts.is_empty().then(|| s.config.clone());
     drop(s);
+    let online = match stopped_cfg {
+        Some(cfg) => stopped_states(&cfg)
+            .values()
+            .filter(|v| {
+                matches!(
+                    v,
+                    crate::device::ClientState::InGame
+                        | crate::device::ClientState::Teleporting
+                        | crate::device::ClientState::Backgrounded
+                        | crate::device::ClientState::Starting
+                )
+            })
+            .count(),
+        None => online,
+    };
     jstring_out(
         &mut env,
         &format!("{online}|{total}|{rejoins}|{}|{session_secs}", u8::from(running)),
     )
 }
 
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_monke_tool_Native_lastLog<'l>(
-    mut env: JNIEnv<'l>,
-    _class: JClass<'l>,
-) -> jstring {
-    let rt = runtime();
-    let line = {
-        let s = crate::state::lock(&rt.shared);
-        s.logs
-            .last()
-            .map(|l| format!("{} {}", l.level.tag().trim(), l.msg))
-            .unwrap_or_default()
-    };
-    jstring_out(&mut env, &line)
-}
 
 /// Accounts for the dashboard, records separated by U+001E and fields by
 /// U+001F: username, status, uptime, package.
@@ -651,8 +669,8 @@ pub extern "system" fn Java_com_monke_tool_Native_accounts<'l>(
     _class: JClass<'l>,
 ) -> jstring {
     init_logging();
-    let rt = runtime();
-    let mut s = crate::state::lock(&rt.shared);
+    let shared = shared_ref();
+    let mut s = crate::state::lock(&shared);
     if s.config.accounts.is_empty() {
         s.config = Config::load();
     }
@@ -660,18 +678,15 @@ pub extern "system" fn Java_com_monke_tool_Native_accounts<'l>(
     // Before the engine runs there is no runtime state, so show what is
     // configured; otherwise the dashboard would claim there are no accounts.
     if s.accounts.is_empty() {
-        // Engine stopped: still show the truth per client. The log-file check
-        // tells a running client from a dead one without any engine.
-        let pkgs: Vec<String> = s
-            .config
-            .accounts
-            .iter()
-            .map(|a| a.package_or_default().to_string())
-            .collect();
-        let states = crate::device::client_states(&s.config, "local", &pkgs)
-            .unwrap_or_default();
-        let exec_flag = if s.config.exec_check { "missing" } else { "" };
-        for a in &s.config.accounts {
+        // Engine stopped: still show the truth per client. The probe is a
+        // shell call, so it runs after the state lock is released.
+        let cfg = s.config.clone();
+        drop(s);
+        let states = stopped_states(&cfg);
+        // No engine means no executor check is running: show no executor pill
+        // rather than a "not loaded" that nothing is measuring.
+        let exec_flag = "";
+        for a in &cfg.accounts {
             let label = states
                 .get(a.package_or_default())
                 .map(|st| match st {
@@ -697,7 +712,6 @@ pub extern "system" fn Java_com_monke_tool_Native_accounts<'l>(
             out.push_str(exec_flag);
             out.push('\u{1f}');
         }
-        drop(s);
         return jstring_out(&mut env, &out);
     }
     let show_exec = s.config.exec_check;
@@ -737,35 +751,6 @@ pub extern "system" fn Java_com_monke_tool_Native_accounts<'l>(
     jstring_out(&mut env, &out)
 }
 
-/// "avgMem|peakMem|memUsed|memTotal|load1|diskUsed|diskTotal|clients"
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_monke_tool_Native_telemetry<'l>(
-    mut env: JNIEnv<'l>,
-    _class: JClass<'l>,
-) -> jstring {
-    let rt = runtime();
-    let s = crate::state::lock(&rt.shared);
-    let mut avg = 0.0f32;
-    let mut peak = 0.0f32;
-    let (mut used, mut total) = (0u32, 0u32);
-    let mut load = 0.0f32;
-    let (mut du, mut dt) = (0.0f32, 0.0f32);
-    let count = s.telemetry.len();
-    for d in &s.telemetry {
-        let scale = d.mem_total_mb as f32 / 100.0;
-        let len = d.history.len().max(1) as f32;
-        avg += d.history.iter().map(|x| x.mem * scale).sum::<f32>() / len;
-        peak += d.history.iter().map(|x| x.mem * scale).fold(0.0, f32::max);
-        used += d.mem_used_mb;
-        total += d.mem_total_mb;
-        load = d.load1;
-        du += d.disk_used_gb;
-        dt += d.disk_total_gb;
-    }
-    drop(s);
-    let text = format!("{avg:.0}|{peak:.0}|{used}|{total}|{load:.2}|{du:.1}|{dt:.1}|{count}");
-    jstring_out(&mut env, &text)
-}
 
 /// (last_total, last_idle, last_good_pct)
 static CPU_LAST: std::sync::Mutex<(u64, u64, u64)> = std::sync::Mutex::new((0, 0, 0));
@@ -898,32 +883,6 @@ pub extern "system" fn Java_com_monke_tool_Native_liveTelemetry<'l>(
     jstring_out(&mut env, &text)
 }
 
-/// Diagnostics for the config path: "path|exists|bytes|accounts|error".
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_monke_tool_Native_debugConfig<'l>(
-    mut env: JNIEnv<'l>,
-    _class: JClass<'l>,
-) -> jstring {
-    let path = Config::config_path();
-    let text = std::fs::read_to_string(&path);
-    let (bytes, parsed) = match &text {
-        Ok(t) => (
-            t.len(),
-            match serde_json::from_str::<Config>(t) {
-                Ok(c) => format!("{} accounts", c.accounts.len()),
-                Err(e) => format!("parse error: {e}"),
-            },
-        ),
-        Err(e) => (0, format!("read error: {e}")),
-    };
-    let msg = format!(
-        "{}|exists={}|bytes={bytes}|{parsed}",
-        path.display(),
-        path.exists()
-    );
-    log::warn!("config check: {msg}");
-    jstring_out(&mut env, &msg)
-}
 
 /// Log entries, newest last: "at\u001flevel\u001fmsg" joined by \u001e.
 #[unsafe(no_mangle)]
@@ -931,8 +890,8 @@ pub extern "system" fn Java_com_monke_tool_Native_logs<'l>(
     mut env: JNIEnv<'l>,
     _class: JClass<'l>,
 ) -> jstring {
-    let rt = runtime();
-    let s = crate::state::lock(&rt.shared);
+    let shared = shared_ref();
+    let s = crate::state::lock(&shared);
     let mut out = String::new();
     for e in s.logs.iter().rev().take(120).rev() {
         if !out.is_empty() {
@@ -959,9 +918,8 @@ pub extern "system" fn Java_com_monke_tool_Native_configJson<'l>(
     jstring_out(&mut env, &text)
 }
 
-/// Persist a full config JSON, returning "" on success.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_monke_tool_Native_saveConfig<'l>(
+pub extern "system" fn Java_com_monke_tool_Native_saveSettings<'l>(
     mut env: JNIEnv<'l>,
     _class: JClass<'l>,
     json: jni::objects::JString<'l>,
@@ -970,21 +928,76 @@ pub extern "system" fn Java_com_monke_tool_Native_saveConfig<'l>(
         Ok(v) => v.into(),
         Err(e) => return jstring_out(&mut env, &format!("bad json arg: {e}")),
     };
-    let cfg: Config = match serde_json::from_str(&text) {
-        Ok(c) => c,
-        Err(e) => return jstring_out(&mut env, &format!("invalid config: {e}")),
+    let incoming = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(serde_json::Value::Object(m)) => m,
+        Ok(_) => return jstring_out(&mut env, "invalid settings: not an object"),
+        Err(e) => return jstring_out(&mut env, &format!("invalid settings: {e}")),
     };
-    let rt = runtime();
-    {
-        let mut s = crate::state::lock(&rt.shared);
-        s.config = cfg.clone();
-    }
-    match cfg.save() {
-        Ok(()) => {
-            crate::state::log(&rt.shared, crate::model::Level::Ok, "settings saved");
+    match Config::update(|cfg| cfg.merge_settings(&incoming)) {
+        Ok((cfg, Ok(()))) => {
+            crate::state::lock(&shared_ref()).config = cfg;
             jstring_out(&mut env, "")
         }
+        Ok((_, Err(e))) => jstring_out(&mut env, &e),
         Err(e) => jstring_out(&mut env, &format!("write failed: {e}")),
+    }
+}
+
+/// Add a client found by the phone scan. "" on success (also when the
+/// package is already configured).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_addAccount<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    user: jni::objects::JString<'l>,
+    user_id: jni::objects::JString<'l>,
+    package: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let user: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
+    let uid: String = env.get_string(&user_id).map(|v| v.into()).unwrap_or_default();
+    let pkg: String = env.get_string(&package).map(|v| v.into()).unwrap_or_default();
+    if user.trim().is_empty() || pkg.trim().is_empty() {
+        return jstring_out(&mut env, "missing username or package");
+    }
+    let res = Config::update(|cfg| {
+        if cfg
+            .accounts
+            .iter()
+            .any(|a| a.package == pkg || a.username.eq_ignore_ascii_case(&user))
+        {
+            return false;
+        }
+        let pad = if cfg.pad_code.trim().is_empty() {
+            "local".to_string()
+        } else {
+            cfg.pad_code.trim().to_string()
+        };
+        cfg.accounts.push(crate::model::Account {
+            username: user.trim().to_string(),
+            user_id: uid.trim().to_string(),
+            package: pkg.trim().to_string(),
+            server: String::new(),
+            pad_code: pad,
+        });
+        true
+    });
+    match res {
+        Ok((cfg, added)) => {
+            let shared = shared_ref();
+            {
+                let mut s = crate::state::lock(&shared);
+                if s.running || !s.accounts.is_empty() {
+                    crate::state::sync_accounts(&mut s, &cfg.accounts);
+                }
+                s.config = cfg;
+            }
+            if added {
+                crate::state::log(&shared, crate::model::Level::Action, format!("account added: {user} ({pkg})"));
+            }
+            jstring_out(&mut env, "")
+        }
+        Err(e) => jstring_out(&mut env, &e),
     }
 }
 
@@ -1023,10 +1036,10 @@ pub extern "system" fn Java_com_monke_tool_Native_launchAccount<'l>(
 ) -> jstring {
     init_logging();
     let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
-    let rt = runtime();
+    let shared = shared_ref();
     let cfg = Config::load();
     let account = {
-        let s = crate::state::lock(&rt.shared);
+        let s = crate::state::lock(&shared);
         s.accounts
             .iter()
             .map(|a| a.account.clone())
@@ -1039,10 +1052,10 @@ pub extern "system" fn Java_com_monke_tool_Native_launchAccount<'l>(
     let server = cfg.effective_server(&account);
     let pkg = account.package_or_default().to_string();
     let cmd = crate::device::launch_sequence(&cfg, &pkg, &server);
-    crate::state::log(&rt.shared, crate::model::Level::Action, format!("manual launch {name}"));
+    crate::state::log(&shared, crate::model::Level::Action, format!("manual launch {name}"));
     match crate::device::run_on_this_device(&cmd) {
         Ok(_) => {
-            let mut s = crate::state::lock(&rt.shared);
+            let mut s = crate::state::lock(&shared);
             if let Some(rt) = s
                 .accounts
                 .iter_mut()
@@ -1063,7 +1076,7 @@ pub extern "system" fn Java_com_monke_tool_Native_launchAccount<'l>(
             jstring_out(&mut env, "")
         }
         Err(e) => {
-            crate::state::log(&rt.shared, crate::model::Level::Error, format!("manual launch {name} failed: {e}"));
+            crate::state::log(&shared, crate::model::Level::Error, format!("manual launch {name} failed: {e}"));
             jstring_out(&mut env, &e)
         }
     }
@@ -1077,10 +1090,10 @@ pub extern "system" fn Java_com_monke_tool_Native_stopAccount<'l>(
 ) -> jstring {
     init_logging();
     let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
-    let rt = runtime();
+    let shared = shared_ref();
     let cfg = Config::load();
     let account = {
-        let s = crate::state::lock(&rt.shared);
+        let s = crate::state::lock(&shared);
         s.accounts
             .iter()
             .map(|a| a.account.clone())
@@ -1092,7 +1105,7 @@ pub extern "system" fn Java_com_monke_tool_Native_stopAccount<'l>(
     };
     let pkg = account.package_or_default();
     let cmd = crate::device::kill_script(&cfg, pkg);
-    crate::state::log(&rt.shared, crate::model::Level::Action, format!("manual stop {name}"));
+    crate::state::log(&shared, crate::model::Level::Action, format!("manual stop {name}"));
     let res = crate::device::run_on_this_device(&cmd);
     let gone = crate::device::run_on_this_device(&format!("pidof {pkg} 2>/dev/null"))
         .map(|o| o.trim().is_empty())
@@ -1100,7 +1113,7 @@ pub extern "system" fn Java_com_monke_tool_Native_stopAccount<'l>(
     let res = if res.is_err() && gone { Ok(String::new()) } else { res };
     match res {
         Ok(_) => {
-            let mut s = crate::state::lock(&rt.shared);
+            let mut s = crate::state::lock(&shared);
             if let Some(rt) = s
                 .accounts
                 .iter_mut()
@@ -1120,7 +1133,7 @@ pub extern "system" fn Java_com_monke_tool_Native_stopAccount<'l>(
             jstring_out(&mut env, "")
         }
         Err(e) => {
-            crate::state::log(&rt.shared, crate::model::Level::Error, format!("manual stop {name} failed: {e}"));
+            crate::state::log(&shared, crate::model::Level::Error, format!("manual stop {name} failed: {e}"));
             jstring_out(&mut env, &e)
         }
     }
@@ -1134,22 +1147,22 @@ pub extern "system" fn Java_com_monke_tool_Native_rejoinAccount<'l>(
 ) -> jstring {
     init_logging();
     let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
-    let rt = runtime();
+    let shared = shared_ref();
     let cfg = Config::load();
     // Engine running: use the real rejoin flow (bookkeeping, webhook, wait).
     let idx = {
-        let s = crate::state::lock(&rt.shared);
+        let s = crate::state::lock(&shared);
         s.accounts
             .iter()
             .position(|a| a.account.username.eq_ignore_ascii_case(&name))
     };
     if let Some(idx) = idx {
-        crate::engine::rejoin_now(cfg, rt.shared.clone(), idx);
+        crate::engine::rejoin_now(cfg, shared.clone(), idx);
         return jstring_out(&mut env, "");
     }
     // No engine: plain stop + launch.
     let account = {
-        let s = crate::state::lock(&rt.shared);
+        let s = crate::state::lock(&shared);
         s.config
             .accounts
             .iter()
@@ -1161,7 +1174,7 @@ pub extern "system" fn Java_com_monke_tool_Native_rejoinAccount<'l>(
     };
     let pkg = account.package_or_default().to_string();
     let cmd = crate::device::join_command(&cfg, &pkg, &cfg.effective_server(&account), true);
-    crate::state::log(&rt.shared, crate::model::Level::Action, format!("manual rejoin {name}"));
+    crate::state::log(&shared, crate::model::Level::Action, format!("manual rejoin {name}"));
     match crate::device::run_on_this_device(&cmd) {
         Ok(_) => jstring_out(&mut env, ""),
         Err(e) => jstring_out(&mut env, &e),
@@ -1178,9 +1191,9 @@ pub extern "system" fn Java_com_monke_tool_Native_killAccount<'l>(
 ) -> jstring {
     init_logging();
     let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
-    let rt = runtime();
+    let shared = shared_ref();
     let account = {
-        let s = crate::state::lock(&rt.shared);
+        let s = crate::state::lock(&shared);
         s.accounts
             .iter()
             .map(|a| a.account.clone())
@@ -1193,13 +1206,13 @@ pub extern "system" fn Java_com_monke_tool_Native_killAccount<'l>(
     let pkg = account.package_or_default();
     let cfg = Config::load();
     let cmd = crate::device::kill_script(&cfg, pkg);
-    crate::state::log(&rt.shared, crate::model::Level::Action, format!("manual kill {name}"));
+    crate::state::log(&shared, crate::model::Level::Action, format!("manual kill {name}"));
     let res = crate::device::run_on_this_device(&cmd);
     let gone = crate::device::run_on_this_device(&format!("pidof {pkg} 2>/dev/null"))
         .map(|o| o.trim().is_empty())
         .unwrap_or(false);
     if res.is_ok() || gone {
-        let mut s = crate::state::lock(&rt.shared);
+        let mut s = crate::state::lock(&shared);
         if let Some(r) = s
             .accounts
             .iter_mut()
@@ -1220,7 +1233,7 @@ pub extern "system" fn Java_com_monke_tool_Native_killAccount<'l>(
     } else {
         let e = res.unwrap_err();
         crate::state::log(
-            &rt.shared,
+            &shared,
             crate::model::Level::Error,
             format!("manual kill {name} failed: {e}"),
         );
@@ -1253,10 +1266,10 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAccount<'l>(
 ) -> jstring {
     init_logging();
     let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
-    let rt = runtime();
+    let shared = shared_ref();
     let cfg = Config::load();
     let account = {
-        let s = crate::state::lock(&rt.shared);
+        let s = crate::state::lock(&shared);
         s.accounts
             .iter()
             .map(|a| a.account.clone())
@@ -1271,44 +1284,51 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAccount<'l>(
 
     // Remove from config/shared FIRST: the engine loop stops seeing this
     // account before the client is stopped and relaunched to the login page.
-    let mut next_cfg = Config::load();
-    let before = next_cfg.accounts.len();
-    next_cfg.accounts.retain(|a| {
-        !a.username.eq_ignore_ascii_case(&name) && !a.package.eq_ignore_ascii_case(&pkg)
-    });
-    if next_cfg.accounts.len() != before {
-        if let Err(e) = next_cfg.save() {
-            return jstring_out(&mut env, &e);
-        }
-    }
+    let (next_cfg, removed) = match Config::update(|c| {
+        let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut c.accounts)
+            .into_iter()
+            .partition(|a| {
+                a.username.eq_ignore_ascii_case(&name) || a.package.eq_ignore_ascii_case(&pkg)
+            });
+        c.accounts = keep;
+        gone
+    }) {
+        Ok(v) => v,
+        Err(e) => return jstring_out(&mut env, &e),
+    };
     {
-        let mut s = crate::state::lock(&rt.shared);
+        let mut s = crate::state::lock(&shared);
         s.config = next_cfg.clone();
         crate::state::sync_accounts(&mut s, &next_cfg.accounts);
     }
     crate::state::log(
-        &rt.shared,
+        &shared,
         crate::model::Level::Action,
         format!("manual logout {name} ({pkg})"),
     );
     let cmd = crate::device::logout_script(&cfg, &pkg);
     if let Err(e) = crate::device::run_on_this_device(&cmd) {
         // Put the account back if we could not touch the client.
-        let _ = cfg.save();
-        {
-            let mut s = crate::state::lock(&rt.shared);
-            s.config = cfg.clone();
-            crate::state::sync_accounts(&mut s, &cfg.accounts);
+        if let Ok((restored, ())) = Config::update(|c| {
+            for a in &removed {
+                if !c.accounts.iter().any(|x| x.package == a.package) {
+                    c.accounts.push(a.clone());
+                }
+            }
+        }) {
+            let mut s = crate::state::lock(&shared);
+            crate::state::sync_accounts(&mut s, &restored.accounts);
+            s.config = restored;
         }
         crate::state::log(
-            &rt.shared,
+            &shared,
             crate::model::Level::Error,
             format!("manual logout {name} failed: {e}"),
         );
         return jstring_out(&mut env, &e);
     }
     crate::state::log(
-        &rt.shared,
+        &shared,
         crate::model::Level::Action,
         format!("account logged out: {name} ({pkg}) - client at login page"),
     );
@@ -1323,7 +1343,7 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAllAccounts<'l>(
     _class: JClass<'l>,
 ) -> jstring {
     init_logging();
-    let rt = runtime();
+    let shared = shared_ref();
     let cfg = Config::load();
     let mut pkgs: Vec<String> = Vec::new();
     for a in &cfg.accounts {
@@ -1336,27 +1356,26 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAllAccounts<'l>(
         return jstring_out(&mut env, "no accounts");
     }
     let _pause = LogoutPause::new();
-    let mut next_cfg = cfg.clone();
-    next_cfg.accounts.clear();
-    if let Err(e) = next_cfg.save() {
-        return jstring_out(&mut env, &e);
-    }
+    let next_cfg = match Config::update(|c| c.accounts.clear()) {
+        Ok((c, ())) => c,
+        Err(e) => return jstring_out(&mut env, &e),
+    };
     {
-        let mut s = crate::state::lock(&rt.shared);
+        let mut s = crate::state::lock(&shared);
         s.config = next_cfg.clone();
         crate::state::sync_accounts(&mut s, &next_cfg.accounts);
     }
     // 1) stop + clear auth for every client first
     for pkg in &pkgs {
         crate::state::log(
-            &rt.shared,
+            &shared,
             crate::model::Level::Action,
             format!("manual logout all: {pkg}"),
         );
         let cmd = crate::device::logout_only_script(&cfg, pkg);
         if let Err(e) = crate::device::run_on_this_device(&cmd) {
             crate::state::log(
-                &rt.shared,
+                &shared,
                 crate::model::Level::Error,
                 format!("manual logout all {pkg} failed: {e}"),
             );
@@ -1368,7 +1387,7 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAllAccounts<'l>(
         let cmd = crate::device::login_launch_script(pkg);
         if let Err(e) = crate::device::run_on_this_device(&cmd) {
             crate::state::log(
-                &rt.shared,
+                &shared,
                 crate::model::Level::Error,
                 format!("manual logout all relaunch {pkg} failed: {e}"),
             );
@@ -1376,7 +1395,7 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAllAccounts<'l>(
         }
     }
     crate::state::log(
-        &rt.shared,
+        &shared,
         crate::model::Level::Action,
         "all accounts logged out - all clients relaunched to LauncherAliasMain".to_string(),
     );
@@ -1390,9 +1409,9 @@ pub extern "system" fn Java_com_monke_tool_Native_syncAccounts<'l>(
     mut env: JNIEnv<'l>,
     _class: JClass<'l>,
 ) -> jstring {
-    let rt = runtime();
-    sync_accounts(&rt.shared);
-    let s = crate::state::lock(&rt.shared);
+    let shared = shared_ref();
+    sync_accounts(&shared);
+    let s = crate::state::lock(&shared);
     let text = format!("{}|{}", s.config.accounts.len(), s.config.default_server);
     drop(s);
     jstring_out(&mut env, &text)
@@ -1407,24 +1426,23 @@ pub extern "system" fn Java_com_monke_tool_Native_deleteAccount<'l>(
 ) -> jstring {
     init_logging();
     let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
-    let rt = runtime();
-    let mut cfg = Config::load();
-    let before = cfg.accounts.len();
-    cfg.accounts
-        .retain(|a| !a.username.eq_ignore_ascii_case(&name));
-    if cfg.accounts.len() == before {
-        return jstring_out(&mut env, "unknown account");
-    }
-    if let Err(e) = cfg.save() {
-        return jstring_out(&mut env, &e);
-    }
+    let shared = shared_ref();
+    let cfg = match Config::update(|c| {
+        let before = c.accounts.len();
+        c.accounts.retain(|a| !a.username.eq_ignore_ascii_case(&name));
+        c.accounts.len() != before
+    }) {
+        Ok((c, true)) => c,
+        Ok((_, false)) => return jstring_out(&mut env, "unknown account"),
+        Err(e) => return jstring_out(&mut env, &e),
+    };
     {
-        let mut s = crate::state::lock(&rt.shared);
+        let mut s = crate::state::lock(&shared);
         s.config = cfg.clone();
         crate::state::sync_accounts(&mut s, &cfg.accounts);
     }
     crate::state::log(
-        &rt.shared,
+        &shared,
         crate::model::Level::Action,
         format!("account removed: {name}"),
     );

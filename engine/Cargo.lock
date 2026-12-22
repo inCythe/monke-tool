@@ -1438,7 +1438,7 @@ dependencies = [
 
 [[package]]
 name = "monke-app"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "android_logger",
  "eframe",
