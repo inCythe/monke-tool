@@ -49,5 +49,16 @@ object OrientationOverlay {
 
     fun orientationEnabled(): Boolean = view != null
 
+    /** Shows or hides the overlay from the saved `landscape` config flag. */
+    fun applyFromConfig(ctx: Context) {
+        Native.load()
+        val on = runCatching {
+            org.json.JSONObject(Native.configJson()).optBoolean("landscape", true)
+        }.getOrDefault(true)
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            if (on) show(ctx, LANDSCAPE) else hide(ctx)
+        }
+    }
+
     const val LANDSCAPE = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
 }

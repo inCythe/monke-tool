@@ -827,15 +827,8 @@ fn resume_script(pkg: &str) -> String {
 
 /// Fixed 2x2 quadrant slots for AppCloner floating windows (content rects).
 /// Slot order: top-left, top-right, bottom-left, bottom-right.
-pub fn window_slot_rects(cfg: &Config) -> [(i32, i32, i32, i32); 4] {
-    let (w, h) = if cfg.screen_width > 0 && cfg.screen_height > 0 {
-        (
-            cfg.screen_width.max(cfg.screen_height) as i32,
-            cfg.screen_width.min(cfg.screen_height) as i32,
-        )
-    } else {
-        (1600, 900)
-    };
+pub fn window_slot_rects() -> [(i32, i32, i32, i32); 4] {
+    let (w, h) = (1600, 900);
     // Tight 2x2 grid: no horizontal gap/margins. Each row leaves a header
     // strip above its content (row 1 under the status bar, row 2 between rows).
     let hdr = ((h as f64) * 40.0 / 900.0).round() as i32;
@@ -869,7 +862,7 @@ pub fn layout_window_script(cfg: &Config, packages: &[String]) -> String {
     if pkgs.is_empty() {
         return "true".to_string();
     }
-    let rects = window_slot_rects(cfg);
+    let rects = window_slot_rects();
     let mut s = String::new();
     for (i, p) in pkgs.iter().enumerate() {
         let (l, t, r, b) = rects[i % 4];
@@ -1286,56 +1279,6 @@ pub fn write_exec_request(
 pub struct Heartbeat {
     pub t: i64,
     pub token: String,
-}
-
-/// Persistent root watchdog that keeps the configured resolution/density and
-/// locked landscape rotation even after the Monke app is closed. Started with
-/// setsid from /data/local/tmp so it survives the app process (its PID lives in
-/// /data/local/tmp/monke_display_keep.pid).
-fn display_keeper_script(width: i32, height: i32, smallest_width_dp: i32) -> String {
-    let (base_w, base_h) = if width <= height {
-        (width, height)
-    } else {
-        (height, width)
-    };
-    let density = if smallest_width_dp > 0 {
-        ((base_w as f64) * 160.0 / (smallest_width_dp as f64)).round() as i32
-    } else {
-        0
-    };
-    let mut body = format!(
-        "#!/system/bin/sh\necho $$ > /data/local/tmp/monke_display_keep.pid\nW={base_w}; H={base_h}; D={density}\nwm set-fix-to-user-rotation enabled >/dev/null 2>&1\nwhile true; do\n  S=$(wm size 2>/dev/null | grep -a 'Override size' | tail -1)\n  [ \"$S\" = \"Override size: ${{W}}x${{H}}\" ] || wm size ${{W}}x${{H}} >/dev/null 2>&1\n"
-    );
-    if density > 0 {
-        body.push_str("  DN=$(wm density 2>/dev/null | grep -a 'Override density' | tail -1)\n  [ \"$DN\" = \"Override density: $D\" ] || wm density $D >/dev/null 2>&1\n");
-    }
-    body.push_str(
-        "  R=$(settings get system user_rotation 2>/dev/null | tr -d ' \\r\\n')\n  A=$(settings get system accelerometer_rotation 2>/dev/null | tr -d ' \\r\\n')\n  O=$(dumpsys display 2>/dev/null | grep -m1 'mCurrentOrientation=' | tail -1)\n  if [ \"$R\" != \"1\" ] || [ \"$A\" != \"0\" ] || [ \"$O\" != \"mCurrentOrientation=1\" ]; then\n    settings put system accelerometer_rotation 0 >/dev/null 2>&1\n    settings put system user_rotation 1 >/dev/null 2>&1\n    wm set-fix-to-user-rotation enabled >/dev/null 2>&1\n    wm set-user-rotation lock 1 >/dev/null 2>&1\n  fi\n  sleep 2\ndone\n",
-    );
-    body
-}
-
-pub fn start_display_keeper(width: i32, height: i32, smallest_width_dp: i32) -> Result<String, String> {
-    if width <= 0 || height <= 0 {
-        return Ok("disabled".into());
-    }
-    let body = display_keeper_script(width, height, smallest_width_dp);
-    let script = format!(
-        "P=$(cat /data/local/tmp/monke_display_keep.pid 2>/dev/null); [ -n \"$P\" ] && kill $P 2>/dev/null; echo {} | base64 -d > /data/local/tmp/monke_display_keep.sh; chmod 755 /data/local/tmp/monke_display_keep.sh; setsid /system/bin/sh /data/local/tmp/monke_display_keep.sh >/dev/null 2>&1 </dev/null & sleep 0.3; echo keeper-ok",
-        b64(&body)
-    );
-    run_on_this_device(&script)
-}
-
-pub fn stop_display_keeper() -> Result<String, String> {
-    let script = "P=$(cat /data/local/tmp/monke_display_keep.pid 2>/dev/null); [ -n \"$P\" ] && kill $P 2>/dev/null; rm -f /data/local/tmp/monke_display_keep.pid /data/local/tmp/monke_display_keep.sh; echo keeper-stopped";
-    run_on_this_device(script)
-}
-
-pub fn display_keeper_running() -> bool {
-    run_on_this_device("P=$(cat /data/local/tmp/monke_display_keep.pid 2>/dev/null); [ -n \"$P\" ] && kill -0 $P 2>/dev/null && echo yes || echo no")
-        .map(|o| o.contains("yes"))
-        .unwrap_or(false)
 }
 
 /// Delete the old heartbeat file(s) before arming a new executor check.
@@ -1878,7 +1821,7 @@ mod tests {
     #[test]
     fn window_layout_slots_cover_quadrants_and_write_prefs() {
         let cfg = cfg_with(&[("a", "free.nokaA"), ("b", "free.nokaB")]);
-        let r = super::window_slot_rects(&cfg);
+        let r = super::window_slot_rects();
         assert_eq!(r[0], (0, 80, 800, 470));
         assert_eq!(r[1], (800, 80, 1600, 470));
         assert_eq!(r[2], (0, 510, 800, 900));

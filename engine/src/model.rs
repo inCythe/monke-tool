@@ -250,10 +250,8 @@ pub struct Config {
     /// Delay before the next client is launched once the previous one is
     /// actually in a game (initial launch sequence).
     pub launch_in_game_delay_s: u64,
-    /// Display override applied with `wm size` / `wm density` (0 = leave alone).
-    pub screen_width: u32,
-    pub screen_height: u32,
-    pub screen_dpi: u32,
+    /// Force landscape through the app's transparent orientation overlay.
+    pub landscape: bool,
 }
 
 impl Default for Config {
@@ -288,11 +286,7 @@ impl Default for Config {
             focus_guard: true,
             check_ban: true,
             launch_in_game_delay_s: 10,
-            // Auto display setup on app open: 900x1600 base, rotated to
-            // landscape, smallest width 540dp.
-            screen_width: 900,
-            screen_height: 1600,
-            screen_dpi: 540,
+            landscape: true,
         }
     }
 }

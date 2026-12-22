@@ -103,16 +103,8 @@ private val METRIC = 28.sp
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (intent?.action == "com.monke.tool.TEST_ORIENTATION") {
-            val on = intent.getBooleanExtra("landscape", true)
-            MonkeService.setOrientation(this, if (on) OrientationOverlay.LANDSCAPE else -1)
-            finish()
-            return
-        }
         Native.load()
-        // Auto-apply the configured resolution + landscape rotation when the
-        // app opens (default 720x1080, sw 540dp -> 213 dpi).
-        bg { runCatching { Native.ensureDisplay() } }
+        OrientationOverlay.applyFromConfig(this)
         setContent { MonkeTheme { App() } }
     }
 }
@@ -713,6 +705,7 @@ private fun addAccount(user: String, pkg: String): Boolean {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsPage() {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
     var loaded by remember { mutableStateOf(false) }
     var place by remember { mutableStateOf("8304191830") }
     var timeout by remember { mutableStateOf("180") }
@@ -737,9 +730,7 @@ private fun SettingsPage() {
     var whScreenshot by remember { mutableStateOf(true) }
     var kills by remember { mutableStateOf(true) }
     var killAfter by remember { mutableStateOf("180") }
-    var scrW by remember { mutableStateOf("900") }
-    var scrH by remember { mutableStateOf("1600") }
-    var scrDpi by remember { mutableStateOf("540") }
+    var landscape by remember { mutableStateOf(true) }
     var saved by remember { mutableStateOf("") }
 
     fun reload() {
@@ -768,9 +759,7 @@ private fun SettingsPage() {
             whScreenshot = o.optBoolean("webhook_screenshot", true)
             kills = o.optBoolean("kill_all_before_launch", true)
             killAfter = o.optInt("kill_all_after_min", 180).toString()
-            scrW = o.optInt("screen_width", 900).toString()
-            scrH = o.optInt("screen_height", 1600).toString()
-            scrDpi = o.optInt("screen_dpi", 540).toString()
+            landscape = o.optBoolean("landscape", true)
         }
         loaded = true
     }
@@ -802,9 +791,7 @@ private fun SettingsPage() {
         o.put("webhook_screenshot", whScreenshot)
         o.put("kill_all_before_launch", kills)
         o.put("kill_all_after_min", killAfter.trim().toLongOrNull() ?: 180L)
-        o.put("screen_width", scrW.trim().toIntOrNull() ?: 0)
-        o.put("screen_height", scrH.trim().toIntOrNull() ?: 0)
-        o.put("screen_dpi", scrDpi.trim().toIntOrNull() ?: 0)
+        o.put("landscape", landscape)
         return o
     }
 
@@ -813,7 +800,7 @@ private fun SettingsPage() {
         loaded, place, timeout, wait, inGameDelay, poll, grace, execWait, execCheck,
         failures, lowMem, focusGuard, checkBan, webhook, webhookInterval, webhookPing,
         whAccounts, whCookies, whAccountsFile, whDevice, whEvents, whScreenshot,
-        kills, killAfter, scrW, scrH, scrDpi,
+        kills, killAfter, landscape,
     ) {
         if (!loaded) return@LaunchedEffect
         delay(500)
@@ -896,35 +883,15 @@ private fun SettingsPage() {
         }
 
         Spacer(Modifier.height(12.dp))
-        SettingsCard("Display", "Applied automatically when the app opens (0 = leave alone)") {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(Modifier.width(150.dp)) { Field("Width (px)", scrW, "900", number = true) { scrW = it } }
-                Box(Modifier.width(150.dp)) { Field("Height (px)", scrH, "1600", number = true) { scrH = it } }
-                Box(Modifier.width(150.dp)) { Field("Smallest width (dp)", scrDpi, "540", number = true) { scrDpi = it } }
-            }
-            Spacer(Modifier.height(10.dp))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                GhostButton("Apply display") {
-                    val w = scrW.trim().toIntOrNull() ?: 0
-                    val h = scrH.trim().toIntOrNull() ?: 0
-                    val d = scrDpi.trim().toIntOrNull() ?: 0
-                    bg {
-                        runCatching { Native.saveConfig(snapshot().toString()) }
-                        val err = runCatching { Native.applyDisplay(w, h, d) }.getOrElse { it.message ?: "failed" }
-                        saved = if (err.isEmpty()) "Saved" else err
-                    }
-                }
-                GhostButton("Reset display") {
-                    bg {
-                        val err = runCatching { Native.resetDisplay() }.getOrElse { it.message ?: "failed" }
-                        scrW = "0"; scrH = "0"; scrDpi = "0"
-                        runCatching { Native.saveConfig(snapshot().toString()) }
-                        saved = if (err.isEmpty()) "Saved" else err
-                    }
-                }
+        SettingsCard("Display", "Landscape uses a transparent overlay; resolution and density stay native") {
+            ToggleRow(
+                "Landscape mode",
+                "Force landscape everywhere, including the home screen",
+                landscape,
+            ) { on ->
+                landscape = on
+                if (on) OrientationOverlay.show(ctx, OrientationOverlay.LANDSCAPE)
+                else OrientationOverlay.hide(ctx)
             }
         }
 
@@ -957,9 +924,7 @@ private fun SettingsPage() {
                     whScreenshot = d.optBoolean("webhook_screenshot", true)
                     kills = d.optBoolean("kill_all_before_launch", true)
                     killAfter = d.optLong("kill_all_after_min", 180L).toString()
-                    scrW = d.optInt("screen_width", 900).toString()
-                    scrH = d.optInt("screen_height", 1600).toString()
-                    scrDpi = d.optInt("screen_dpi", 540).toString()
+                    landscape = d.optBoolean("landscape", true)
                 }
             }
             if (saved.isNotEmpty()) {

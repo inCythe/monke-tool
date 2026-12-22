@@ -14,7 +14,7 @@ class BootReceiver : BroadcastReceiver() {
         Thread {
             runCatching {
                 Native.load()
-                Native.ensureDisplay()
+                OrientationOverlay.applyFromConfig(context)
             }
             // On boot there are no running Roblox clients, so opening the UI
             // and starting monitoring is fine. On a package update (installing
