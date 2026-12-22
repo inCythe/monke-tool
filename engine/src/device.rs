@@ -1092,19 +1092,18 @@ pub fn cookie_values(
     pkgs.sort_unstable();
     pkgs.dedup();
     for pkg in pkgs {
-        let path = crate::model::Config::cookie_cache_path(pkg);
+        let tmp = format!("/data/local/tmp/monke_ck_{pkg}.txt");
         let script = format!(
-            "F=/data/data/{pkg}/app_webview/Default/Cookies; V=$(grep -aoE '_\\|WARNING[^[:space:]]+' \"$F\" 2>/dev/null | head -1); printf '%s' \"$V\" > \"{out}\"; A=$(stat -c %u /data/data/com.monke.tool); chown $A:$A \"{out}\" 2>/dev/null; chmod 600 \"{out}\" 2>/dev/null; true",
-            out = path.display()
+            "rm -f {tmp}; F=/data/data/{pkg}/app_webview/Default/Cookies; V=$(grep -aoE '_\\|WARNING[^[:space:]]+' \"$F\" 2>/dev/null | head -1); printf '%s' \"$V\" > {tmp}; A=$(stat -c %u /data/data/com.monke.tool); chown $A:$A {tmp} 2>/dev/null; chmod 600 {tmp} 2>/dev/null; true"
         );
         let _ = run_script(cfg, pad_code, &script);
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(text) = std::fs::read_to_string(&tmp) {
             let value = text.trim().to_string();
             if value.starts_with("_|WARNING") {
                 map.insert(pkg.to_string(), value);
             }
         }
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&tmp);
     }
     map
 }

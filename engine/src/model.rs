@@ -314,11 +314,6 @@ impl Config {
         Self::config_dir().join("accounts-archive.json")
     }
 
-    /// Temp file the root shell writes one package's cookie into.
-    pub fn cookie_cache_path(pkg: &str) -> PathBuf {
-        Self::config_dir().join(format!("cookie_{pkg}.tmp"))
-    }
-
     /// Where the latest screenshot PNG is written before webhook upload.
     pub fn screenshot_path() -> PathBuf {
         Self::config_dir().join("monke_shot.png")
