@@ -60,6 +60,19 @@ import org.json.JSONObject
 /** Fire-and-forget shell work; never block the UI thread. */
 private fun bg(f: () -> Unit) { Thread { runCatching(f) }.apply { isDaemon = true }.start() }
 
+private fun hasOverlayPermission(ctx: android.content.Context): Boolean =
+    runCatching { android.provider.Settings.canDrawOverlays(ctx) }.getOrDefault(false)
+
+private fun hasUsageAccess(ctx: android.content.Context): Boolean = runCatching {
+    val ops = ctx.getSystemService(android.content.Context.APP_OPS_SERVICE) as android.app.AppOpsManager
+    val mode = if (android.os.Build.VERSION.SDK_INT >= 29) {
+        ops.unsafeCheckOpNoThrow(android.app.AppOpsManager.OPSTR_GET_USAGE_STATS, android.os.Process.myUid(), ctx.packageName)
+    } else {
+        ops.checkOpNoThrow(android.app.AppOpsManager.OPSTR_GET_USAGE_STATS, android.os.Process.myUid(), ctx.packageName)
+    }
+    mode == android.app.AppOpsManager.MODE_ALLOWED
+}.getOrDefault(false)
+
 // ---- RoALT-derived design tokens (same values as the egui build) ----------
 private val Ground = Color(0xFF0A0A0A)
 private val Surface1 = Color(0xFF121212)
@@ -198,6 +211,26 @@ private fun App() {
     // Instant Start/Stop feedback: the button flips immediately while the
     // engine thread starts or stops in the background.
     var optimisticRunning by remember { mutableStateOf<Pair<Boolean, Long>?>(null) }
+    // Permission / root status shown as banners on the dashboard.
+    var overlayOk by remember { mutableStateOf(true) }
+    var usageOk by remember { mutableStateOf(true) }
+    var rootMsg by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            while (true) {
+                val o = hasOverlayPermission(ctx)
+                val u = hasUsageAccess(ctx)
+                val r = runCatching { Native.rootStatus() }.getOrDefault("")
+                withContext(Dispatchers.Main) {
+                    overlayOk = o
+                    usageOk = u
+                    rootMsg = r
+                }
+                delay(2_000)
+            }
+        }
+    }
 
     // Local 250 ms ticker: recomposes the rows so countdowns run live between
     // engine polls (the engine still drives the authoritative value).
@@ -294,7 +327,16 @@ private fun App() {
             Sidebar(tab, stUi.running, stUi.uptimeSecs, navCollapsed, { navCollapsed = it }) { tab = it }
             Box(Modifier.fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 18.dp, bottom = 20.dp)) {
                 when (tab) {
-                    Tab.Home -> Dashboard(stUi, accs, liveTel, execCheck, timerBases, uiNow) {
+                    Tab.Home -> Dashboard(
+                        stUi, accs, liveTel, execCheck, timerBases, uiNow,
+                        overlayOk, usageOk, rootMsg,
+                        onRetryRoot = {
+                            Thread {
+                                val r = runCatching { Native.reprobeRoot() }.getOrDefault("")
+                                android.os.Handler(android.os.Looper.getMainLooper()).post { rootMsg = r }
+                            }.apply { isDaemon = true }.start()
+                        },
+                    ) {
                         val target = !stUi.running
                         optimisticRunning = target to android.os.SystemClock.elapsedRealtime()
                         if (target) MonkeService.start(ctx) else MonkeService.stop(ctx)
@@ -412,7 +454,13 @@ private fun NavIcon(tab: Tab, tint: Color) {
 // ---- Dashboard -----------------------------------------------------------
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Dashboard(st: Stat, accs: List<Acc>, live: LiveTel, execCheck: Boolean, timerBases: Map<String, TimerBase>, uiNow: Long, onToggle: () -> Unit) {
+private fun Dashboard(
+    st: Stat, accs: List<Acc>, live: LiveTel, execCheck: Boolean,
+    timerBases: Map<String, TimerBase>, uiNow: Long,
+    overlayOk: Boolean, usageOk: Boolean, rootMsg: String,
+    onRetryRoot: () -> Unit, onToggle: () -> Unit,
+) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Brand()
         Spacer(Modifier.height(16.dp))
@@ -426,6 +474,48 @@ private fun Dashboard(st: Stat, accs: List<Acc>, live: LiveTel, execCheck: Boole
             PrimaryButton(if (st.running) "Stop monitoring" else "Start monitoring", st.running, onToggle)
         }
         Spacer(Modifier.height(16.dp))
+
+        val rootOk = rootMsg.startsWith("root via")
+        if (!rootOk) {
+            PermissionBanner(
+                Err,
+                "Root access required",
+                "Monke needs root to launch clients, read logs and switch apps. Grant root to Monke Tool in " +
+                    "your root manager / VSPhone root setting, then retry." +
+                    if (rootMsg.isNotBlank()) "\n${rootMsg}" else "",
+                "Retry root",
+                onRetryRoot,
+            )
+            Spacer(Modifier.height(12.dp))
+        }
+        if (!overlayOk) {
+            PermissionBanner(
+                Warn,
+                "Overlay permission needed",
+                "Lets Monke draw over Roblox clients and manage floating windows.",
+                "Grant overlay access",
+            ) {
+                val i = android.content.Intent(
+                    android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    android.net.Uri.parse("package:${ctx.packageName}"),
+                ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { ctx.startActivity(i) }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+        if (!usageOk) {
+            PermissionBanner(
+                Warn,
+                "Usage access needed",
+                "Lets Monke see which app is on screen (foreground checks and focus guard).",
+                "Grant usage access",
+            ) {
+                val i = android.content.Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { ctx.startActivity(i) }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
 
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Kpi("Accounts online", "${st.online}/${st.total}", "${st.rejoins} rejoins", Modifier.weight(1f))
@@ -1080,6 +1170,27 @@ private fun GhostButton(text: String, onClick: () -> Unit) {
             .clickable { onClick() }.padding(horizontal = 14.dp, vertical = 9.dp)
     ) {
         Text(text, color = Fg, fontSize = BODY, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun PermissionBanner(
+    color: Color,
+    title: String,
+    body: String,
+    action: String,
+    onClick: () -> Unit,
+) {
+    Card(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(title, color = color, fontSize = SUBTITLE, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(3.dp))
+                Text(body, color = Fg2, fontSize = META)
+            }
+            Spacer(Modifier.width(12.dp))
+            GhostButton(action, onClick)
+        }
     }
 }
 

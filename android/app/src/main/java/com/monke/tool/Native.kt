@@ -30,6 +30,12 @@ object Native {
     /** Most recent engine log line, for the dashboard ticker. */
     external fun lastLog(): String
 
+    /** Cached root probe summary: "root via <shell>" or "no root (...)". */
+    external fun rootStatus(): String
+
+    /** Probe root again after the user grants it; returns the new summary. */
+    external fun reprobeRoot(): String
+
     /** Records joined by U+001E, fields by U+001F: user, status, uptime, package. */
     external fun accounts(): String
 

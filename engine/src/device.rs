@@ -198,20 +198,28 @@ impl RootReport {
     }
 }
 
-static ROOT_REPORT: std::sync::OnceLock<RootReport> = std::sync::OnceLock::new();
+static ROOT_REPORT: std::sync::OnceLock<std::sync::Mutex<RootReport>> =
+    std::sync::OnceLock::new();
+
+fn root_report_cell() -> &'static std::sync::Mutex<RootReport> {
+    ROOT_REPORT.get_or_init(|| std::sync::Mutex::new(run_probe()))
+}
 
 /// Probe every candidate once and cache the outcome.
-pub fn probe_root() -> &'static RootReport {
-    ROOT_REPORT.get_or_init(run_probe)
+pub fn probe_root() -> RootReport {
+    root_report_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Probe again, ignoring the cache — used by the "check again" button after the
-/// user grants root. A successful result is kept for the rest of the session.
+/// user grants root. The fresh result (ok or not) replaces the cached one.
 pub fn reprobe_root() -> RootReport {
     let fresh = run_probe();
-    if fresh.ok() {
-        let _ = ROOT_REPORT.set(fresh.clone());
-    }
+    *root_report_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = fresh.clone();
     fresh
 }
 
@@ -250,10 +258,11 @@ fn run_probe() -> RootReport {
 /// Falls back to plain `sh` so unprivileged commands still run and surface
 /// their own errors.
 fn root_shell() -> &'static str {
-    match &probe_root().shell {
-        Some(s) => s.as_str(),
-        None => "sh",
+    if let Some(shell) = ROOT_SHELL.get() {
+        return shell.as_str();
     }
+    let _ = probe_root();
+    ROOT_SHELL.get().map(|s| s.as_str()).unwrap_or("sh")
 }
 
 /// The resolved root shell, for display in the UI/logs.
@@ -1280,8 +1289,9 @@ pub struct Heartbeat {
 }
 
 /// Persistent root watchdog that keeps the configured resolution/density and
-/// locked landscape rotation even after the Monke app is closed. Runs from
-/// /data/local/tmp via nohup as root, so it survives the app process.
+/// locked landscape rotation even after the Monke app is closed. Started with
+/// setsid from /data/local/tmp so it survives the app process (its PID lives in
+/// /data/local/tmp/monke_display_keep.pid).
 fn display_keeper_script(width: i32, height: i32, smallest_width_dp: i32) -> String {
     let (base_w, base_h) = if width <= height {
         (width, height)
@@ -1294,7 +1304,7 @@ fn display_keeper_script(width: i32, height: i32, smallest_width_dp: i32) -> Str
         0
     };
     let mut body = format!(
-        "#!/system/bin/sh\nW={base_w}; H={base_h}; D={density}\nwhile true; do\n  S=$(wm size 2>/dev/null | grep -a 'Override size' | tail -1)\n  [ \"$S\" = \"Override size: ${{W}}x${{H}}\" ] || wm size ${{W}}x${{H}} >/dev/null 2>&1\n"
+        "#!/system/bin/sh\necho $$ > /data/local/tmp/monke_display_keep.pid\nW={base_w}; H={base_h}; D={density}\nwhile true; do\n  S=$(wm size 2>/dev/null | grep -a 'Override size' | tail -1)\n  [ \"$S\" = \"Override size: ${{W}}x${{H}}\" ] || wm size ${{W}}x${{H}} >/dev/null 2>&1\n"
     );
     if density > 0 {
         body.push_str("  DN=$(wm density 2>/dev/null | grep -a 'Override density' | tail -1)\n  [ \"$DN\" = \"Override density: $D\" ] || wm density $D >/dev/null 2>&1\n");
@@ -1311,19 +1321,19 @@ pub fn start_display_keeper(width: i32, height: i32, smallest_width_dp: i32) -> 
     }
     let body = display_keeper_script(width, height, smallest_width_dp);
     let script = format!(
-        "P=$(cat /data/localdump_display_keep.pid 2>/dev/null); [ -n \"$P\" ] && kill $P 2>/dev/null; echo {} | base64 -d > /data/localdump_display_keep.sh; chmod 755 /data/localdump_display_keep.sh; nohup /system/bin/sh /data/localdump_display_keep.sh >/dev/null 2>&1 & echo $! > /data/localdump_display_keep.pid; echo keeper-ok",
+        "P=$(cat /data/local/tmp/monke_display_keep.pid 2>/dev/null); [ -n \"$P\" ] && kill $P 2>/dev/null; echo {} | base64 -d > /data/local/tmp/monke_display_keep.sh; chmod 755 /data/local/tmp/monke_display_keep.sh; setsid /system/bin/sh /data/local/tmp/monke_display_keep.sh >/dev/null 2>&1 </dev/null & sleep 0.3; echo keeper-ok",
         b64(&body)
     );
     run_on_this_device(&script)
 }
 
 pub fn stop_display_keeper() -> Result<String, String> {
-    let script = "P=$(cat /data/localdump_display_keep.pid 2>/dev/null); [ -n \"$P\" ] && kill $P 2>/dev/null; rm -f /data/localdump_display_keep.pid /data/localdump_display_keep.sh; echo keeper-stopped";
+    let script = "P=$(cat /data/local/tmp/monke_display_keep.pid 2>/dev/null); [ -n \"$P\" ] && kill $P 2>/dev/null; rm -f /data/local/tmp/monke_display_keep.pid /data/local/tmp/monke_display_keep.sh; echo keeper-stopped";
     run_on_this_device(script)
 }
 
 pub fn display_keeper_running() -> bool {
-    run_on_this_device("P=$(cat /data/localdump_display_keep.pid 2>/dev/null); [ -n \"$P\" ] && kill -0 $P 2>/dev/null && echo yes || echo no")
+    run_on_this_device("P=$(cat /data/local/tmp/monke_display_keep.pid 2>/dev/null); [ -n \"$P\" ] && kill -0 $P 2>/dev/null && echo yes || echo no")
         .map(|o| o.contains("yes"))
         .unwrap_or(false)
 }

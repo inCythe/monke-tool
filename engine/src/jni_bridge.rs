@@ -377,6 +377,8 @@ fn apply_display_now(width: i32, height: i32, smallest_width_dp: i32) -> Result<
     };
     let mut parts: Vec<String> = vec![
         format!("wm size {base_w}x{base_h}"),
+        "settings put system accelerometer_rotation 0".to_string(),
+        "settings put system user_rotation 1".to_string(),
         "wm set-user-rotation lock 1".to_string(),
     ];
     let mut note = String::new();
@@ -533,6 +535,28 @@ pub extern "system" fn Java_com_monke_tool_Native_ensureDisplay<'l>(
         }
     }
     jstring_out(&mut env, "")
+}
+
+/// Cached root status summary for the UI ("root via ..." when ok).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_rootStatus<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+) -> jstring {
+    init_logging();
+    let summary = crate::device::probe_root().summary();
+    jstring_out(&mut env, &summary)
+}
+
+/// Probe root again (after the user grants it) and return the new summary.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_reprobeRoot<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+) -> jstring {
+    init_logging();
+    let summary = crate::device::reprobe_root().summary();
+    jstring_out(&mut env, &summary)
 }
 
 /// BootReceiver: open Monke MainActivity explicitly via `am start`.
