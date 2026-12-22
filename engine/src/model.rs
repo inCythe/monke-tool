@@ -292,6 +292,12 @@ impl Config {
         Self::config_dir().join("runtime-state.tsv")
     }
 
+    /// Persistent archive of every account ever seen (username, user id,
+    /// package, cookie, last seen). Entries stay after logout/removal.
+    pub fn archive_path() -> PathBuf {
+        Self::config_dir().join("accounts-archive.json")
+    }
+
     fn config_dir() -> PathBuf {
         #[cfg(target_os = "android")]
         {

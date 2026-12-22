@@ -507,6 +507,57 @@ fn decide(inp: &StateInput) -> AccountView {
     }
 }
 
+/// One account record in the persistent archive (`accounts-archive.json`).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ArchiveEntry {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    user_id: String,
+    #[serde(default)]
+    package: String,
+    /// Full `.ROBLOSECURITY` cookie value (empty = never read yet).
+    #[serde(default)]
+    cookie: String,
+    #[serde(default)]
+    last_seen: i64,
+    /// False once the account is no longer configured on the phone.
+    #[serde(default)]
+    active: bool,
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct AccountArchive {
+    #[serde(default)]
+    updated: i64,
+    #[serde(default)]
+    accounts: std::collections::HashMap<String, ArchiveEntry>,
+}
+
+fn load_archive() -> AccountArchive {
+    std::fs::read_to_string(crate::model::Config::archive_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_archive(archive: &AccountArchive) {
+    let path = crate::model::Config::archive_path();
+    let Ok(text) = serde_json::to_string_pretty(archive) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn account_status_label(rt: &crate::model::AccountRuntime) -> String {
+    state::account_label(rt.status, &rt.detail).to_string()
+}
+
 fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
     log(&shared, Level::Info, "engine started");
 
@@ -542,6 +593,11 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
     let (hook_tx, hook_rx) = std::sync::mpsc::channel::<Option<String>>();
     let mut webhook_msg: Option<String> = None;
     let mut next_status = Instant::now() + Duration::from_secs(3);
+    let mut archive = load_archive();
+    let mut cookie_cache: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut last_cookie_refresh = Instant::now() - Duration::from_secs(120);
+    let mut last_archive_write = Instant::now() - Duration::from_secs(120);
 
     // Fresh monitor start: drop the logcat cursors so the first probe reads
     // the current buffer (NEW session view from the markers still present).
@@ -1270,6 +1326,80 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
             state::record_sample(&mut s);
         }
 
+        // Cookie cache (full .ROBLOSECURITY per package) + persistent account
+        // archive: entries stay even after the account is removed/logged out.
+        let active: Vec<(String, String, String, String)> = {
+            let s = lock(&shared);
+            s.accounts
+                .iter()
+                .map(|rt| {
+                    (
+                        rt.account.user_id.clone(),
+                        rt.account.username.clone(),
+                        rt.account.package_or_default().to_string(),
+                        account_status_label(rt),
+                    )
+                })
+                .collect()
+        };
+        let need_cookie = last_cookie_refresh.elapsed() >= Duration::from_secs(60)
+            || active
+                .iter()
+                .any(|(_, _, pkg, _)| !cookie_cache.contains_key(pkg));
+        if need_cookie && !active.is_empty() {
+            last_cookie_refresh = Instant::now();
+            let pkgs: Vec<String> = active.iter().map(|(_, _, p, _)| p.clone()).collect();
+            let fresh = crate::device::cookie_values(&cfg, &cfg.pad_code, &pkgs);
+            for (pkg, value) in fresh {
+                cookie_cache.insert(pkg, value);
+            }
+        }
+        {
+            let now_s = now_epoch();
+            let mut dirty = false;
+            let mut active_keys: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for (uid, name, pkg, status) in &active {
+                let key = if uid.trim().is_empty() {
+                    format!("name:{name}")
+                } else {
+                    uid.clone()
+                };
+                active_keys.insert(key.clone());
+                let cookie = cookie_cache.get(pkg).cloned().unwrap_or_default();
+                let entry = archive.accounts.entry(key).or_default();
+                if entry.username != *name
+                    || entry.package != *pkg
+                    || entry.status != *status
+                    || entry.user_id != *uid
+                    || !entry.active
+                {
+                    dirty = true;
+                }
+                if !cookie.is_empty() && entry.cookie != cookie {
+                    entry.cookie = cookie;
+                    dirty = true;
+                }
+                entry.username = name.clone();
+                entry.user_id = uid.clone();
+                entry.package = pkg.clone();
+                entry.status = status.clone();
+                entry.last_seen = now_s;
+                entry.active = true;
+            }
+            for (key, entry) in archive.accounts.iter_mut() {
+                if !active_keys.contains(key) && entry.active {
+                    entry.active = false;
+                    dirty = true;
+                }
+            }
+            if dirty || last_archive_write.elapsed() >= Duration::from_secs(60) {
+                last_archive_write = Instant::now();
+                archive.updated = now_s;
+                save_archive(&archive);
+            }
+        }
+
         // Discord live status message, sent from this app to Discord directly.
         while let Ok(id) = hook_rx.try_recv() {
             if let Some(id) = id {
@@ -1282,14 +1412,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
             && !hook_busy.swap(true, Ordering::Relaxed)
         {
             next_status = Instant::now() + Duration::from_secs(cfg.webhook_interval_s);
-            let pkgs: Vec<String> = {
-                let s = lock(&shared);
-                s.accounts
-                    .iter()
-                    .map(|rt| rt.account.package_or_default().to_string())
-                    .collect()
-            };
-            let cookies = crate::device::cookie_info(&cfg, &cfg.pad_code, &pkgs);
+            let cookies = cookie_cache.clone();
             let embed = status_snapshot(&shared, &cookies);
             let url = cfg.webhook_url.clone();
             let msg = webhook_msg.clone();

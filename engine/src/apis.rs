@@ -136,14 +136,36 @@ pub fn accounts_block(rows: &[StatusRow]) -> String {
     out
 }
 
-/// Cookie summary per account, hidden behind Discord spoilers.
-pub fn cookies_block(rows: &[StatusRow]) -> String {
-    rows.iter()
-        .filter(|r| !r.cookie.is_empty())
-        .map(|r| format!("**{}** ||{}||", r.name, r.cookie))
-        .collect::<Vec<_>>()
-        .join("
-")
+/// Cookie spoiler fields (full cookie value, split to Discord's 1024-char
+/// field limit). Empty value renders `||no cookie||`.
+pub fn cookie_fields(rows: &[StatusRow]) -> Vec<(String, String, bool)> {
+    let mut fields: Vec<(String, String, bool)> = Vec::new();
+    let mut budget = 5200usize;
+    for row in rows {
+        if row.cookie.is_empty() {
+            fields.push((format!("Cookies · {}", row.name), "||no cookie||".into(), false));
+            continue;
+        }
+        let chars: Vec<char> = row.cookie.chars().collect();
+        let total = (chars.len() + 999) / 1000;
+        for (i, part) in chars.chunks(1000).enumerate() {
+            if budget < 60 || fields.len() >= 22 {
+                return fields;
+            }
+            let take: String = part
+                .iter()
+                .take(budget.min(1000))
+                .collect();
+            let name = if total > 1 {
+                format!("Cookies · {} ({}/{})", row.name, i + 1, total)
+            } else {
+                format!("Cookies · {}", row.name)
+            };
+            budget = budget.saturating_sub(take.chars().count() + name.chars().count() + 10);
+            fields.push((name, format!("||{}||", take), false));
+        }
+    }
+    fields
 }
 
 /// Device block: one colour per phone value, grey labels.
@@ -264,10 +286,7 @@ pub fn status_embed(
         .unwrap_or(Tone::Good);
     let place_text = if place.is_empty() { "-" } else { place };
     let mut fields = vec![("Accounts".to_string(), accounts_block(rows), false)];
-    let cookies = cookies_block(rows);
-    if !cookies.is_empty() {
-        fields.push(("Cookies".to_string(), cookies, false));
-    }
+    fields.extend(cookie_fields(rows));
     fields.push(("Device".to_string(), device_block(stats), false));
     Embed {
         title: format!("{device} · {online}/{} online", rows.len()),
@@ -406,14 +425,14 @@ mod tests {
                 state: "In game".into(),
                 tone: Tone::Good,
                 session: "12m 04s".into(),
-                cookie: "cookie 12.3 KB".into(),
+                cookie: "COOKIEVALUE_A".into(),
             },
             StatusRow {
                 name: "AsterXx120".into(),
                 state: "Teleporting".into(),
                 tone: Tone::Warn,
                 session: "00m 12s".into(),
-                cookie: "no cookie".into(),
+                cookie: "".into(),
             },
         ]
     }
@@ -462,12 +481,12 @@ mod tests {
         };
         let embed = status_embed("Astral-5", "8349889591", 2, &rows(), &stats);
         assert_eq!(embed.title, "Astral-5 · 2/2 online");
-        assert_eq!(embed.fields.len(), 3);
         assert_eq!(embed.fields[0].0, "Accounts");
-        assert_eq!(embed.fields[1].0, "Cookies");
-        assert_eq!(embed.fields[2].0, "Device");
-        assert!(embed.fields[1].1.contains("||cookie 12.3 KB||"));
-        assert!(embed.fields[1].1.contains("||no cookie||"));
+        assert_eq!(embed.fields[1].0, "Cookies · AsterXx110");
+        assert_eq!(embed.fields[1].1, "||COOKIEVALUE_A||");
+        assert_eq!(embed.fields[2].0, "Cookies · AsterXx120");
+        assert_eq!(embed.fields[2].1, "||no cookie||");
+        assert_eq!(embed.fields.last().unwrap().0, "Device");
         assert!(embed.description.contains("place `8349889591`"));
         let json = embed.to_json();
         assert!(json.get("image").is_none());
@@ -482,6 +501,24 @@ mod tests {
         let pinged: Value = serde_json::from_str(&payload_json(&embed, Some("42"))).unwrap();
         assert!(pinged["content"].as_str().unwrap().starts_with("<@42>"));
         assert_eq!(pinged["allowed_mentions"]["users"], json!(["42"]));
+    }
+
+    #[test]
+    fn long_cookie_splits_under_field_limit() {
+        let rows = vec![StatusRow {
+            name: "A".into(),
+            state: "In game".into(),
+            tone: Tone::Good,
+            session: "1m".into(),
+            cookie: "x".repeat(2500),
+        }];
+        let fields = cookie_fields(&rows);
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].0, "Cookies · A (1/3)");
+        for (_, value, _) in &fields {
+            assert!(value.len() <= 1024);
+            assert!(value.starts_with("||") && value.ends_with("||"));
+        }
     }
 
     #[test]
