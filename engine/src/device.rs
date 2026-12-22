@@ -629,7 +629,7 @@ fn probe_script(pkgs: &[&str], incremental: bool) -> String {
     );
     if incremental {
         script.push_str(
-            r#"C=/data/local/tmp/monke_lc_$p; W=/data/local/tmp/monke_lc_new_$p; CP=$(cut -d' ' -f1 $C 2>/dev/null); CE=$(cut -d' ' -f2 $C 2>/dev/null); if [ "$CP" != "$pid" ]; then echo "NEW|$p"; CE=0; fi; logcat -d -v epoch -s Roblox --pid=$pid 2>/dev/null | awk -v c="$CE" -v w="$W" -v p="$p" '$1+0>c { t=$1; last=t; sub(/^[ 	]*[0-9.]+ +[0-9]+ +[0-9]+ +[A-Z] +[A-Za-z0-9_.]+ *: ?/, ""); if ($0 ~ /"#,
+            r#"C=/data/local/tmp/monke_lc_$p; W=/data/local/tmp/monke_lc_new_$p; CP=$(cut -d' ' -f1 $C 2>/dev/null); CE=$(cut -d' ' -f2 $C 2>/dev/null); if [ "$CP" != "$pid" ]; then echo "NEW|$p"; CE=$(stat -c %Y /proc/$pid 2>/dev/null); fi; logcat -d -v epoch -s Roblox --pid=$pid 2>/dev/null | awk -v c="$CE" -v w="$W" -v p="$p" '$1+0>c { t=$1; last=t; sub(/^[ 	]*[0-9.]+ +[0-9]+ +[0-9]+ +[A-Z] +[A-Za-z0-9_.]+ *: ?/, ""); if ($0 ~ /"#,
         );
     } else {
         script.push_str(
@@ -1092,12 +1092,21 @@ pub fn cookie_values(
     pkgs.sort_unstable();
     pkgs.dedup();
     for pkg in pkgs {
-        let tmp = format!("/data/local/tmp/monke_ck_{pkg}.txt");
+        let tmp = crate::model::Config::cookie_cache_path(pkg);
+        let out = tmp.display();
         let script = format!(
-            "rm -f {tmp}; F=/data/data/{pkg}/app_webview/Default/Cookies; V=$(grep -aoE '_\\|WARNING[^[:space:]]+' \"$F\" 2>/dev/null | head -1); printf '%s' \"$V\" > {tmp}; A=$(stat -c %u /data/data/com.monke.tool); chown $A:$A {tmp} 2>/dev/null; chmod 600 {tmp} 2>/dev/null; true"
+            "rm -f {out}; F=/data/data/{pkg}/app_webview/Default/Cookies; V=$(grep -aoE '_\\|WARNING[^[:space:]]+' \"$F\" 2>/dev/null | head -1); printf '%s' \"$V\" > {out}; A=$(stat -c %u /data/data/com.monke.tool); chown $A:$A {out} 2>/dev/null; chmod 600 {out} 2>/dev/null; true"
         );
         let _ = run_script(cfg, pad_code, &script);
-        if let Ok(text) = std::fs::read_to_string(&tmp) {
+        let read = std::fs::read_to_string(&tmp);
+        #[cfg(target_os = "android")]
+        log::info!(
+            "ck {pkg}: exists={} size={:?} read={:?}",
+            tmp.exists(),
+            std::fs::metadata(&tmp).ok().map(|m| m.len()),
+            read.as_ref().map(|t| t.chars().take(18).collect::<String>())
+        );
+        if let Ok(text) = read {
             let value = text.trim().to_string();
             if value.starts_with("_|WARNING") {
                 map.insert(pkg.to_string(), value);

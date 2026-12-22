@@ -200,11 +200,7 @@ pub fn parse_line(epoch: f64, payload: &str) -> Option<LogEvent> {
     } else if let Some(pos) = text.find("setStage: (stage:") {
         let tail = &text[pos + "setStage: (stage:".len()..];
         let stage = tail.split(')').next().unwrap_or("").to_string();
-        if stage == "UGCGame" {
-            EventKind::Ready
-        } else {
-            EventKind::Stage(stage)
-        }
+        EventKind::Stage(stage)
     } else if low.contains("server robloxgithash") {
         EventKind::Ready
     } else if low.contains("doteleport")
@@ -299,9 +295,6 @@ pub fn fold_from(
                 }
             }
             EventKind::Ready => {
-                if view.join_epoch == 0.0 && view.ugc_no_join.is_none() {
-                    view.ugc_no_join = Some(ev.elapsed);
-                }
                 view.bg_leave = false;
                 if view.join_elapsed.is_some() {
                     view.ready_epoch = ev.epoch;
@@ -319,8 +312,24 @@ pub fn fold_from(
                     view.state = LogState::InGame;
                 }
             }
-            EventKind::Stage(_) => {
-                if view.teleporting || view.join_pending {
+            EventKind::Stage(stage) => {
+                if stage == "UGCGame" {
+                    // Server scripts stage; the client is still on the loading
+                    // screen until `Server RobloxGitHash` confirms the game.
+                    if view.teleporting && view.join_pending {
+                        view.teleporting = false;
+                        view.join_pending = false;
+                        view.state = LogState::InGame;
+                        if view.join_elapsed.is_some() {
+                            view.ready_epoch = ev.epoch;
+                            view.ready_elapsed = Some(ev.elapsed);
+                        }
+                    } else if view.join_epoch == 0.0 {
+                        if view.ugc_no_join.is_none() {
+                            view.ugc_no_join = Some(ev.elapsed);
+                        }
+                    }
+                } else if view.teleporting || view.join_pending {
                     view.state = LogState::Teleporting;
                 } else if view.bg_leave {
                     view.state = LogState::Backgrounded;
@@ -463,6 +472,17 @@ mod tests {
         assert_eq!(v.state, LogState::InGame);
         assert_eq!(v.place, "8304191830");
         assert_eq!(v.ready_epoch, 3.0);
+    }
+
+    #[test]
+    fn ugc_stage_before_git_hash_stays_starting() {
+        let events = vec![ev(1.0, B_STAGE_UGC), ev(2.0, B_JOIN)];
+        assert_eq!(fold(&events, 3.0).state, LogState::Starting);
+        let loaded = vec![ev(1.0, B_JOIN), ev(2.0, B_STAGE_UGC)];
+        assert_eq!(fold(&loaded, 3.0).state, LogState::Starting);
+        let mut ready = loaded;
+        ready.push(ev(4.0, B_GIT_HASH));
+        assert_eq!(fold(&ready, 5.0).state, LogState::InGame);
     }
 
     #[test]

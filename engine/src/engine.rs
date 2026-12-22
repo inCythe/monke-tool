@@ -1278,8 +1278,11 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                                     ),
                                 );
                             }
-                            if guard.ready(idx, now) {
-                                guard.mark(idx, now);
+                            let urgent = exec_timed_out || force_reason.is_some();
+                            if urgent || guard.ready(idx, now) {
+                                if !urgent {
+                                    guard.mark(idx, now);
+                                }
                                 if view.trigger_rejoin && !exec_timed_out {
                                     let attempt = {
                                         let mut g = lock(&shared);
