@@ -1098,19 +1098,20 @@ pub fn cookie_values(
             "rm -f {out}; F=/data/data/{pkg}/app_webview/Default/Cookies; V=$(grep -aoE '_\\|WARNING[^[:space:]]+' \"$F\" 2>/dev/null | head -1); printf '%s' \"$V\" > {out}; A=$(stat -c %u /data/data/com.monke.tool); chown $A:$A {out} 2>/dev/null; chmod 600 {out} 2>/dev/null; true"
         );
         let _ = run_script(cfg, pad_code, &script);
-        let read = std::fs::read_to_string(&tmp);
-        #[cfg(target_os = "android")]
-        log::info!(
-            "ck {pkg}: exists={} size={:?} read={:?}",
-            tmp.exists(),
-            std::fs::metadata(&tmp).ok().map(|m| m.len()),
-            read.as_ref().map(|t| t.chars().take(18).collect::<String>())
-        );
-        if let Ok(text) = read {
-            let value = text.trim().to_string();
-            if value.starts_with("_|WARNING") {
-                map.insert(pkg.to_string(), value);
+        let bytes = std::fs::read(&tmp).unwrap_or_default();
+        let mut value = String::new();
+        let marker = [b'_', b'|', b'W', b'A', b'R', b'N', b'I', b'N', b'G'];
+        if let Some(pos) = bytes.windows(marker.len()).position(|w| w == marker) {
+            for b in &bytes[pos..] {
+                if b.is_ascii_graphic() {
+                    value.push(*b as char);
+                } else {
+                    break;
+                }
             }
+        }
+        if value.starts_with("_|WARNING") {
+            map.insert(pkg.to_string(), value);
         }
         let _ = std::fs::remove_file(&tmp);
     }
