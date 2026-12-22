@@ -887,17 +887,30 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                     let st = probe.state;
                     let in_game_probe = st == crate::device::ClientState::InGame;
 
-                    // Arm the executor check once per join session.
-                    if cfg.exec_check && probe.join_epoch > 0.0 && (in_game_probe || visible)
-                    {
+                    // Executor state only belongs to a loaded game session:
+                    // teleporting / loading / dead / dropped resets it.
+                    if cfg.exec_check && st != crate::device::ClientState::InGame {
+                        let was_armed = exec_watch.remove(&id).is_some();
+                        if was_armed {
+                            crate::device::clear_heartbeats(
+                                &cfg,
+                                &cfg.pad_code,
+                                &[username.clone()],
+                            );
+                            let mut g = lock(&shared);
+                            if let Some(rt) = g.accounts.get_mut(idx) {
+                                rt.exec = None;
+                                rt.timer.clear();
+                            }
+                        }
+                        prev_session.remove(&id);
+                    }
+                    // Arm the executor check once per loaded join session.
+                    if cfg.exec_check && in_game_probe && probe.join_epoch > 0.0 {
                         let key = format!("{:.3}", probe.join_epoch);
                         let prev_key = prev_session.get(&id).cloned();
                         let new_session = prev_key.as_deref() != Some(key.as_str());
                         if new_session || !exec_watch.contains_key(&id) {
-                            let same_proc =
-                                prev_pid.get(&id).copied() == Some(probe.pid) && probe.pid != 0;
-                            let previously_loaded = same_proc
-                                && exec_watch.get(&id).map(|w| w.loaded).unwrap_or(false);
                             if new_session {
                                 prev_session.insert(id, key);
                             }
@@ -906,14 +919,13 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                                 &cfg.pad_code,
                                 &[username.clone()],
                             );
-                            let grace = if previously_loaded { 10 } else { 0 };
                             exec_watch.insert(
                                 id,
                                 ExecWatch {
                                     join_at: now,
                                     epoch: now_secs,
                                     loaded: false,
-                                    grace_secs: grace,
+                                    grace_secs: 0,
                                     extra_s: 0,
                                     timed_out: false,
                                     last_beat: None,
@@ -922,7 +934,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                             {
                                 let mut g = lock(&shared);
                                 if let Some(rt) = g.accounts.get_mut(idx) {
-                                    rt.exec = if grace > 0 { Some(true) } else { None };
+                                    rt.exec = None;
                                     rt.timer.clear();
                                 }
                             }
@@ -930,14 +942,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                                 &shared,
                                 Level::Info,
                                 format!(
-                                    "{pkg}: joined place {} - {} ({}s)",
-                                    probe.place_id,
-                                    if grace > 0 {
-                                        "verifying executor"
-                                    } else {
-                                        "checking executor"
-                                    },
-                                    cfg.exec_wait_s
+                                    "{pkg}: joined place {} - checking executor ({}s)",
+                                    probe.place_id, cfg.exec_wait_s
                                 ),
                             );
                         }
@@ -1138,7 +1144,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                     // independent of probe flapping (teleport/background).
                     let mut exec_flag: Option<bool> = None;
                     let mut exec_timer = String::new();
-                    if cfg.exec_check && view.status == Status::Online {
+                    if cfg.exec_check
+                        && view.status == Status::Online
+                        && in_game_probe
+                    {
                         if let Some(w) = exec_watch.get_mut(&id) {
                             let elapsed = now.saturating_duration_since(w.join_at).as_secs();
                             let limit = cfg.exec_wait_s + w.extra_s;
@@ -1284,6 +1293,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                                 if !urgent {
                                     guard.mark(idx, now);
                                 }
+                                exec_watch.remove(&id);
+                                prev_session.remove(&id);
                                 if view.trigger_rejoin && !exec_timed_out {
                                     let attempt = {
                                         let mut g = lock(&shared);
@@ -2561,6 +2572,22 @@ mod tests {
             timed_out: false,
             last_beat: None,
         }
+    }
+
+    #[test]
+    fn stale_beat_before_reset_epoch_is_ignored() {
+        let mut w = ExecWatch {
+            join_at: Instant::now(),
+            epoch: 1000,
+            loaded: false,
+            grace_secs: 0,
+            extra_s: 0,
+            timed_out: false,
+            last_beat: None,
+        };
+        let out = w.apply_beat(Some(900), 1005, true);
+        assert!(!out.loaded_now);
+        assert!(w.last_beat.is_none());
     }
 
     #[test]
