@@ -1029,7 +1029,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                             send_event(
                                 &cfg,
                                 &shared,
-                                &cookie_cache,
                                 &format!("Banned · {}", display_name(&account)),
                                 &format!(
                                     "**{}** was banned from the experience and stopped.",
@@ -1296,7 +1295,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                                         send_event(
                                             &cfg,
                                             &shared,
-                                            &cookie_cache,
                                             &format!(
                                                 "Rejoining · {}",
                                                 display_name(&account)
@@ -1378,10 +1376,17 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
             last_cookie_refresh = Instant::now();
             let pkgs: Vec<String> = active.iter().map(|(_, _, p, _)| p.clone()).collect();
             let fresh = crate::device::cookie_values(&cfg, &cfg.pad_code, &pkgs);
+            let fresh_n = fresh.len();
             for (pkg, value) in fresh {
                 cookie_cache.insert(pkg, value);
             }
+            log(
+                &shared,
+                Level::Info,
+                format!("cookies refreshed: {fresh_n}/{}", pkgs.len()),
+            );
         }
+        let mut identity_changed = false;
         {
             let now_s = now_epoch();
             let mut dirty = false;
@@ -1398,15 +1403,19 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                 let entry = archive.accounts.entry(key).or_default();
                 if entry.username != *name
                     || entry.package != *pkg
-                    || entry.status != *status
                     || entry.user_id != *uid
                     || !entry.active
                 {
+                    dirty = true;
+                    identity_changed = true;
+                }
+                if entry.status != *status {
                     dirty = true;
                 }
                 if !cookie.is_empty() && entry.cookie != cookie {
                     entry.cookie = cookie;
                     dirty = true;
+                    identity_changed = true;
                 }
                 entry.username = name.clone();
                 entry.user_id = uid.clone();
@@ -1419,6 +1428,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                 if !active_keys.contains(key) && entry.active {
                     entry.active = false;
                     dirty = true;
+                    identity_changed = true;
                 }
             }
             if dirty || last_archive_write.elapsed() >= Duration::from_secs(60) {
@@ -1426,6 +1436,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                 archive.updated = now_s;
                 save_archive(&archive);
             }
+        }
+        if identity_changed {
+            let text = archive_text(&archive, cfg.webhook_cookies);
+            send_accounts_file(&cfg, &shared, text);
         }
 
         // Discord live status message, sent from this app to Discord directly.
@@ -1440,8 +1454,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
             && !hook_busy.swap(true, Ordering::Relaxed)
         {
             next_status = Instant::now() + Duration::from_secs(cfg.webhook_interval_s);
-            let cookies = cookie_cache.clone();
-            let embed = status_snapshot(&shared, &cookies, None, None, None);
+            let embed = status_snapshot(&shared, None, None, None);
             let url = cfg.webhook_url.clone();
             let msg = webhook_msg.clone();
             let busy = hook_busy.clone();
@@ -1458,20 +1471,24 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                     None
                 };
                 embed.png = png.is_some();
-                let res = apis::send(
-                    &agent,
-                    &url,
-                    &embed,
-                    png.as_deref(),
-                    msg.as_deref(),
-                    None,
-                );
+                if let Some(p) = &png {
+                    log(
+                        &shared_log,
+                        Level::Info,
+                        format!("webhook screenshot attached ({} bytes)", p.len()),
+                    );
+                }
+                let mut files: Vec<(&str, &[u8])> = Vec::new();
+                if let Some(p) = png.as_deref() {
+                    files.push(("screen.png", p));
+                }
+                let res = apis::send(&agent, &url, &embed, &files, msg.as_deref(), None);
                 let id = match res {
                     Ok(apis::Sent::Message(id)) => Some(id),
                     Ok(apis::Sent::Edited) => None,
                     Ok(apis::Sent::Gone) => {
                         embed.png = png.is_some();
-                        match apis::send(&agent, &url, &embed, png.as_deref(), None, None) {
+                        match apis::send(&agent, &url, &embed, &files, None, None) {
                             Ok(apis::Sent::Message(id)) => Some(id),
                             _ => None,
                         }
@@ -1638,7 +1655,6 @@ fn tone_for(detail: &str, status: Status) -> apis::Tone {
 
 fn status_snapshot(
     shared: &SharedRef,
-    cookies: &std::collections::HashMap<String, String>,
     headline: Option<&str>,
     note: Option<&str>,
     force_tone: Option<apis::Tone>,
@@ -1660,10 +1676,6 @@ fn status_snapshot(
             state: state::account_label(rt.status, &rt.detail).to_string(),
             tone: tone_for(&rt.detail, rt.status),
             session: rt.uptime().unwrap_or_else(|| "-".into()),
-            cookie: cookies
-                .get(rt.account.package_or_default())
-                .cloned()
-                .unwrap_or_default(),
         })
         .collect();
     let online = s
@@ -1700,7 +1712,6 @@ fn status_snapshot(
         .unwrap_or_default();
     let opts = apis::EmbedOptions {
         accounts: cfg.webhook_accounts,
-        cookies: cfg.webhook_cookies,
         device: cfg.webhook_device,
     };
     apis::status_embed(
@@ -1719,7 +1730,6 @@ fn status_snapshot(
 fn send_event(
     cfg: &Config,
     shared: &SharedRef,
-    cookies: &std::collections::HashMap<String, String>,
     headline: &str,
     note: &str,
     tone: Option<apis::Tone>,
@@ -1728,7 +1738,7 @@ fn send_event(
     if cfg.webhook_url.trim().is_empty() || !cfg.webhook_events {
         return;
     }
-    let mut embed = status_snapshot(shared, cookies, Some(headline), Some(note), tone);
+    let mut embed = status_snapshot(shared, Some(headline), Some(note), tone);
     let url = cfg.webhook_url.clone();
     let ping = ping.map(|p| p.to_string());
     let cfg_c = cfg.clone();
@@ -1742,11 +1752,71 @@ fn send_event(
             None
         };
         embed.png = png.is_some();
-        match apis::send(&agent, &url, &embed, png.as_deref(), None, ping.as_deref()) {
+        let mut files: Vec<(&str, &[u8])> = Vec::new();
+        if let Some(p) = png.as_deref() {
+            files.push(("screen.png", p));
+            log(
+                &shared_log,
+                Level::Info,
+                format!("webhook screenshot attached ({} bytes)", p.len()),
+            );
+        }
+        match apis::send(&agent, &url, &embed, &files, None, ping.as_deref()) {
             Ok(apis::Sent::Message(id)) => log(
                 &shared_log,
                 Level::Info,
                 format!("webhook event posted ({id})"),
+            ),
+            Ok(_) => {}
+            Err(e) => log(&shared_log, Level::Warn, format!("webhook: {e}")),
+        }
+    });
+}
+
+/// Plain-text account file sent as a webhook attachment (all accounts ever
+/// seen: active and logged-out/gone ones keep their last cookie).
+fn archive_text(archive: &AccountArchive, include_cookies: bool) -> String {
+    let mut out = String::from("# Monke Tool accounts\n");
+    out.push_str(&format!(
+        "updated: {}\n\n",
+        apis::iso_from_epoch(archive.updated)
+    ));
+    let mut entries: Vec<&ArchiveEntry> = archive.accounts.values().collect();
+    entries.sort_by(|a, b| a.username.cmp(&b.username));
+    for entry in entries {
+        out.push_str(&format!("username: {}\n", entry.username));
+        out.push_str(&format!("user_id: {}\n", entry.user_id));
+        out.push_str(&format!("package: {}\n", entry.package));
+        out.push_str(&format!("status: {}\n", entry.status));
+        out.push_str(&format!("active: {}\n", entry.active));
+        out.push_str(&format!(
+            "last_seen: {}\n",
+            apis::iso_from_epoch(entry.last_seen)
+        ));
+        if include_cookies {
+            out.push_str(&format!("cookie: {}\n", entry.cookie));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn send_accounts_file(cfg: &Config, shared: &SharedRef, text: String) {
+    if cfg.webhook_url.trim().is_empty() || !cfg.webhook_accounts_file {
+        return;
+    }
+    let note = format!("{} account(s) saved.", text.matches("username:").count());
+    let embed = status_snapshot(shared, Some("Accounts"), Some(&note), None);
+    let url = cfg.webhook_url.clone();
+    let shared_log = shared.clone();
+    thread::spawn(move || {
+        let agent = apis::agent();
+        let files: Vec<(&str, &[u8])> = vec![("accounts.txt", text.as_bytes())];
+        match apis::send(&agent, &url, &embed, &files, None, None) {
+            Ok(apis::Sent::Message(id)) => log(
+                &shared_log,
+                Level::Info,
+                format!("webhook accounts file posted ({id})"),
             ),
             Ok(_) => {}
             Err(e) => log(&shared_log, Level::Warn, format!("webhook: {e}")),

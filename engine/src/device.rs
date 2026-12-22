@@ -1006,38 +1006,27 @@ pub fn resume_client(cfg: &Config, pad_code: &str, package: &str) {
     let _ = run_script(cfg, pad_code, &resume_script(package));
 }
 
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut acc: u32 = 0;
-    let mut bits = 0u32;
-    for ch in input.bytes() {
-        let value = match ch {
-            b'A'..=b'Z' => ch - b'A',
-            b'a'..=b'z' => ch - b'a' + 26,
-            b'0'..=b'9' => ch - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' => continue,
-            _ => return None,
-        };
-        acc = (acc << 6) | value as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
-}
-
-/// PNG of the current screen (Android/LocalShell only - the cloud transport
-/// clips stdout at 2000 chars, which cannot carry an image).
+/// PNG of the current screen. The root shell's stdout drops outputs over
+/// ~2000 chars, so the screenshot is written next to the app data and read
+/// straight from the filesystem (the engine runs on the phone itself).
 pub fn screenshot_png(cfg: &Config, pad_code: &str) -> Option<Vec<u8>> {
     if cfg.device_mode != DeviceMode::LocalShell {
         return None;
     }
-    let b64 = run_script(cfg, pad_code, "screencap -p | base64 | tr -d '\\n'").ok()?;
-    decode_base64(&b64).filter(|png| png.starts_with(&[0x89, b'P', b'N', b'G']))
+    let path = crate::model::Config::screenshot_path();
+    let script = format!(
+        "screencap -p > \"{}\" 2>/dev/null; A=$(stat -c %u /data/data/com.monke.tool); chown $A:$A \"{}\" 2>/dev/null; chmod 600 \"{}\" 2>/dev/null; true",
+        path.display(),
+        path.display(),
+        path.display()
+    );
+    let _ = run_script(cfg, pad_code, &script);
+    let png = std::fs::read(&path).ok()?;
+    if png.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some(png)
+    } else {
+        None
+    }
 }
 
 /// Stream Roblox logcat from the phone and wake the engine on every marker
@@ -1086,9 +1075,20 @@ pub fn spawn_logcat_events(
     rx
 }
 
-/// Full `.ROBLOSECURITY` cookie value per package (for the webhook spoiler and
-/// the on-device account archive). Reads the WebView cookie database on the
-/// device and keeps only the cookie string; no other jar content is returned.
+/// Length of one package's `.ROBLOSECURITY` cookie (`0` = none found).
+fn cookie_len(cfg: &Config, pad_code: &str, pkg: &str) -> usize {
+    let script = format!(
+        "F=/data/data/{pkg}/app_webview/Default/Cookies; V=$(grep -aoE '_\\|WARNING[^[:space:]]+' \"$F\" 2>/dev/null | head -1); echo ${{#V}}"
+    );
+    run_script(cfg, pad_code, &script)
+        .ok()
+        .and_then(|o| o.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Full `.ROBLOSECURITY` cookie value per package (webhook spoiler + account
+/// archive). Fetched in 1400-char chunks because the root shell's stdout
+/// drops anything over ~2000 chars.
 pub fn cookie_values(
     cfg: &Config,
     pad_code: &str,
@@ -1102,23 +1102,24 @@ pub fn cookie_values(
         .collect();
     pkgs.sort_unstable();
     pkgs.dedup();
-    if pkgs.is_empty() {
-        return map;
-    }
-    let script = format!(
-        "for p in {}; do F=/data/data/$p/app_webview/Default/Cookies; V=$(grep -aoE '_\\|WARNING[^[:space:]]+' \"$F\" 2>/dev/null | head -1); echo \"CK|$p|$V\"; done",
-        pkgs.join(" ")
-    );
-    let out = run_script(cfg, pad_code, &script).unwrap_or_default();
-    for line in out.lines() {
-        let mut parts = line.splitn(3, '|');
-        if parts.next() != Some("CK") {
+    for pkg in pkgs {
+        let len = cookie_len(cfg, pad_code, pkg);
+        if len == 0 {
             continue;
         }
-        let Some(pkg) = parts.next() else { continue };
-        let cookie = parts.next().unwrap_or("").trim().to_string();
-        if !cookie.is_empty() {
-            map.insert(pkg.to_string(), cookie);
+        let mut value = String::new();
+        let mut start = 1usize;
+        while start <= len {
+            let end = start + 1400 - 1;
+            let script = format!(
+                "F=/data/data/{pkg}/app_webview/Default/Cookies; V=$(grep -aoE '_\\|WARNING[^[:space:]]+' \"$F\" 2>/dev/null | head -1); printf '%s' \"$V\" | cut -c{start}-{end}"
+            );
+            let part = run_script(cfg, pad_code, &script).unwrap_or_default();
+            value.push_str(part.trim_end_matches(['\n', '\r']));
+            start += 1400;
+        }
+        if value.chars().count() >= len {
+            map.insert(pkg.to_string(), value);
         }
     }
     map

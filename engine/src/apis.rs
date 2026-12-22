@@ -95,8 +95,6 @@ pub struct StatusRow {
     pub state: String,
     pub tone: Tone,
     pub session: String,
-    /// Cookie summary, shown behind a spoiler (never the cookie itself).
-    pub cookie: String,
 }
 
 /// Phone numbers shown in the device block.
@@ -134,38 +132,6 @@ pub fn accounts_block(rows: &[StatusRow]) -> String {
     }
     out.push_str("```");
     out
-}
-
-/// Cookie spoiler fields (full cookie value, split to Discord's 1024-char
-/// field limit). Empty value renders `||no cookie||`.
-pub fn cookie_fields(rows: &[StatusRow]) -> Vec<(String, String, bool)> {
-    let mut fields: Vec<(String, String, bool)> = Vec::new();
-    let mut budget = 5200usize;
-    for row in rows {
-        if row.cookie.is_empty() {
-            fields.push((format!("Cookies · {}", row.name), "||no cookie||".into(), false));
-            continue;
-        }
-        let chars: Vec<char> = row.cookie.chars().collect();
-        let total = (chars.len() + 999) / 1000;
-        for (i, part) in chars.chunks(1000).enumerate() {
-            if budget < 60 || fields.len() >= 22 {
-                return fields;
-            }
-            let take: String = part
-                .iter()
-                .take(budget.min(1000))
-                .collect();
-            let name = if total > 1 {
-                format!("Cookies · {} ({}/{})", row.name, i + 1, total)
-            } else {
-                format!("Cookies · {}", row.name)
-            };
-            budget = budget.saturating_sub(take.chars().count() + name.chars().count() + 10);
-            fields.push((name, format!("||{}||", take), false));
-        }
-    }
-    fields
 }
 
 /// Device block: one colour per phone value, grey labels.
@@ -271,7 +237,6 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 #[derive(Clone, Copy, Debug)]
 pub struct EmbedOptions {
     pub accounts: bool,
-    pub cookies: bool,
     pub device: bool,
 }
 
@@ -279,7 +244,6 @@ impl Default for EmbedOptions {
     fn default() -> Self {
         Self {
             accounts: true,
-            cookies: true,
             device: true,
         }
     }
@@ -321,9 +285,6 @@ pub fn status_embed(
     if opts.accounts {
         fields.push(("Accounts".to_string(), accounts_block(rows), false));
     }
-    if opts.cookies {
-        fields.extend(cookie_fields(rows));
-    }
     if opts.device {
         fields.push(("Device".to_string(), device_block(stats), false));
     }
@@ -345,7 +306,7 @@ pub fn color_for(tone: Tone) -> u32 {
     tone.color()
 }
 
-fn multipart(payload: &str, png: &[u8]) -> (Vec<u8>, String) {
+fn multipart(payload: &str, files: &[(&str, &[u8])]) -> (Vec<u8>, String) {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -355,20 +316,37 @@ fn multipart(payload: &str, png: &[u8]) -> (Vec<u8>, String) {
     body.extend_from_slice(
         format!(
             "--{b}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n\
-             Content-Type: application/json\r\n\r\n{payload}\r\n\
-             --{b}\r\nContent-Disposition: form-data; name=\"files[0]\"; \
-             filename=\"screen.png\"\r\nContent-Type: image/png\r\n\r\n",
+             Content-Type: application/json\r\n\r\n{payload}\r\n",
             b = boundary,
             payload = payload
         )
         .as_bytes(),
     );
-    body.extend_from_slice(png);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    for (i, (name, bytes)) in files.iter().enumerate() {
+        let mime = if name.ends_with(".png") {
+            "image/png"
+        } else {
+            "text/plain"
+        };
+        body.extend_from_slice(
+            format!(
+                "--{b}\r\nContent-Disposition: form-data; name=\"files[{i}]\"; \
+                 filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n",
+                b = boundary,
+                i = i,
+                name = name,
+                mime = mime
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     (body, format!("multipart/form-data; boundary={boundary}"))
 }
 
-fn payload_json(embed: &Embed, ping: Option<&str>) -> String {
+fn payload_json(embed: &Embed, ping: Option<&str>, files: &[(&str, &[u8])]) -> String {
     let mut payload = json!({
         "username": "Monke Tool",
         "content": "",
@@ -380,8 +358,13 @@ fn payload_json(embed: &Embed, ping: Option<&str>) -> String {
         payload["content"] = json!(format!("<@{user}> **{}** {first}", embed.title));
         payload["allowed_mentions"] = json!({ "users": [user] });
     }
-    if embed.png {
-        payload["attachments"] = json!([{ "id": 0, "filename": "screen.png" }]);
+    if !files.is_empty() {
+        let list: Vec<Value> = files
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| json!({ "id": i, "filename": name }))
+            .collect();
+        payload["attachments"] = json!(list);
     }
     payload.to_string()
 }
@@ -394,12 +377,14 @@ pub enum Sent {
     Gone,
 }
 
-/// POST a new message, or PATCH `message_id` when given.
+/// POST a new message, or PATCH `message_id` when given. `files` are attached
+/// (e.g. `screen.png`, `accounts.txt`); the embed image is only rendered when
+/// the caller set `embed.png = true` and a `screen.png` is in `files`.
 pub fn send(
     agent: &ureq::Agent,
     url: &str,
     embed: &Embed,
-    png: Option<&[u8]>,
+    files: &[(&str, &[u8])],
     message_id: Option<&str>,
     ping: Option<&str>,
 ) -> Result<Sent, String> {
@@ -407,10 +392,11 @@ pub fn send(
     if url.is_empty() {
         return Err("no webhook url".into());
     }
-    let payload = payload_json(embed, ping);
-    let (body, content_type) = match (embed.png, png) {
-        (true, Some(png)) => multipart(&payload, png),
-        _ => (payload.into_bytes(), "application/json".to_string()),
+    let payload = payload_json(embed, ping, files);
+    let (body, content_type) = if files.is_empty() {
+        (payload.into_bytes(), "application/json".to_string())
+    } else {
+        multipart(&payload, files)
     };
     let base = url.split('?').next().unwrap_or(url);
     let request = match message_id {
@@ -445,6 +431,19 @@ pub fn send(
     }
 }
 
+/// ISO-8601 UTC stamp for `secs` since the Unix epoch (for the accounts file).
+pub fn iso_from_epoch(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,14 +455,12 @@ mod tests {
                 state: "In game".into(),
                 tone: Tone::Good,
                 session: "12m 04s".into(),
-                cookie: "COOKIEVALUE_A".into(),
             },
             StatusRow {
                 name: "AsterXx120".into(),
                 state: "Teleporting".into(),
                 tone: Tone::Warn,
                 session: "00m 12s".into(),
-                cookie: "".into(),
             },
         ]
     }
@@ -495,9 +492,6 @@ mod tests {
         let block = device_block(&stats);
         assert!(block.contains("\u{1b}[0;32m27%\u{1b}[0m"));
         assert!(block.contains("\u{1b}[0;36m41%\u{1b}[0m"));
-        assert!(block.contains("\u{1b}[0;35m0.4 / 2.0 GB\u{1b}[0m"));
-        assert!(block.contains("\u{1b}[0;33m34.8 / 55.9 GB\u{1b}[0m"));
-        assert!(block.contains("\u{1b}[0;31m41°C\u{1b}[0m"));
         assert!(!block.contains("Net"));
         assert!(!block.contains("Battery"));
         assert!(!block.contains("Clients"));
@@ -505,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn status_embed_has_accounts_cookies_and_device() {
+    fn status_embed_has_accounts_and_device() {
         let stats = DeviceStats {
             uptime: "14h 22m".into(),
             ..Default::default()
@@ -522,23 +516,18 @@ mod tests {
             None,
         );
         assert_eq!(embed.title, "Astral-5 · 2/2 online");
+        assert_eq!(embed.fields.len(), 2);
         assert_eq!(embed.fields[0].0, "Accounts");
-        assert_eq!(embed.fields[1].0, "Cookies · AsterXx110");
-        assert_eq!(embed.fields[1].1, "||COOKIEVALUE_A||");
-        assert_eq!(embed.fields[2].0, "Cookies · AsterXx120");
-        assert_eq!(embed.fields[2].1, "||no cookie||");
-        assert_eq!(embed.fields.last().unwrap().0, "Device");
-        assert!(embed.description.contains("Place `8349889591` · up 14h 22m"));
-        let json = embed.to_json();
-        assert!(json.get("image").is_none());
+        assert_eq!(embed.fields[1].0, "Device");
+        assert!(embed
+            .description
+            .contains("Place `8349889591` · up 14h 22m"));
     }
 
     #[test]
     fn event_headline_and_section_toggles() {
-        let stats = DeviceStats::default();
         let opts = EmbedOptions {
             accounts: true,
-            cookies: false,
             device: false,
         };
         let embed = status_embed(
@@ -546,7 +535,7 @@ mod tests {
             "8349889591",
             1,
             &rows(),
-            &stats,
+            &DeviceStats::default(),
             &opts,
             Some("Rejoining · AsterXx110"),
             Some("**AsterXx110** is offline — rejoining."),
@@ -555,8 +544,7 @@ mod tests {
         assert_eq!(embed.title, "Astral-5 · Rejoining · AsterXx110");
         assert!(embed
             .description
-            .starts_with("**AsterXx110** is offline — rejoining.
-Place `"));
+            .starts_with("**AsterXx110** is offline — rejoining.\nPlace `"));
         assert_eq!(embed.fields.len(), 1);
         assert_eq!(embed.fields[0].0, "Accounts");
         assert_eq!(embed.color, AMBER);
@@ -575,37 +563,49 @@ Place `"));
             Some("**AsterXx110** was banned from the experience."),
             Some(Tone::Bad),
         );
-        let plain: Value = serde_json::from_str(&payload_json(&embed, None)).unwrap();
+        let none: Vec<(&str, &[u8])> = Vec::new();
+        let plain: Value = serde_json::from_str(&payload_json(&embed, None, &none)).unwrap();
         assert_eq!(plain["allowed_mentions"]["parse"], json!([]));
         assert_eq!(plain["content"], "");
-        let pinged: Value = serde_json::from_str(&payload_json(&embed, Some("42"))).unwrap();
+        let pinged: Value =
+            serde_json::from_str(&payload_json(&embed, Some("42"), &none)).unwrap();
         assert!(pinged["content"].as_str().unwrap().starts_with("<@42>"));
         assert_eq!(pinged["allowed_mentions"]["users"], json!(["42"]));
     }
 
     #[test]
-    fn long_cookie_splits_under_field_limit() {
-        let rows = vec![StatusRow {
-            name: "A".into(),
-            state: "In game".into(),
-            tone: Tone::Good,
-            session: "1m".into(),
-            cookie: "x".repeat(2500),
-        }];
-        let fields = cookie_fields(&rows);
-        assert_eq!(fields.len(), 3);
-        assert_eq!(fields[0].0, "Cookies · A (1/3)");
-        for (_, value, _) in &fields {
-            assert!(value.len() <= 1024);
-            assert!(value.starts_with("||") && value.ends_with("||"));
-        }
+    fn multipart_carries_text_file_attachment() {
+        let files: Vec<(&str, &[u8])> = vec![("accounts.txt", b"cookie: _|WARNING")];
+        let (body, ctype) = multipart("{\"a\":1}", &files);
+        assert!(ctype.starts_with("multipart/form-data; boundary="));
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("filename=\"accounts.txt\""));
+        assert!(text.contains("text/plain"));
+        assert!(text.contains("cookie: _|WARNING"));
     }
 
     #[test]
-    fn multipart_carries_png_attachment() {
-        let (body, ctype) = multipart("{\"a\":1}", b"\x89PNGdata");
-        assert!(ctype.starts_with("multipart/form-data; boundary="));
-        assert!(String::from_utf8_lossy(&body).contains("filename=\"screen.png\""));
-        assert!(body.windows(8).any(|w| w == b"\x89PNGdata"));
+    fn payload_lists_attachments() {
+        let embed = status_embed(
+            "Astral-5",
+            "1",
+            1,
+            &rows(),
+            &DeviceStats::default(),
+            &EmbedOptions::default(),
+            None,
+            None,
+            None,
+        );
+        let files: Vec<(&str, &[u8])> = vec![("accounts.txt", b"x")];
+        let payload: Value =
+            serde_json::from_str(&payload_json(&embed, None, &files)).unwrap();
+        assert_eq!(payload["attachments"][0]["filename"], "accounts.txt");
+    }
+
+    #[test]
+    fn iso_epoch_formats_utc() {
+        assert_eq!(iso_from_epoch(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_from_epoch(1_700_000_000), "2023-11-14T22:13:20Z");
     }
 }

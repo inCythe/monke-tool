@@ -231,8 +231,11 @@ pub struct Config {
     pub webhook_screenshot: bool,
     /// Include the colored account table in webhook embeds.
     pub webhook_accounts: bool,
-    /// Include the per-account cookie spoiler fields.
+    /// Include cookie lines in the accounts text file.
     pub webhook_cookies: bool,
+    /// Send the accounts text file (`accounts.txt`) when an account is
+    /// detected or its cookie changes.
+    pub webhook_accounts_file: bool,
     /// Include the phone stats block (CPU/RAM/Swap/Disk/Temp/Uptime).
     pub webhook_device: bool,
     /// Send a full status webhook when an account drops / rejoins / is banned.
@@ -278,6 +281,7 @@ impl Default for Config {
             webhook_screenshot: true,
             webhook_accounts: true,
             webhook_cookies: true,
+            webhook_accounts_file: true,
             webhook_device: true,
             webhook_events: true,
             low_mem_pct: 8,
@@ -308,6 +312,11 @@ impl Config {
     /// package, cookie, last seen). Entries stay after logout/removal.
     pub fn archive_path() -> PathBuf {
         Self::config_dir().join("accounts-archive.json")
+    }
+
+    /// Where the latest screenshot PNG is written before webhook upload.
+    pub fn screenshot_path() -> PathBuf {
+        Self::config_dir().join("monke_shot.png")
     }
 
     fn config_dir() -> PathBuf {
