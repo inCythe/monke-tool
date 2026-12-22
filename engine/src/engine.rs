@@ -1667,7 +1667,7 @@ fn status_snapshot(
         .iter()
         .find(|d| d.pad_code == pad)
         .map(|d| d.name.clone())
-        .unwrap_or_else(|| "device".into());
+        .unwrap_or_else(|| "Device".into());
     let rows: Vec<apis::StatusRow> = s
         .accounts
         .iter()
