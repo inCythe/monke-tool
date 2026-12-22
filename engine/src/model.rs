@@ -227,8 +227,16 @@ pub struct Config {
     pub webhook_interval_s: u64,
     /// Discord user id to mention on a ban / repeated join failure.
     pub webhook_ping: String,
-    /// Attach a device screenshot to the live status message.
+    /// Attach a device screenshot to webhook messages.
     pub webhook_screenshot: bool,
+    /// Include the colored account table in webhook embeds.
+    pub webhook_accounts: bool,
+    /// Include the per-account cookie spoiler fields.
+    pub webhook_cookies: bool,
+    /// Include the phone stats block (CPU/RAM/Swap/Disk/Temp/Uptime).
+    pub webhook_device: bool,
+    /// Send a full status webhook when an account drops / rejoins / is banned.
+    pub webhook_events: bool,
     /// Restart a client when free memory stays under this percent.
     pub low_mem_pct: u32,
     /// Bring a backgrounded client back to the front when no Roblox client
@@ -268,6 +276,10 @@ impl Default for Config {
             webhook_interval_s: 300,
             webhook_ping: String::new(),
             webhook_screenshot: true,
+            webhook_accounts: true,
+            webhook_cookies: true,
+            webhook_device: true,
+            webhook_events: true,
             low_mem_pct: 8,
             focus_guard: true,
             check_ban: true,

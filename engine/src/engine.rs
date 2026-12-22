@@ -581,14 +581,28 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
         std::collections::HashMap::new();
     let mut prev_pid: std::collections::HashMap<i64, u32> =
         std::collections::HashMap::new();
-    let mut health: std::collections::HashMap<String, crate::device::Health> =
-        std::collections::HashMap::new();
+    let health_map: Arc<
+        std::sync::Mutex<std::collections::HashMap<String, crate::device::Health>>,
+    > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut low_mem: std::collections::HashMap<i64, u32> =
         std::collections::HashMap::new();
     let mut last_resume: std::collections::HashMap<i64, Instant> =
         std::collections::HashMap::new();
     let mut last_health = Instant::now() - Duration::from_secs(60);
     let log_events = crate::device::spawn_logcat_events(&cfg, stop.clone());
+    // Account sync (storage scan) runs on its own thread so a slow shell call
+    // never delays the monitor loop.
+    #[cfg(target_os = "android")]
+    {
+        let shared_sync = shared.clone();
+        let stop_sync = stop.clone();
+        thread::spawn(move || {
+            while !stop_sync.load(Ordering::Relaxed) {
+                crate::jni_bridge::sync_accounts(&shared_sync);
+                let _ = sleep_interruptible(&stop_sync, 0.25);
+            }
+        });
+    }
     let hook_busy = Arc::new(AtomicBool::new(false));
     let (hook_tx, hook_rx) = std::sync::mpsc::channel::<Option<String>>();
     let mut webhook_msg: Option<String> = None;
@@ -642,11 +656,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
             }
             continue;
         }
-        // Account changes on the phone (another login, a new client package)
-        // are picked up here too, not only while the UI is polling.
-        #[cfg(target_os = "android")]
-        crate::jni_bridge::sync_accounts(&shared);
-
         let accounts = snapshot(&shared);
         let cfg = { lock(&shared).config.clone() };
         if !cfg.exec_check {
@@ -701,7 +710,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
             continue;
         }
 
-        // Slow health snapshot (focus, wakefulness, memory) every 30 s.
+        // Slow health snapshot (focus, wakefulness, memory) every 30 s,
+        // sampled off-thread so the probe loop never waits for it.
         if last_health.elapsed() >= Duration::from_secs(30) {
             last_health = Instant::now();
             let mut pads: Vec<String> = targets
@@ -710,10 +720,17 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                 .collect();
             pads.sort();
             pads.dedup();
-            for pad in pads {
-                let h = crate::device::health_probe(&cfg, &pad);
-                health.insert(pad, h);
-            }
+            let cfg_h = cfg.clone();
+            let map_h = health_map.clone();
+            thread::spawn(move || {
+                for pad in pads {
+                    let h = crate::device::health_probe(&cfg_h, &pad);
+                    map_h
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(pad, h);
+                }
+            });
         }
 
         // Client state comes from each client's Roblox logcat stream.
@@ -831,6 +848,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                 crate::device::read_heartbeats(&cfg, &cfg.pad_code, &watched_users)
             };
             let now_secs = now_epoch();
+            let health_now = health_map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
 
             for (pad, items) in by_pad {
                 let (_fg_activity, visible_clients) =
@@ -1007,17 +1028,19 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                             };
                             send_event(
                                 &cfg,
-                                "Banned",
+                                &shared,
+                                &cookie_cache,
+                                &format!("Banned · {}", display_name(&account)),
                                 &format!(
-                                    "**{}** banned from the experience — stopped",
+                                    "**{}** was banned from the experience and stopped.",
                                     display_name(&account)
                                 ),
-                                apis::color_for(apis::Tone::Bad),
+                                Some(apis::Tone::Bad),
                                 ping.as_deref(),
                             );
                         }
                     }
-                    let h = health.get(&pad).cloned().unwrap_or_default();
+                    let h = health_now.get(&pad).cloned().unwrap_or_default();
                     let mut force_reason: Option<String> = None;
                     let prev_seen_pid = prev_pid.insert(id, probe.pid);
                     if old_status == Status::Online
@@ -1272,13 +1295,18 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                                     if attempt == 1 {
                                         send_event(
                                             &cfg,
-                                            "Rejoining",
+                                            &shared,
+                                            &cookie_cache,
                                             &format!(
-                                                "**{}** {} — rejoining",
+                                                "Rejoining · {}",
+                                                display_name(&account)
+                                            ),
+                                            &format!(
+                                                "**{}** {} — rejoining.",
                                                 display_name(&account),
                                                 view.detail
                                             ),
-                                            apis::color_for(apis::Tone::Warn),
+                                            Some(apis::Tone::Warn),
                                             None,
                                         );
                                     }
@@ -1413,7 +1441,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
         {
             next_status = Instant::now() + Duration::from_secs(cfg.webhook_interval_s);
             let cookies = cookie_cache.clone();
-            let embed = status_snapshot(&shared, &cookies);
+            let embed = status_snapshot(&shared, &cookies, None, None, None);
             let url = cfg.webhook_url.clone();
             let msg = webhook_msg.clone();
             let busy = hook_busy.clone();
@@ -1611,6 +1639,9 @@ fn tone_for(detail: &str, status: Status) -> apis::Tone {
 fn status_snapshot(
     shared: &SharedRef,
     cookies: &std::collections::HashMap<String, String>,
+    headline: Option<&str>,
+    note: Option<&str>,
+    force_tone: Option<apis::Tone>,
 ) -> apis::Embed {
     let s = lock(shared);
     let cfg = &s.config;
@@ -1638,9 +1669,11 @@ fn status_snapshot(
     let online = s
         .accounts
         .iter()
-        .filter(|rt| rt.detail.eq_ignore_ascii_case("in game")
-            || rt.detail.eq_ignore_ascii_case("teleporting")
-            || rt.detail.eq_ignore_ascii_case("backgrounded"))
+        .filter(|rt| {
+            rt.detail.eq_ignore_ascii_case("in game")
+                || rt.detail.eq_ignore_ascii_case("teleporting")
+                || rt.detail.eq_ignore_ascii_case("backgrounded")
+        })
         .count();
     let tel = s
         .telemetry
@@ -1665,25 +1698,59 @@ fn status_snapshot(
         .first()
         .map(|a| cfg.effective_server(a))
         .unwrap_or_default();
-    apis::status_embed(&device, &place, online, &rows, &stats)
+    let opts = apis::EmbedOptions {
+        accounts: cfg.webhook_accounts,
+        cookies: cfg.webhook_cookies,
+        device: cfg.webhook_device,
+    };
+    apis::status_embed(
+        &device,
+        &place,
+        online,
+        &rows,
+        &stats,
+        &opts,
+        headline,
+        note,
+        force_tone,
+    )
 }
 
 fn send_event(
     cfg: &Config,
-    title: &str,
-    body: &str,
-    color: u32,
+    shared: &SharedRef,
+    cookies: &std::collections::HashMap<String, String>,
+    headline: &str,
+    note: &str,
+    tone: Option<apis::Tone>,
     ping: Option<&str>,
 ) {
-    if cfg.webhook_url.trim().is_empty() {
+    if cfg.webhook_url.trim().is_empty() || !cfg.webhook_events {
         return;
     }
-    let embed = apis::event_embed("device", title, body, color);
+    let mut embed = status_snapshot(shared, cookies, Some(headline), Some(note), tone);
     let url = cfg.webhook_url.clone();
     let ping = ping.map(|p| p.to_string());
+    let cfg_c = cfg.clone();
+    let pad = cfg.pad_code.clone();
+    let shared_log = shared.clone();
     thread::spawn(move || {
         let agent = apis::agent();
-        let _ = apis::send(&agent, &url, &embed, None, None, ping.as_deref());
+        let png = if cfg_c.webhook_screenshot {
+            crate::device::screenshot_png(&cfg_c, &pad)
+        } else {
+            None
+        };
+        embed.png = png.is_some();
+        match apis::send(&agent, &url, &embed, png.as_deref(), None, ping.as_deref()) {
+            Ok(apis::Sent::Message(id)) => log(
+                &shared_log,
+                Level::Info,
+                format!("webhook event posted ({id})"),
+            ),
+            Ok(_) => {}
+            Err(e) => log(&shared_log, Level::Warn, format!("webhook: {e}")),
+        }
     });
 }
 

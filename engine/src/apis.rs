@@ -267,44 +267,75 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Live status message for the configured webhook.
+/// Which sections the webhook embed contains (config toggles).
+#[derive(Clone, Copy, Debug)]
+pub struct EmbedOptions {
+    pub accounts: bool,
+    pub cookies: bool,
+    pub device: bool,
+}
+
+impl Default for EmbedOptions {
+    fn default() -> Self {
+        Self {
+            accounts: true,
+            cookies: true,
+            device: true,
+        }
+    }
+}
+
+/// Live status message. `headline` replaces the online counter in the title
+/// (event posts), `note` adds a first description line, `force_tone` fixes the
+/// embed colour. Text uses sentence case ("Place ...").
 pub fn status_embed(
     device: &str,
     place: &str,
     online: usize,
     rows: &[StatusRow],
     stats: &DeviceStats,
+    opts: &EmbedOptions,
+    headline: Option<&str>,
+    note: Option<&str>,
+    force_tone: Option<Tone>,
 ) -> Embed {
-    let worst = rows
-        .iter()
-        .map(|r| r.tone)
-        .max_by_key(|t| match t {
-            Tone::Bad => 2,
-            Tone::Warn => 1,
-            Tone::Muted | Tone::Good => 0,
+    let worst = force_tone
+        .or_else(|| {
+            rows.iter()
+                .map(|r| r.tone)
+                .max_by_key(|t| match t {
+                    Tone::Bad => 2,
+                    Tone::Warn => 1,
+                    Tone::Muted | Tone::Good => 0,
+                })
         })
         .unwrap_or(Tone::Good);
     let place_text = if place.is_empty() { "-" } else { place };
-    let mut fields = vec![("Accounts".to_string(), accounts_block(rows), false)];
-    fields.extend(cookie_fields(rows));
-    fields.push(("Device".to_string(), device_block(stats), false));
+    let line = format!("Place `{place_text}` · up {}", stats.uptime);
+    let description = match note {
+        Some(note) if !note.is_empty() => format!("{note}
+{line}"),
+        _ => line,
+    };
+    let mut fields: Vec<(String, String, bool)> = Vec::new();
+    if opts.accounts {
+        fields.push(("Accounts".to_string(), accounts_block(rows), false));
+    }
+    if opts.cookies {
+        fields.extend(cookie_fields(rows));
+    }
+    if opts.device {
+        fields.push(("Device".to_string(), device_block(stats), false));
+    }
+    let title = match headline {
+        Some(h) => format!("{device} · {h}"),
+        None => format!("{device} · {online}/{} online", rows.len()),
+    };
     Embed {
-        title: format!("{device} · {online}/{} online", rows.len()),
-        description: format!("place `{place_text}` · up {}", stats.uptime),
+        title,
+        description,
         color: worst.color(),
         fields,
-        footer: format!("Monke Tool v0.4 · {device}"),
-        png: false,
-    }
-}
-
-/// One-off event message (kick, rejoin, ban, health restart).
-pub fn event_embed(device: &str, title: &str, body: &str, color: u32) -> Embed {
-    Embed {
-        title: format!("{device} · {title}"),
-        description: body.to_string(),
-        color,
-        fields: Vec::new(),
         footer: format!("Monke Tool v0.4 · {device}"),
         png: false,
     }
@@ -474,12 +505,22 @@ mod tests {
     }
 
     #[test]
-    fn status_embed_has_accounts_and_device_only() {
+    fn status_embed_has_accounts_cookies_and_device() {
         let stats = DeviceStats {
             uptime: "14h 22m".into(),
             ..Default::default()
         };
-        let embed = status_embed("Astral-5", "8349889591", 2, &rows(), &stats);
+        let embed = status_embed(
+            "Astral-5",
+            "8349889591",
+            2,
+            &rows(),
+            &stats,
+            &EmbedOptions::default(),
+            None,
+            None,
+            None,
+        );
         assert_eq!(embed.title, "Astral-5 · 2/2 online");
         assert_eq!(embed.fields[0].0, "Accounts");
         assert_eq!(embed.fields[1].0, "Cookies · AsterXx110");
@@ -487,14 +528,53 @@ mod tests {
         assert_eq!(embed.fields[2].0, "Cookies · AsterXx120");
         assert_eq!(embed.fields[2].1, "||no cookie||");
         assert_eq!(embed.fields.last().unwrap().0, "Device");
-        assert!(embed.description.contains("place `8349889591`"));
+        assert!(embed.description.contains("Place `8349889591` · up 14h 22m"));
         let json = embed.to_json();
         assert!(json.get("image").is_none());
     }
 
     #[test]
+    fn event_headline_and_section_toggles() {
+        let stats = DeviceStats::default();
+        let opts = EmbedOptions {
+            accounts: true,
+            cookies: false,
+            device: false,
+        };
+        let embed = status_embed(
+            "Astral-5",
+            "8349889591",
+            1,
+            &rows(),
+            &stats,
+            &opts,
+            Some("Rejoining · AsterXx110"),
+            Some("**AsterXx110** is offline — rejoining."),
+            Some(Tone::Warn),
+        );
+        assert_eq!(embed.title, "Astral-5 · Rejoining · AsterXx110");
+        assert!(embed
+            .description
+            .starts_with("**AsterXx110** is offline — rejoining.
+Place `"));
+        assert_eq!(embed.fields.len(), 1);
+        assert_eq!(embed.fields[0].0, "Accounts");
+        assert_eq!(embed.color, AMBER);
+    }
+
+    #[test]
     fn payload_mentions_only_when_ping_given() {
-        let embed = event_embed("Astral-5", "banned", "**AsterXx110** banned", RED);
+        let embed = status_embed(
+            "Astral-5",
+            "1",
+            0,
+            &[],
+            &DeviceStats::default(),
+            &EmbedOptions::default(),
+            Some("Banned · AsterXx110"),
+            Some("**AsterXx110** was banned from the experience."),
+            Some(Tone::Bad),
+        );
         let plain: Value = serde_json::from_str(&payload_json(&embed, None)).unwrap();
         assert_eq!(plain["allowed_mentions"]["parse"], json!([]));
         assert_eq!(plain["content"], "");
