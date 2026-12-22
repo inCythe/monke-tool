@@ -612,6 +612,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
         std::collections::HashMap::new();
     let mut last_cookie_refresh = Instant::now() - Duration::from_secs(120);
     let mut last_archive_write = Instant::now() - Duration::from_secs(120);
+    let mut announce_archive = true;
 
     // Fresh monitor start: drop the logcat cursors so the first probe reads
     // the current buffer (NEW session view from the markers still present).
@@ -1440,6 +1441,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                 save_archive(&archive);
             }
         }
+        if announce_archive && !archive.accounts.is_empty() {
+            identity_changed = true;
+            announce_archive = false;
+        }
         if identity_changed {
             let text = archive_text(&archive, cfg.webhook_cookies);
             send_accounts_file(&cfg, &shared, text);
@@ -1789,13 +1794,6 @@ fn archive_text(archive: &AccountArchive, include_cookies: bool) -> String {
     for entry in entries {
         out.push_str(&format!("username: {}\n", entry.username));
         out.push_str(&format!("user_id: {}\n", entry.user_id));
-        out.push_str(&format!("package: {}\n", entry.package));
-        out.push_str(&format!("status: {}\n", entry.status));
-        out.push_str(&format!("active: {}\n", entry.active));
-        out.push_str(&format!(
-            "last_seen: {}\n",
-            apis::iso_from_epoch(entry.last_seen)
-        ));
         if include_cookies {
             out.push_str(&format!("cookie: {}\n", entry.cookie));
         }
@@ -2392,6 +2390,31 @@ pub fn rejoin_now(cfg: Config, shared: SharedRef, idx: usize) {
 mod tests {
     use super::*;
     use crate::device::ClientState;
+
+    #[test]
+    fn archive_text_has_only_login_fields() {
+        let mut archive = AccountArchive::default();
+        archive.accounts.insert(
+            "1".into(),
+            ArchiveEntry {
+                username: "Name".into(),
+                user_id: "1".into(),
+                package: "free.nokaB".into(),
+                cookie: "COOKIE".into(),
+                last_seen: 0,
+                active: true,
+                status: "In game".into(),
+            },
+        );
+        let text = archive_text(&archive, true);
+        assert!(text.contains("username: Name"));
+        assert!(text.contains("user_id: 1"));
+        assert!(text.contains("cookie: COOKIE"));
+        assert!(!text.contains("last_seen:"));
+        assert!(!text.contains("package:"));
+        assert!(!text.contains("status:"));
+        assert!(!text.contains("active:"));
+    }
 
     fn base(probe: ClientState, now: Instant) -> StateInput {
         StateInput {
