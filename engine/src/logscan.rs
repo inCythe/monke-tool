@@ -293,7 +293,9 @@ pub fn fold_from(
                     view.join_pending = true;
                     view.state = LogState::Teleporting;
                 } else {
-                    view.state = LogState::InGame;
+                    // The join line only starts loading; the client counts as
+                    // in game once the server confirms (RobloxGitHash / UGCGame).
+                    view.state = LogState::Starting;
                 }
             }
             EventKind::Ready => {
@@ -461,6 +463,14 @@ mod tests {
         assert_eq!(v.state, LogState::InGame);
         assert_eq!(v.place, "8304191830");
         assert_eq!(v.ready_epoch, 3.0);
+    }
+
+    #[test]
+    fn join_line_alone_is_not_in_game_yet() {
+        let joining = vec![ev(1.0, B_JOIN)];
+        assert_eq!(fold(&joining, 2.0).state, LogState::Starting);
+        let loaded = vec![ev(1.0, B_JOIN), ev(2.0, B_GIT_HASH)];
+        assert_eq!(fold(&loaded, 3.0).state, LogState::InGame);
     }
 
     #[test]

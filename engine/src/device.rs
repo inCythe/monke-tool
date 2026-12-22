@@ -1075,20 +1075,9 @@ pub fn spawn_logcat_events(
     rx
 }
 
-/// Length of one package's `.ROBLOSECURITY` cookie (`0` = none found).
-fn cookie_len(cfg: &Config, pad_code: &str, pkg: &str) -> usize {
-    let script = format!(
-        "F=/data/data/{pkg}/app_webview/Default/Cookies; V=$(grep -aoE '_\\|WARNING[^[:space:]]+' \"$F\" 2>/dev/null | head -1); echo ${{#V}}"
-    );
-    run_script(cfg, pad_code, &script)
-        .ok()
-        .and_then(|o| o.trim().parse().ok())
-        .unwrap_or(0)
-}
-
-/// Full `.ROBLOSECURITY` cookie value per package (webhook spoiler + account
-/// archive). Fetched in 1400-char chunks because the root shell's stdout
-/// drops anything over ~2000 chars.
+/// Full `.ROBLOSECURITY` cookie value per package (webhook accounts file +
+/// on-device archive). The root shell writes it next to the app data and the
+/// engine reads that file directly: the shell's stdout drops large outputs.
 pub fn cookie_values(
     cfg: &Config,
     pad_code: &str,
@@ -1103,24 +1092,19 @@ pub fn cookie_values(
     pkgs.sort_unstable();
     pkgs.dedup();
     for pkg in pkgs {
-        let len = cookie_len(cfg, pad_code, pkg);
-        if len == 0 {
-            continue;
+        let path = crate::model::Config::cookie_cache_path(pkg);
+        let script = format!(
+            "F=/data/data/{pkg}/app_webview/Default/Cookies; V=$(grep -aoE '_\\|WARNING[^[:space:]]+' \"$F\" 2>/dev/null | head -1); printf '%s' \"$V\" > \"{out}\"; A=$(stat -c %u /data/data/com.monke.tool); chown $A:$A \"{out}\" 2>/dev/null; chmod 600 \"{out}\" 2>/dev/null; true",
+            out = path.display()
+        );
+        let _ = run_script(cfg, pad_code, &script);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let value = text.trim().to_string();
+            if value.starts_with("_|WARNING") {
+                map.insert(pkg.to_string(), value);
+            }
         }
-        let mut value = String::new();
-        let mut start = 1usize;
-        while start <= len {
-            let end = start + 1400 - 1;
-            let script = format!(
-                "F=/data/data/{pkg}/app_webview/Default/Cookies; V=$(grep -aoE '_\\|WARNING[^[:space:]]+' \"$F\" 2>/dev/null | head -1); printf '%s' \"$V\" | cut -c{start}-{end}"
-            );
-            let part = run_script(cfg, pad_code, &script).unwrap_or_default();
-            value.push_str(part.trim_end_matches(['\n', '\r']));
-            start += 1400;
-        }
-        if value.chars().count() >= len {
-            map.insert(pkg.to_string(), value);
-        }
+        let _ = std::fs::remove_file(&path);
     }
     map
 }
