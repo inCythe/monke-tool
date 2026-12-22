@@ -95,6 +95,8 @@ pub struct StatusRow {
     pub state: String,
     pub tone: Tone,
     pub session: String,
+    /// Cookie summary, shown behind a spoiler (never the cookie itself).
+    pub cookie: String,
 }
 
 /// Phone numbers shown in the device block.
@@ -132,6 +134,16 @@ pub fn accounts_block(rows: &[StatusRow]) -> String {
     }
     out.push_str("```");
     out
+}
+
+/// Cookie summary per account, hidden behind Discord spoilers.
+pub fn cookies_block(rows: &[StatusRow]) -> String {
+    rows.iter()
+        .filter(|r| !r.cookie.is_empty())
+        .map(|r| format!("**{}** ||{}||", r.name, r.cookie))
+        .collect::<Vec<_>>()
+        .join("
+")
 }
 
 /// Device block: one colour per phone value, grey labels.
@@ -251,10 +263,12 @@ pub fn status_embed(
         })
         .unwrap_or(Tone::Good);
     let place_text = if place.is_empty() { "-" } else { place };
-    let fields = vec![
-        ("Accounts".to_string(), accounts_block(rows), false),
-        ("Device".to_string(), device_block(stats), false),
-    ];
+    let mut fields = vec![("Accounts".to_string(), accounts_block(rows), false)];
+    let cookies = cookies_block(rows);
+    if !cookies.is_empty() {
+        fields.push(("Cookies".to_string(), cookies, false));
+    }
+    fields.push(("Device".to_string(), device_block(stats), false));
     Embed {
         title: format!("{device} · {online}/{} online", rows.len()),
         description: format!("place `{place_text}` · up {}", stats.uptime),
@@ -392,12 +406,14 @@ mod tests {
                 state: "In game".into(),
                 tone: Tone::Good,
                 session: "12m 04s".into(),
+                cookie: "cookie 12.3 KB".into(),
             },
             StatusRow {
                 name: "AsterXx120".into(),
                 state: "Teleporting".into(),
                 tone: Tone::Warn,
                 session: "00m 12s".into(),
+                cookie: "no cookie".into(),
             },
         ]
     }
@@ -446,9 +462,12 @@ mod tests {
         };
         let embed = status_embed("Astral-5", "8349889591", 2, &rows(), &stats);
         assert_eq!(embed.title, "Astral-5 · 2/2 online");
-        assert_eq!(embed.fields.len(), 2);
+        assert_eq!(embed.fields.len(), 3);
         assert_eq!(embed.fields[0].0, "Accounts");
-        assert_eq!(embed.fields[1].0, "Device");
+        assert_eq!(embed.fields[1].0, "Cookies");
+        assert_eq!(embed.fields[2].0, "Device");
+        assert!(embed.fields[1].1.contains("||cookie 12.3 KB||"));
+        assert!(embed.fields[1].1.contains("||no cookie||"));
         assert!(embed.description.contains("place `8349889591`"));
         let json = embed.to_json();
         assert!(json.get("image").is_none());

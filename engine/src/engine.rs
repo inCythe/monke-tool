@@ -532,15 +532,12 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
         std::collections::HashMap::new();
     let mut health: std::collections::HashMap<String, crate::device::Health> =
         std::collections::HashMap::new();
-    let mut screen_hashes: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
     let mut low_mem: std::collections::HashMap<i64, u32> =
-        std::collections::HashMap::new();
-    let mut frozen: std::collections::HashMap<i64, (String, Instant)> =
         std::collections::HashMap::new();
     let mut last_resume: std::collections::HashMap<i64, Instant> =
         std::collections::HashMap::new();
     let mut last_health = Instant::now() - Duration::from_secs(60);
+    let log_events = crate::device::spawn_logcat_events(&cfg, stop.clone());
     let hook_busy = Arc::new(AtomicBool::new(false));
     let (hook_tx, hook_rx) = std::sync::mpsc::channel::<Option<String>>();
     let mut webhook_msg: Option<String> = None;
@@ -635,10 +632,11 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
             );
             let kill = crate::device::kill_all_script(&pkgs);
             let fg_script = crate::device::monke_foreground_script();
+            let gone = crate::device::wait_pids_gone_script(&pkgs);
             let _ = crate::device::run_script(
                 &cfg,
                 &cfg.pad_code,
-                &format!("{fg_script}; {kill}"),
+                &format!("{fg_script}; {kill}; {gone}"),
             );
             guard = Guard::new(snapshot(&shared).len());
             exec_watch.clear();
@@ -658,17 +656,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
             pads.dedup();
             for pad in pads {
                 let h = crate::device::health_probe(&cfg, &pad);
-                if cfg.freeze_secs > 0 && h.awake {
-                    let focused = h.focus.split('/').next().unwrap_or("").to_string();
-                    let watched = targets.iter().any(|(_, a)| {
-                        cfg.effective_pad(a) == pad && a.package_or_default() == focused
-                    });
-                    if watched {
-                        if let Some(hash) = crate::device::screen_hash(&cfg, &pad) {
-                            screen_hashes.insert(format!("{pad}|{focused}"), hash);
-                        }
-                    }
-                }
                 health.insert(pad, h);
             }
         }
@@ -991,24 +978,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                     {
                         force_reason = Some("not responding".into());
                     }
-                    let focused_this = h.focus.starts_with(&format!("{pkg}/"));
-                    if in_game_probe && cfg.freeze_secs > 0 && h.awake && focused_this {
-                        let key = format!("{pad}|{pkg}");
-                        if let Some(hash) = screen_hashes.get(&key) {
-                            match frozen.get(&id) {
-                                Some((prev, since)) if prev == hash => {
-                                    if since.elapsed().as_secs() >= cfg.freeze_secs {
-                                        force_reason = Some("frozen".into());
-                                    }
-                                }
-                                _ => {
-                                    frozen.insert(id, (hash.clone(), Instant::now()));
-                                }
-                            }
-                        }
-                    } else if !focused_this {
-                        frozen.remove(&id);
-                    }
                     if in_game_probe && cfg.low_mem_pct > 0 && h.mem_total_kb > 0 {
                         let free_pct = 100.0 - h.mem_used_pct();
                         if free_pct < cfg.low_mem_pct as f32 {
@@ -1313,13 +1282,22 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
             && !hook_busy.swap(true, Ordering::Relaxed)
         {
             next_status = Instant::now() + Duration::from_secs(cfg.webhook_interval_s);
-            let embed = status_snapshot(&shared);
+            let pkgs: Vec<String> = {
+                let s = lock(&shared);
+                s.accounts
+                    .iter()
+                    .map(|rt| rt.account.package_or_default().to_string())
+                    .collect()
+            };
+            let cookies = crate::device::cookie_info(&cfg, &cfg.pad_code, &pkgs);
+            let embed = status_snapshot(&shared, &cookies);
             let url = cfg.webhook_url.clone();
             let msg = webhook_msg.clone();
             let busy = hook_busy.clone();
             let tx = hook_tx.clone();
             let cfg_c = cfg.clone();
             let pad = cfg.pad_code.clone();
+            let shared_log = shared.clone();
             thread::spawn(move || {
                 let agent = apis::agent();
                 let mut embed = embed;
@@ -1347,10 +1325,18 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                             _ => None,
                         }
                     }
-                    Err(_) => None,
+                    Err(e) => {
+                        log(&shared_log, Level::Warn, format!("webhook: {e}"));
+                        None
+                    }
                 };
-                if id.is_some() {
-                    let _ = tx.send(id);
+                if let Some(id) = &id {
+                    log(
+                        &shared_log,
+                        Level::Info,
+                        format!("webhook status posted ({id})"),
+                    );
+                    let _ = tx.send(Some(id.clone()));
                 }
                 busy.store(false, Ordering::Relaxed);
             });
@@ -1370,16 +1356,29 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
             });
         }
 
-        // Poll faster while an executor heartbeat is still pending so the
-        // Loaded badge appears within ~1s of the heartbeat file being written.
+        // Event-driven wait: a new Roblox marker line wakes the loop at once;
+        // the configured poll interval is only the idle deadline. Executor
+        // heartbeats still get a short ceiling so Loaded shows up quickly.
         let poll = cfg.poll_secs.clamp(1, 60);
-        let sleep_secs = if exec_watch.values().any(|w| !w.loaded) {
-            poll.min(1)
+        let wait = if exec_watch.values().any(|w| !w.loaded) {
+            Duration::from_millis(500)
         } else {
-            poll
+            Duration::from_secs(poll)
         };
-        if !sleep_interruptible(&stop, sleep_secs as f32) {
-            break;
+        let deadline = Instant::now() + wait;
+        while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match log_events.recv_timeout(left.min(Duration::from_millis(250))) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = sleep_interruptible(&stop, left.as_secs_f32());
+                    break;
+                }
+            }
         }
     }
 
@@ -1486,7 +1485,10 @@ fn tone_for(detail: &str, status: Status) -> apis::Tone {
     apis::Tone::Bad
 }
 
-fn status_snapshot(shared: &SharedRef) -> apis::Embed {
+fn status_snapshot(
+    shared: &SharedRef,
+    cookies: &std::collections::HashMap<String, String>,
+) -> apis::Embed {
     let s = lock(shared);
     let cfg = &s.config;
     let pad = cfg.pad_code.clone();
@@ -1504,6 +1506,10 @@ fn status_snapshot(shared: &SharedRef) -> apis::Embed {
             state: state::account_label(rt.status, &rt.detail).to_string(),
             tone: tone_for(&rt.detail, rt.status),
             session: rt.uptime().unwrap_or_else(|| "-".into()),
+            cookie: cookies
+                .get(rt.account.package_or_default())
+                .cloned()
+                .unwrap_or_default(),
         })
         .collect();
     let online = s
@@ -1709,7 +1715,8 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>) {
             pkg_names.dedup();
             let kill = crate::device::kill_all_script(&pkg_names);
             let away = crate::device::monke_foreground_script();
-            let _ = run_script(cfg, &pad, &format!("{away}; sleep 2; {kill}; sleep 2"));
+            let gone = crate::device::wait_pids_gone_script(&pkg_names);
+            let _ = run_script(cfg, &pad, &format!("{away}; {kill}; {gone}"));
         }
 
         log(
@@ -1755,8 +1762,9 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>) {
                     rt.exec = None;
                 }
             }
+            let ticks = launch_wait * 5;
             let script = format!(
-                "{}; for i in $(seq 1 {launch_wait}); do [ -n \"$(pidof {pkg})\" ] && break; sleep 1; done; pidof {pkg}",
+                "{}; i=0; while [ $i -lt {ticks} ]; do P=$(pidof {pkg}); [ -n \"$P\" ] && break; sleep 0.2; i=$((i+1)); done; pidof {pkg}",
                 crate::device::launch_sequence(cfg, pkg, server)
             );
             match run_script(cfg, &pad, &script) {
@@ -1839,7 +1847,7 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>) {
                 if Instant::now() >= deadline {
                     break;
                 }
-                if !sleep_interruptible(stop, cfg.poll_secs.clamp(1, 60) as f32) {
+                if !sleep_interruptible(stop, 0.25) {
                     return;
                 }
             }
@@ -2014,7 +2022,7 @@ fn wait_online(
     account: &Account,
     stop: &Arc<AtomicBool>,
 ) {
-    let step = cfg.poll_secs.clamp(1, 10) as f32;
+    let step = 0.5f32;
     let pkg = account.package_or_default().to_string();
     let pad = cfg.effective_pad(account);
     let mut deadline = Instant::now() + Duration::from_secs(cfg.launch_timeout);

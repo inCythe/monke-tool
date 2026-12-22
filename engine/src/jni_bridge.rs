@@ -46,7 +46,7 @@ fn runtime() -> MutexGuard<'static, Runtime> {
 /// How often the Android engine rescans appStorage and reloads the config
 /// while monitoring. Kept in step with the poll interval so a manual logout or
 /// a fresh sign-in is picked up within one loop instead of after a delay.
-const SYNC_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+const SYNC_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub(crate) fn sync_accounts(shared: &SharedRef) {
     use std::sync::Mutex;

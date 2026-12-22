@@ -10,7 +10,7 @@
 use crate::model::{Config, DeviceMode};
 use crate::state::{DeviceRow, Telemetry};
 use serde_json::Value;
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -976,9 +976,6 @@ const HEALTH_SCRIPT: &str = concat!(
     "echo \"MEM $(grep -E 'MemTotal|MemAvailable' /proc/meminfo | tr '\n' ' ')\"",
 );
 
-/// MD5 of the current screen (frozen-screen check).
-const SCREEN_HASH_SCRIPT: &str = "screencap -p | md5sum | cut -d' ' -f1";
-
 pub fn health_probe(cfg: &Config, pad_code: &str) -> Health {
     let out = run_script(cfg, pad_code, HEALTH_SCRIPT).unwrap_or_default();
     let mut health = Health::default();
@@ -1001,17 +998,6 @@ pub fn health_probe(cfg: &Config, pad_code: &str) -> Health {
         }
     }
     health
-}
-
-/// MD5 of the current screen, used by the frozen-screen check.
-pub fn screen_hash(cfg: &Config, pad_code: &str) -> Option<String> {
-    let out = run_script(cfg, pad_code, SCREEN_HASH_SCRIPT).ok()?;
-    let hash = out.trim().split_whitespace().next().unwrap_or("");
-    if hash.len() == 32 {
-        Some(hash.to_string())
-    } else {
-        None
-    }
 }
 
 /// Resume a client's existing task (backgrounded / focus lost) without
@@ -1052,6 +1038,90 @@ pub fn screenshot_png(cfg: &Config, pad_code: &str) -> Option<Vec<u8>> {
     }
     let b64 = run_script(cfg, pad_code, "screencap -p | base64 | tr -d '\\n'").ok()?;
     decode_base64(&b64).filter(|png| png.starts_with(&[0x89, b'P', b'N', b'G']))
+}
+
+/// Stream Roblox logcat from the phone and wake the engine on every marker
+/// line (event-driven polling; LocalShell only - no stream for remote pads).
+pub fn spawn_logcat_events(
+    cfg: &Config,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if cfg.device_mode != DeviceMode::LocalShell {
+        return rx;
+    }
+    std::thread::spawn(move || {
+        let shell = root_shell();
+        let Ok(mut child) = Command::new(shell)
+            .args(["-c", "logcat -v epoch -s Roblox"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            return;
+        };
+        for line in std::io::BufReader::new(stdout).lines() {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let Ok(line) = line else { break };
+            let epoch = line
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            let Some(tag) = line.find("Roblox") else { continue };
+            let Some(colon) = line[tag..].find(':') else { continue };
+            let payload = line[tag + colon + 1..].trim_start();
+            let is_event = crate::logscan::parse_line(epoch, payload).is_some();
+            if is_event && tx.send(()).is_err() {
+                break;
+            }
+        }
+        let _ = child.kill();
+    });
+    rx
+}
+
+/// Cookie file summary per package (shown as a spoiler in the webhook).
+pub fn cookie_info(
+    cfg: &Config,
+    pad_code: &str,
+    packages: &[String],
+) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let mut pkgs: Vec<&str> = packages
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    pkgs.sort_unstable();
+    pkgs.dedup();
+    if pkgs.is_empty() {
+        return map;
+    }
+    let script = format!(
+        "for p in {}; do F=/data/data/$p/app_webview/Default/Cookies; if [ -f \"$F\" ]; then echo \"CK|$p|$(stat -c %s \"$F\")|$(stat -c %Y \"$F\")\"; else echo \"CK|$p|0|0\"; fi; done",
+        pkgs.join(" ")
+    );
+    let out = run_script(cfg, pad_code, &script).unwrap_or_default();
+    for line in out.lines() {
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() < 4 || parts[0] != "CK" {
+            continue;
+        }
+        let size: u64 = parts[2].parse().unwrap_or(0);
+        let text = if size == 0 {
+            "no cookie".to_string()
+        } else {
+            format!("cookie {:.1} KB", size as f64 / 1024.0)
+        };
+        map.insert(parts[1].to_string(), text);
+    }
+    map
 }
 
 // ---- executor heartbeat ---------------------------------------------------
@@ -1501,9 +1571,16 @@ pub fn open_monke_script() -> String {
 /// Refuses to continue (exit 42) when another app still owns the focus.
 pub fn monke_foreground_script() -> String {
     let mut s = String::from(FG_DETECT);
-    s.push_str(r#"; case "$FG" in com.monke.tool/*) ;; *) am start -f 0x10020000 -n com.monke.tool/.MainActivity >/dev/null 2>&1; sleep 3; "#);
+    s.push_str(
+        r#"; case "$FG" in com.monke.tool/*) ;; *) am start -f 0x10020000 -n com.monke.tool/.MainActivity >/dev/null 2>&1; i=0; while [ $i -lt 15 ]; do "#,
+    );
     s.push_str(FG_REFRESH);
-    s.push_str(r#"; case "$FG" in com.monke.tool/*|com.android.mxLauncher3/*|*/.FallbackHome|*com.android.launcher3.Launcher*) ;; *) echo "BLOCKED_FOREGROUND monke"; exit 42 ;; esac ;; esac"#);
+    s.push_str(
+        r#"; case "$FG" in com.monke.tool/*) break;; esac; sleep 0.2; i=$((i+1)); done; "#,
+    );
+    s.push_str(
+        r#"case "$FG" in com.monke.tool/*|com.android.mxLauncher3/*|*/.FallbackHome|*com.android.launcher3.Launcher*) ;; *) echo "BLOCKED_FOREGROUND monke"; exit 42 ;; esac ;; esac"#,
+    );
     s
 }
 
@@ -1534,19 +1611,32 @@ pub fn switch_off_script(cfg: &Config, package: &str) -> String {
         }
     }
     let mut s = String::from(FG_DETECT);
-    s.push_str(&format!(r#"; case "$FG" in {pkg}/*) SWITCHED=0; "#));
-    for c in &ordered {
-        s.push_str(r#"if [ "$SWITCHED" = 0 ]; then "#);
-        s.push_str(&resume_script(c));
-        s.push_str(r#"; sleep 3; SWITCHED=1; fi; "#);
+    s.push_str(&format!(r#"; case "$FG" in {pkg}/*) "#));
+    if !ordered.is_empty() {
+        s.push_str(&format!(
+            r#"for c in {}; do A=$(dumpsys activity activities 2>/dev/null | grep -oE "u0 $c/[A-Za-z0-9_.]+" | head -1 | cut -d' ' -f2); case "$A" in ""|*/ActivityProtocolLaunch) continue;; esac; am start -f 0x10020000 -n "$A" >/dev/null 2>&1; i=0; while [ $i -lt 15 ]; do "#,
+            ordered.join(" ")
+        ));
+        s.push_str(FG_REFRESH);
+        s.push_str(r#"; case "$FG" in "#);
+        s.push_str(pkg);
+        s.push_str(r#"/*) sleep 0.2; i=$((i+1));; *) break;; esac; done; case "$FG" in "#);
+        s.push_str(pkg);
+        s.push_str(r#"/*) ;; *) break;; esac; done; "#);
     }
-    s.push_str(r#"if [ "$SWITCHED" = 0 ]; then "#);
-    s.push_str(
-        r#"am start -f 0x10020000 -n com.monke.tool/.MainActivity >/dev/null 2>&1; sleep 3; "#,
-    );
-    s.push_str(r#"fi; "#);
+    s.push_str(r#"case "$FG" in "#);
+    s.push_str(pkg);
+    s.push_str(r#"/*) am start -f 0x10020000 -n com.monke.tool/.MainActivity >/dev/null 2>&1; i=0; while [ $i -lt 15 ]; do "#);
     s.push_str(FG_REFRESH);
-    s.push_str(&format!(r#"; case "$FG" in {pkg}/*) echo "BLOCKED_FOREGROUND {pkg}"; exit 42 ;; esac ;; esac"#));
+    s.push_str(r#"; case "$FG" in "#);
+    s.push_str(pkg);
+    s.push_str(r#"/*) sleep 0.2; i=$((i+1));; *) break;; esac; done;; esac; "#);
+    s.push_str(FG_REFRESH);
+    s.push_str(r#"; case "$FG" in "#);
+    s.push_str(pkg);
+    s.push_str(r#"/*) echo "BLOCKED_FOREGROUND "#);
+    s.push_str(pkg);
+    s.push_str(r#""; exit 42 ;; esac ;; esac"#);
     s
 }
 
@@ -1558,7 +1648,23 @@ pub fn switch_off_script(cfg: &Config, package: &str) -> String {
 fn wait_dead_task_script(package: &str) -> String {
     let pkg = package.trim();
     format!(
-        r#"sleep 1; i=0; while [ $i -lt 8 ]; do T=$(am stack list 2>/dev/null | grep -a "taskId=.*: {pkg}/" | head -1); [ -z "$T" ] && break; sleep 1; i=$((i+1)); done; sleep 1"#
+        r#"i=0; while [ $i -lt 50 ]; do T=$(am stack list 2>/dev/null | grep -a "taskId=.*: {pkg}/" | head -1); [ -z "$T" ] && break; sleep 0.2; i=$((i+1)); done"#
+    )
+}
+
+/// Wait (0.2 s ticks, max 10 s) until none of the packages has a process.
+pub fn wait_pids_gone_script(packages: &[String]) -> String {
+    let list: Vec<String> = packages
+        .iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if list.is_empty() {
+        return "true".to_string();
+    }
+    format!(
+        "i=0; while [ $i -lt 50 ]; do N=0; for p in {}; do [ -n \"$(pidof $p)\" ] && N=1; done; [ $N = 0 ] && break; sleep 0.2; i=$((i+1)); done; true",
+        list.join(" ")
     )
 }
 
@@ -1568,7 +1674,7 @@ fn wait_dead_task_script(package: &str) -> String {
 /// start: ActivityProtocolLaunch needs its data URI).
 fn focus_after(pkg: &str, link: &str) -> String {
     format!(
-        r#"sleep 1; {FG_REFRESH}; case "$FG" in {pkg}/*) ;; *) am start -f 0x10020000 -a android.intent.action.VIEW -n {pkg}/{act} -d "{link}" >/dev/null 2>&1 ;; esac"#,
+        r#"i=0; while [ $i -lt 10 ]; do {FG_REFRESH}; case "$FG" in {pkg}/*) break;; esac; sleep 0.2; i=$((i+1)); done; case "$FG" in {pkg}/*) ;; *) am start -f 0x10020000 -a android.intent.action.VIEW -n {pkg}/{act} -d "{link}" >/dev/null 2>&1 ;; esac"#,
         act = crate::model::ROBLOX_ACTIVITY
     )
 }
@@ -1805,8 +1911,9 @@ mod tests {
         }
         let sw = super::switch_off_script(&cfg, "free.nokaA");
         assert!(sw.contains("-f 0x10020000"));
-        assert!(sw.contains("free.nokaB/"));
-        assert!(sw.contains("sleep 3"));
+        assert!(sw.contains("for c in free.nokaB"));
+        assert!(sw.contains("sleep 0.2"));
+        assert!(!sw.contains("sleep 3"));
         assert!(sw.contains("BLOCKED_FOREGROUND free.nokaA"));
         assert!(sw.contains("exit 42"));
         let kill = super::kill_script(&cfg, "free.nokaA");
@@ -1816,6 +1923,7 @@ mod tests {
         assert!(mfg.contains(".MainActivity"));
         let join = super::join_command(&cfg, "free.nokaA", "123", false);
         assert!(join.contains("roblox://placeID=123"));
+        assert!(!join.contains("sleep 1;"));
         assert!(join.contains("ActivityProtocolLaunch"));
         let cfg4 = cfg_with(&[
             ("a", "free.nokaA"),
@@ -1854,7 +1962,6 @@ mod tests {
             ("logout", super::logout_script(&cfg, "free.nokaB")),
             ("probe", super::probe_script(&["free.nokaA", "free.nokaB"], true)),
             ("probe_tail", super::probe_script(&["free.nokaA"], false)),
-            ("health", super::SCREEN_HASH_SCRIPT.to_string()),
         ];
         for (name, s) in &scripts {
             let out = std::process::Command::new("sh")
@@ -1867,6 +1974,21 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn single_account_switch_script_parses() {
+        let cfg = cfg_with(&[("a", "free.nokaA")]);
+        let out = std::process::Command::new("sh")
+            .args(["-n", "-c", &super::switch_off_script(&cfg, "free.nokaA")])
+            .output()
+            .expect("run sh -n");
+        assert!(out.status.success());
+        let out = std::process::Command::new("sh")
+            .args(["-n", "-c", &super::wait_pids_gone_script(&["free.nokaA".into()])])
+            .output()
+            .expect("run sh -n");
+        assert!(out.status.success());
     }
 
     #[test]
