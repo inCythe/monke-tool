@@ -12,6 +12,71 @@ use std::time::Instant;
 /// ignores the `roblox://` URI entirely.
 pub const ROBLOX_ACTIVITY: &str = "com.roblox.client.ActivityProtocolLaunch";
 
+fn query_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?')?.1.split('#').next()?;
+    for pair in query.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case(key) {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn route_param(url: &str, prefix: &str) -> Option<String> {
+    let path = url.split('?').next().unwrap_or(url);
+    let pos = path.find(prefix)?;
+    let digits: String = path[pos + prefix.len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+/// Turn a configured server into a Roblox deep link.
+///
+/// Accepts a bare place id, a `roblox://` link, a private-server URL
+/// (`games/<id>?privateServerLinkCode=<code>`) or a share link
+/// (`/share?code=<code>&type=Server`). Returns "" when nothing usable.
+pub fn parse_target(server: &str) -> String {
+    let server = server.trim();
+    if server.is_empty() {
+        return String::new();
+    }
+    if server.chars().all(|c| c.is_ascii_digit()) {
+        return format!("roblox://placeID={server}");
+    }
+    if server.starts_with("roblox://") {
+        return server.to_string();
+    }
+    let code = query_param(server, "code");
+    let kind = query_param(server, "type").unwrap_or_default();
+    if server.contains("/share") && code.is_some() && kind.eq_ignore_ascii_case("server") {
+        return format!(
+            "roblox://navigation/share_links?code={}&type=Server",
+            code.unwrap_or_default()
+        );
+    }
+    let place = route_param(server, "/games/")
+        .or_else(|| query_param(server, "placeId"))
+        .or_else(|| query_param(server, "placeid"));
+    let Some(place) = place else {
+        return String::new();
+    };
+    let link_code = query_param(server, "privateServerLinkCode")
+        .or_else(|| query_param(server, "linkCode"));
+    match link_code {
+        Some(c) => format!("roblox://placeId={place}&linkCode={c}"),
+        None => format!("roblox://placeId={place}"),
+    }
+}
+
 pub const DEFAULT_CHECK_INTERVAL: u64 = 60;
 pub const DEFAULT_DOUBLE_CHECK_INTERVAL: u64 = 15;
 pub const DEFAULT_DOUBLE_CHECK_COUNT: u32 = 1;
@@ -157,6 +222,23 @@ pub struct Config {
     /// Kill every Roblox client after this many minutes of monitoring, then
     /// relaunch them (0 disables). Keeps long sessions fresh.
     pub kill_all_after_min: u64,
+    /// Discord webhook: live status message refresh interval in seconds
+    /// (0 = only event messages).
+    pub webhook_interval_s: u64,
+    /// Discord user id to mention on a ban / repeated join failure.
+    pub webhook_ping: String,
+    /// Attach a device screenshot to the live status message.
+    pub webhook_screenshot: bool,
+    /// Restart a client when its screen stays frozen this long in game
+    /// (0 disables).
+    pub freeze_secs: u64,
+    /// Restart a client when free memory stays under this percent.
+    pub low_mem_pct: u32,
+    /// Bring a backgrounded client back to the front when no Roblox client
+    /// or Monke is focused.
+    pub focus_guard: bool,
+    /// Stop restarting an account that logs an experience ban.
+    pub check_ban: bool,
     /// Delay before the next client is launched once the previous one is
     /// actually in a game (initial launch sequence).
     pub launch_in_game_delay_s: u64,
@@ -186,6 +268,13 @@ impl Default for Config {
             exec_check: true,
             poll_secs: 3,
             kill_all_after_min: 180,
+            webhook_interval_s: 300,
+            webhook_ping: String::new(),
+            webhook_screenshot: true,
+            freeze_secs: 180,
+            low_mem_pct: 8,
+            focus_guard: true,
+            check_ban: true,
             launch_in_game_delay_s: 10,
             // Auto display setup on app open: 900x1600 base, rotated to
             // landscape, smallest width 540dp.
@@ -311,6 +400,11 @@ pub struct AccountRuntime {
     /// Executor heartbeat for the current session: None = not checked yet,
     /// Some(true) = heartbeat seen, Some(false) = missing (client restarted).
     pub exec: Option<bool>,
+    /// Place id from the latest join marker ("0" = not joined yet).
+    pub place_id: String,
+    /// Experience-ban stop: set when the client logged a ban; cleared on a
+    /// new account identity or manual restart.
+    pub banned: bool,
     /// Live grace timer label shown next to the status pill (e.g. "teleport 95s",
     /// "exec 42s", "launch 30s"). Empty when no timer is running.
     pub timer: String,
@@ -333,6 +427,8 @@ impl AccountRuntime {
             restarting: false,
             last_check: None,
             exec: None,
+            place_id: String::new(),
+            banned: false,
             timer: String::new(),
             detail: String::new(),
         }

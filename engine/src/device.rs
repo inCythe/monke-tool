@@ -26,6 +26,134 @@ fn hidden(mut cmd: Command) -> Command {
     cmd
 }
 
+/// Partial wake lock so Android does not suspend the engine thread while the
+/// app is backgrounded or the screen is off. Android only; no-op elsewhere.
+pub mod wake_lock {
+    /// Keep the activity pointer for later wake lock calls (Android only).
+    #[cfg(target_os = "android")]
+    pub fn init(app: &winit::platform::android::activity::AndroidApp) {
+        imp::init(app);
+    }
+
+    pub fn hold(on: bool) {
+        #[cfg(target_os = "android")]
+        imp::hold(on);
+        #[cfg(not(target_os = "android"))]
+        let _ = on;
+    }
+
+    #[cfg(target_os = "android")]
+    mod imp {
+        use std::sync::OnceLock;
+
+        use jni::objects::{GlobalRef, JObject, JValue};
+        use jni::sys::{jobject, JavaVM as RawVm};
+        use jni::{JNIEnv, JavaVM};
+
+        struct Bridge {
+            vm: JavaVM,
+            activity: jobject,
+        }
+
+        // Both handles come from winit and stay valid for the app's lifetime.
+        unsafe impl Send for Bridge {}
+        unsafe impl Sync for Bridge {}
+
+        static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+        static LOCK: std::sync::Mutex<Option<GlobalRef>> = std::sync::Mutex::new(None);
+
+        pub fn init(app: &winit::platform::android::activity::AndroidApp) {
+            let raw = app.vm_as_ptr() as *mut RawVm;
+            let Ok(vm) = (unsafe { JavaVM::from_raw(raw) }) else {
+                return;
+            };
+            let _ = BRIDGE.set(Bridge {
+                vm,
+                activity: app.activity_as_ptr() as jobject,
+            });
+        }
+
+        fn context(env: &mut JNIEnv, bridge: &Bridge) -> Option<JObject<'static>> {
+            let activity = unsafe { JObject::from_raw(bridge.activity) };
+            let ctx = env
+                .call_method(
+                    activity,
+                    "getApplicationContext",
+                    "()Landroid/content/Context;",
+                    &[],
+                )
+                .ok()?
+                .l()
+                .ok()?;
+            Some(unsafe { JObject::from_raw(ctx.into_raw()) })
+        }
+
+        /// `PowerManager.PARTIAL_WAKE_LOCK` keeps the CPU alive without the
+        /// screen; acquired with a long timeout so a crash cannot pin it on.
+        pub fn hold(on: bool) {
+            let Some(bridge) = BRIDGE.get() else {
+                return;
+            };
+            let Ok(mut env) = bridge.vm.attach_current_thread() else {
+                return;
+            };
+            let mut slot = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if on {
+                if slot.is_some() {
+                    return;
+                }
+                let res = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+                    let Some(ctx) = context(env, bridge) else {
+                        return Ok(());
+                    };
+                    let name = env.new_string("power")?;
+                    let pm = env
+                        .call_method(
+                            &ctx,
+                            "getSystemService",
+                            "(Ljava/lang/String;)Ljava/lang/Object;",
+                            &[JValue::Object(&JObject::from(name))],
+                        )?
+                        .l()?;
+                    let tag = env.new_string("monke:engine")?;
+                    let lock = env
+                        .call_method(
+                            &pm,
+                            "newWakeLock",
+                            "(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;",
+                            &[JValue::Int(1), JValue::Object(&JObject::from(tag))],
+                        )?
+                        .l()?;
+                    env.call_method(
+                        &lock,
+                        "setReferenceCounted",
+                        "(Z)V",
+                        &[JValue::Bool(0)],
+                    )?;
+                    env.call_method(
+                        &lock,
+                        "acquire",
+                        "(J)V",
+                        &[JValue::Long(6 * 60 * 60 * 1000)],
+                    )?;
+                    *slot = Some(env.new_global_ref(&lock)?);
+                    Ok(())
+                });
+                match res {
+                    Ok(()) if slot.is_some() => log::info!("wake lock acquired"),
+                    Ok(()) => log::warn!("wake lock: no android context"),
+                    Err(e) => log::warn!("wake lock failed: {e:?}"),
+                }
+            } else if let Some(global) = slot.take() {
+                let _ = env.with_local_frame(4, |env| -> jni::errors::Result<()> {
+                    env.call_method(&global, "release", "()V", &[])?;
+                    Ok(())
+                });
+            }
+        }
+    }
+}
+
 /// Run a shell script on the target device and return its combined output.
 pub fn run_script(cfg: &Config, pad_code: &str, script: &str) -> Result<String, String> {
     match cfg.device_mode {
@@ -422,91 +550,153 @@ impl DetectedApp {
 /// pattern finds nothing.
 const STORAGE_SCAN: &str = r#"for f in /data/data/*/files/appData/LocalStorage/appStorage.json /data/user/*/*/files/appData/LocalStorage/appStorage.json; do [ -f "$f" ] || continue; u=$(tr , "\n" < "$f" | grep -E '"Username"[[:space:]]*:' | head -n1 | cut -d: -f2- | tr -d '"'); i=$(tr , "\n" < "$f" | grep -E '"UserId"[[:space:]]*:' | head -n1 | cut -d: -f2- | tr -d '"'); echo "APP|$f|$u|$i"; done"#;
 
-/// What a client is doing right now, judged from its own log file.
+/// What a client is doing right now, judged from its Roblox logcat stream.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ClientState {
-    /// No process.
+    /// No process, or no activity record for the package.
     Dead,
-    /// Running, but not in a game: at the Roblox home screen, kicked, or
-    /// torn down (log shows setStage other than UGCGame, or a disconnect).
+    /// Running, but not in a game (home menu, kicked, torn down).
     Disconnected,
-    /// In a game (log shows `! Joining game` or `setStage: (stage:UGCGame)`).
+    /// Confirmed in a game: join line seen, ready marker after it.
     InGame,
-    /// In the middle of a teleport to another place/server (log shows
-    /// doTeleport / Teleported markers and the old server's disconnect).
+    /// Teleport handshake open, waiting for the new server's ready marker.
     Teleporting,
-    /// Left the game because the app was sent to the background (Roblox
-    /// `endGameInBackground`): not a drop, so the engine must not restart it.
+    /// App sent to the background (`endGameInBackground`): not a drop.
     Backgrounded,
-    /// Process alive but its log has no usable markers yet (fresh launch or
-    /// log not written): never treated as offline.
+    /// Alive and logging, no usable join marker yet (fresh launch).
     Starting,
+    /// Logged an experience ban: stop restarting this account.
+    Banned,
 }
 
-/// A healthy Roblox join logs `! Joining game` before `setStage UGCGame`.
-/// A failed join (HTTP 529 / expired session) reaches UGCGame with no join
-/// line and the error dialog stops the log from advancing. Treat that as a
-/// drop once the log has been quiet for 20s or has moved 15s past UGCGame.
-fn stuck_join_error(
-    join_line: u64,
-    ugc_no_join: Option<f64>,
-    log_age_s: i64,
-    last_elapsed: Option<f64>,
-) -> bool {
-    if join_line > 0 {
-        return false;
-    }
-    let Some(ugc) = ugc_no_join else {
-        return false;
-    };
-    if log_age_s >= 20 {
-        return true;
-    }
-    last_elapsed
-        .map(|p| p - ugc >= 15.0)
-        .unwrap_or(false)
-}
-
-/// Richer per-client probe: state plus the join marker that identifies the
-/// current session (log file + line number) and the place it joined.
+/// Per-client probe: state plus the markers that identify the session.
 #[derive(Clone, Debug)]
 pub struct ClientProbe {
     pub state: ClientState,
-    pub join_line: u64,
     pub place_id: String,
-    pub log_name: String,
+    pub session_id: String,
+    pub pid: u32,
+    pub join_epoch: f64,
+    pub ready_epoch: f64,
+    pub last_disconnect_epoch: f64,
+    pub disconnect_code: Option<u32>,
+    pub activity: String,
+    pub banned: bool,
 }
 
 impl Default for ClientProbe {
     fn default() -> Self {
         Self {
             state: ClientState::Dead,
-            join_line: 0,
             place_id: "0".into(),
-            log_name: "-".into(),
+            session_id: String::new(),
+            pid: 0,
+            join_epoch: 0.0,
+            ready_epoch: 0.0,
+            last_disconnect_epoch: 0.0,
+            disconnect_code: None,
+            activity: String::new(),
+            banned: false,
         }
     }
 }
 
-fn probe_script(pkgs: &[&str]) -> String {
+/// Log predicates worth waking the engine for (POSIX ERE for awk).
+const LOG_MARKERS: &str = concat!(
+    r"! Joining game|setStage: \(stage:|Server RobloxGitHash|doTeleport",
+    r"|finishTeleportWithJoinScriptPayload|Teleported\.|Teleporting to",
+    r"|teleportPlaceId|Client:Disconnect|Destroying MegaReplicator",
+    r"|Time to disconnect replication data|disconnect with reason",
+    r"|Error Code:|Kicked|Lost connection|Connection lost|Disconnected from",
+    r"|Disconnection Notification|[Bb]anned|Detected application backgrounding",
+    r"|nativeAppBridgeV2LeaveGame|endGameInBackground",
+    r"|raiseTeleportInitFailedEvent|Teleport failed|Teleport init failed",
+);
+
+/// One shell round trip: pid + activity record, then Roblox logcat lines that
+/// match a marker. `incremental` reads only lines after the per-package cursor
+/// (the engine's poll loop); otherwise the newest markers in the buffer are
+/// returned (one-off UI queries). Output is capped well under the transport's
+/// 2000-char limit; never echoes a marker word (the shell's own stdout lands
+/// in logcat under another tag).
+fn probe_script(pkgs: &[&str], incremental: bool) -> String {
     let mut script = String::from(
-        // AppCloner clones keep a PersistentAppService process alive even
-        // when the Roblox UI is gone, so pidof alone is not "running": the
-        // client must also own a real activity record.
         "if [ ! -s /data/local/tmp/.monke_act ] || [ $(( $(date +%s) - $(stat -c %Y /data/local/tmp/.monke_act 2>/dev/null || echo 0) )) -gt 2 ]; then if mkdir /data/local/tmp/.monke_act.lock 2>/dev/null; then T=/data/local/tmp/.monke_act.$$; dumpsys activity activities > $T 2>/dev/null && mv $T /data/local/tmp/.monke_act; rmdir /data/local/tmp/.monke_act.lock 2>/dev/null; else sleep 1; fi; fi; for p in ",
     );
     script.push_str(&pkgs.join(" "));
     script.push_str(
-        r#"; do pid=$(pidof $p | head -1); if [ -z "$pid" ]; then echo "STATE $p dead"; continue; fi; grep -q "$p/" /data/local/tmp/.monke_act 2>/dev/null || { echo "STATE $p dead"; continue; }; S=$(stat -c %Y /proc/$pid 2>/dev/null); L=""; for f in $(ls -t /data/data/$p/files/appData/logs/*_last.log 2>/dev/null); do M=$(stat -c %Y "$f" 2>/dev/null); if [ -n "$S" ] && [ -n "$M" ] && [ "$M" -lt "$((S - 5))" ]; then continue; fi; L="$f"; break; done; if [ -z "$L" ]; then echo "STATE $p nolog"; continue; fi; echo "STATE $p ok"; J=$(grep -anF "! Joining game" "$L" 2>/dev/null | tail -1); [ -n "$J" ] && echo "JOIN $p $J"; grep -anF -e "! Joining game" -e "setStage: (stage:" -e "Server RobloxGitHash" -e "doTeleport" -e "finishTeleportWithJoinScript" -e "SessionTransitionFSM] Teleported." -e "raiseTeleportInitFailedEvent" -e "Teleport failed" -e "Teleport init failed" -e "Detected application backgrounding" -e "nativeAppBridgeV2LeaveGame" -e "endGameInBackground" -e "Lost connection with reason" -e "Client:Disconnect" -e "Destroying MegaReplicator" -e "Time to disconnect replication data" -e "Teleporting to" -e "teleportPlaceId" -e "Lost connection" -e "Connection lost" -e "Disconnected from" -e "Kicked" "$L" 2>/dev/null | tail -30 | sed "s|^|EV $p |"; echo "LOG $p $(basename $L)"; echo "AGE $p $(( $(date +%s) - $(stat -c %Y "$L" 2>/dev/null || echo 0) ))"; echo "PROG $p $(tail -n 1 "$L" 2>/dev/null | cut -d, -f2)"; done"#,
+        r#"; do pid=$(pidof $p | head -1); if [ -z "$pid" ]; then echo "STATE|$p|dead"; continue; fi; grep -q "$p/" /data/local/tmp/.monke_act 2>/dev/null || { echo "STATE|$p|dead"; continue; }; echo "STATE|$p|ok"; A=$(grep -oE "u0 $p/[A-Za-z0-9_.]+" /data/local/tmp/.monke_act | head -1 | cut -d' ' -f2); echo "ACT|$p|$A"; "#,
     );
+    if incremental {
+        script.push_str(
+            r#"C=/data/local/tmp/monke_lc_$p; W=/data/local/tmp/monke_lc_new_$p; CP=$(cut -d' ' -f1 $C 2>/dev/null); CE=$(cut -d' ' -f2 $C 2>/dev/null); if [ "$CP" != "$pid" ]; then echo "NEW|$p"; CE=0; fi; logcat -d -v epoch -s Roblox --pid=$pid 2>/dev/null | awk -v c="$CE" -v w="$W" -v p="$p" '$1+0>c { t=$1; last=t; sub(/^[ 	]*[0-9.]+ +[0-9]+ +[0-9]+ +[A-Z] +[A-Za-z0-9_.]+ *: ?/, ""); if ($0 ~ /"#,
+        );
+    } else {
+        script.push_str(
+            r#"logcat -d -v epoch -s Roblox --pid=$pid 2>/dev/null | awk -v p="$p" '{ t=$1; sub(/^[ 	]*[0-9.]+ +[0-9]+ +[0-9]+ +[A-Z] +[A-Za-z0-9_.]+ *: ?/, ""); if ($0 ~ /"#,
+        );
+    }
+    script.push_str(LOG_MARKERS);
+    if incremental {
+        script.push_str(
+            r#"/) print "EV|" p "|" t "|" substr($0,1,170) } END { if (last != "") print last > w }' | tail -n 7; [ -s $W ] && echo "$pid $(cat $W)" > $C && rm -f $W; "#,
+        );
+    } else {
+        script.push_str(
+            r#"/) print "EV|" p "|" t "|" substr($0,1,170) }' | tail -n 7; "#,
+        );
+    }
+    script.push_str("done | head -c 1750");
     script
 }
 
-/// One shell round trip for every package: pidof, log markers, place id.
+fn now_epoch() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn state_of(state: crate::logscan::LogState) -> ClientState {
+    use crate::logscan::LogState;
+    match state {
+        LogState::Starting => ClientState::Starting,
+        LogState::InGame => ClientState::InGame,
+        LogState::Teleporting => ClientState::Teleporting,
+        LogState::Backgrounded => ClientState::Backgrounded,
+        LogState::Disconnected => ClientState::Disconnected,
+        LogState::Banned => ClientState::Banned,
+    }
+}
+
+/// One shell round trip for every package on the pad: pidof, activity record,
+/// and the new logcat events folded onto the session state from the last poll.
+pub fn client_probes_stateful(
+    cfg: &Config,
+    pad_code: &str,
+    packages: &[String],
+    views: &mut std::collections::HashMap<String, crate::logscan::SessionView>,
+) -> Result<std::collections::HashMap<String, ClientProbe>, String> {
+    probe_round(cfg, pad_code, packages, views, true)
+}
+
+/// Stateless probe for one-off callers (UI state scan): folds the newest
+/// markers currently in the logcat buffer, no cursor files involved.
 pub fn client_probes(
     cfg: &Config,
     pad_code: &str,
     packages: &[String],
+) -> Result<std::collections::HashMap<String, ClientProbe>, String> {
+    let mut views = std::collections::HashMap::new();
+    probe_round(cfg, pad_code, packages, &mut views, false)
+}
+
+fn probe_round(
+    cfg: &Config,
+    pad_code: &str,
+    packages: &[String],
+    views: &mut std::collections::HashMap<String, crate::logscan::SessionView>,
+    incremental: bool,
 ) -> Result<std::collections::HashMap<String, ClientProbe>, String> {
     let mut map = std::collections::HashMap::new();
     let mut pkgs: Vec<&str> = packages
@@ -520,325 +710,87 @@ pub fn client_probes(
     pkgs.sort_unstable();
     pkgs.dedup();
 
-    let script = probe_script(&pkgs);
+    let script = probe_script(&pkgs, incremental);
     let out = run_script(cfg, pad_code, &script)?;
-    for pkg in &pkgs {
-        map.insert(pkg.to_string(), ClientProbe::default());
-    }
-    // Events arrive in log order as "EV <pkg> <line>:<text>".
-    let mut events: std::collections::HashMap<String, Vec<String>> =
+    let mut states: std::collections::HashMap<String, ClientState> =
         std::collections::HashMap::new();
-    let mut logs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut ages: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-    let mut progs: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    let mut acts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut fresh: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut events: std::collections::HashMap<String, Vec<crate::logscan::LogEvent>> =
+        std::collections::HashMap::new();
+
     for line in out.lines() {
-        let line = line.trim_end();
-        if let Some(rest) = line.strip_prefix("STATE ") {
-            let mut it = rest.splitn(2, ' ');
-            let Some(pkg) = it.next() else { continue };
-            let kind = it.next().unwrap_or("dead");
-            if let Some(probe) = map.get_mut(pkg) {
-                probe.state = match kind {
-                    "dead" => ClientState::Dead,
-                    "nolog" => ClientState::Starting,
-                    // Process alive with a fresh log but no marker parsed yet.
-                    _ => ClientState::Disconnected,
+        let mut f = line.splitn(4, '|');
+        let Some(tag) = f.next() else { continue };
+        match tag {
+            "STATE" => {
+                let pkg = f.next().unwrap_or("").to_string();
+                let kind = f.next().unwrap_or("dead");
+                let st = if kind == "ok" {
+                    ClientState::Starting
+                } else {
+                    ClientState::Dead
                 };
+                states.insert(pkg, st);
             }
-        } else if let Some(rest) = line.strip_prefix("JOIN ") {
-            let mut it = rest.splitn(2, ' ');
-            if let (Some(pkg), Some(body)) = (it.next(), it.next()) {
-                if let Some(probe) = map.get_mut(pkg) {
-                    let (num, content) = match body.split_once(':') {
-                        Some((n, c)) => (n.parse::<u64>().unwrap_or(0), c),
-                        None => (0, body),
-                    };
-                    if num > 0 {
-                        probe.join_line = num;
-                        if let Some(pos) = content.find(" place ") {
-                            let digits: String = content[pos + " place ".len()..]
-                                .chars()
-                                .take_while(|c| c.is_ascii_digit())
-                                .collect();
-                            if !digits.is_empty() {
-                                probe.place_id = digits;
-                            }
-                        }
-                    }
+            "ACT" => {
+                let pkg = f.next().unwrap_or("").to_string();
+                acts.insert(pkg, f.next().unwrap_or("").to_string());
+            }
+            "NEW" => {
+                fresh.insert(f.next().unwrap_or("").to_string());
+            }
+            "EV" => {
+                let pkg = f.next().unwrap_or("").to_string();
+                let epoch: f64 = f.next().unwrap_or("0").trim().parse().unwrap_or(0.0);
+                let payload = f.next().unwrap_or("");
+                if let Some(ev) = crate::logscan::parse_line(epoch, payload) {
+                    events.entry(pkg).or_default().push(ev);
                 }
             }
-        } else if let Some(rest) = line.strip_prefix("LOG ") {
-            let mut it = rest.splitn(2, ' ');
-            if let (Some(pkg), Some(name)) = (it.next(), it.next()) {
-                logs.insert(pkg.to_string(), name.to_string());
-            }
-        } else if let Some(rest) = line.strip_prefix("AGE ") {
-            let mut it = rest.splitn(2, ' ');
-            if let (Some(pkg), Some(v)) = (it.next(), it.next()) {
-                if let Ok(n) = v.trim().parse::<i64>() {
-                    ages.insert(pkg.to_string(), n);
-                }
-            }
-        } else if let Some(rest) = line.strip_prefix("PROG ") {
-            let mut it = rest.splitn(2, ' ');
-            if let (Some(pkg), Some(v)) = (it.next(), it.next()) {
-                if let Ok(n) = v.trim().parse::<f64>() {
-                    progs.insert(pkg.to_string(), n);
-                }
-            }
-        } else if let Some(rest) = line.strip_prefix("EV ") {
-            let mut it = rest.splitn(2, ' ');
-            if let (Some(pkg), Some(body)) = (it.next(), it.next()) {
-                events.entry(pkg.to_string()).or_default().push(body.to_string());
-            }
+            _ => {}
         }
     }
-    let all_pkgs: Vec<String> = map.keys().cloned().collect();
-    for pkg in all_pkgs {
-        let evs = events.get(&pkg).cloned().unwrap_or_default();
-        let Some(probe) = map.get_mut(&pkg) else { continue };
-        if let Some(name) = logs.get(&pkg) {
-            probe.log_name = name.clone();
+
+    let now = now_epoch();
+    for pkg in &pkgs {
+        let Some(&state) = states.get(*pkg) else {
+            // Output was cut before this package: keep last poll's probe.
+            continue;
+        };
+        let mut probe = ClientProbe::default();
+        if let Some(act) = acts.get(*pkg) {
+            probe.activity = act.clone();
         }
-        if probe.state == ClientState::Dead || probe.state == ClientState::Starting {
+        if state == ClientState::Dead {
+            map.insert((*pkg).to_string(), probe);
             continue;
         }
-        if evs.is_empty() {
-            // Fresh log with no matching markers yet: client is still booting.
-            probe.state = ClientState::Starting;
-            continue;
+        let prev = if fresh.contains(*pkg) {
+            crate::logscan::SessionView::default()
+        } else {
+            views.get(*pkg).cloned().unwrap_or_default()
+        };
+        let evs = events.get(*pkg).map(|v| v.as_slice()).unwrap_or(&[]);
+        let view = crate::logscan::fold_from(prev, evs, now);
+        probe.state = state_of(view.state);
+        probe.place_id = if view.place.is_empty() {
+            "0".into()
+        } else {
+            view.place.clone()
+        };
+        probe.session_id = view.session.clone();
+        probe.join_epoch = view.join_epoch;
+        probe.ready_epoch = view.ready_epoch;
+        probe.banned = view.banned;
+        if let Some(d) = &view.last_disconnect {
+            probe.last_disconnect_epoch = d.epoch;
+            probe.disconnect_code = d.code;
         }
-        let mut last_join: Option<(u64, String)> = None;
-        let mut state = probe.state;
-        let mut teleporting = false;
-        // Roblox leaves the game when another app comes to the foreground
-        // (endGameInBackground). That is not a drop, so remember that the
-        // backgrounding came first and do not count the leave as offline.
-        let mut bg_leave = false;
-        // Teleport transition state: set by doTeleport/Teleported, stays
-        // Teleporting through the new `! Joining game` line until the new
-        // server confirms (Server RobloxGitHash / setStage UGCGame). The old
-        // server's teardown logs Client:Disconnect *after* the join line, so
-        // cleanup markers within a few seconds of the join are ignored; a
-        // cleanup marker later than that means the new connection failed.
-        let mut join_pending_elapsed: Option<f64> = None;
-        // Last join line + the moment the new server actually confirmed
-        // (Server RobloxGitHash / setStage UGCGame after that join). nokaB logs
-        // showed the old server's Client:Disconnect arriving even AFTER the
-        // new server's RobloxGitHash on slow teleports, which flipped a
-        // successful teleport to Disconnected. A cleanup marker within 10s of
-        // the ready marker is stale teardown, not a drop.
-        let mut join_elapsed: Option<f64> = None;
-        let mut ready_elapsed: Option<f64> = None;
-        // A join that failed (e.g. Roblox Join Error 529 / expired session)
-        // reaches setStage UGCGame but never logs `! Joining game`; the
-        // dialog then freezes the log. Remember the UGCGame moment so we can
-        // stop calling this Starting forever.
-        let mut ugc_no_join: Option<f64> = None;
-        for body in &evs {
-            let (num, content) = match body.split_once(':') {
-                Some((n, c)) => (n.parse::<u64>().unwrap_or(0), c),
-                None => (0, body.as_str()),
-            };
-            // Roblox log lines carry elapsed seconds as the 2nd CSV field
-            // (timestamp,elapsed,thread,...). Used only for the 6s teardown
-            // window - never for place ids.
-            let elapsed_s: Option<f64> = content
-                .split(',')
-                .nth(1)
-                .and_then(|v| v.trim().parse::<f64>().ok());
-            if content.contains("Detected application backgrounding")
-                || content.contains("nativeAppBridgeV2LeaveGame")
-                || content.contains("endGameInBackground")
-            {
-                bg_leave = true;
-            } else if content.contains("! Joining game") {
-                last_join = Some((num, content.to_string()));
-                bg_leave = false;
-                join_elapsed = elapsed_s;
-                ready_elapsed = None;
-                if teleporting {
-                    // Still inside the teleport handshake: wait for the new
-                    // server's ready marker before calling it In game.
-                    join_pending_elapsed = elapsed_s;
-                    state = ClientState::Teleporting;
-                } else {
-                    state = ClientState::InGame;
-                }
-            } else if content.contains("doTeleport")
-                || content.contains("finishTeleportWithJoinScript")
-                || content.contains("Teleported.")
-                || content.contains("Teleporting to")
-                || content.contains("teleportPlaceId")
-            {
-                teleporting = true;
-                join_pending_elapsed = None;
-                join_elapsed = None;
-                ready_elapsed = None;
-                bg_leave = false;
-                state = ClientState::Teleporting;
-            } else if let Some(pos) = content.find("setStage: (stage:") {
-                let tail = &content[pos + "setStage: (stage:".len()..];
-                let stage = tail.split(')').next().unwrap_or("");
-                if stage == "UGCGame" {
-                    if last_join.is_none() && probe.join_line == 0 {
-                        ugc_no_join = elapsed_s;
-                    }
-                    bg_leave = false;
-                    if join_elapsed.is_some() {
-                        ready_elapsed = elapsed_s;
-                    }
-                    if teleporting {
-                        if join_pending_elapsed.is_some() {
-                            teleporting = false;
-                            join_pending_elapsed = None;
-                            state = ClientState::InGame;
-                        } else {
-                            state = ClientState::Teleporting;
-                        }
-                    } else {
-                        state = ClientState::InGame;
-                    }
-                } else if teleporting || join_pending_elapsed.is_some() {
-                    // Loading screen of the teleport destination.
-                    state = ClientState::Teleporting;
-                } else if bg_leave {
-                    state = ClientState::Backgrounded;
-                } else if probe.join_line == 0 {
-                    // setStage Native / InitializedLuaApp / LuaApp before the
-                    // first `! Joining game` of a fresh log: booting, not a drop.
-                    state = ClientState::Starting;
-                } else {
-                    state = ClientState::Disconnected;
-                }
-            } else if content.contains("Server RobloxGitHash") {
-                // The place's server scripts started: the connection is real.
-                teleporting = false;
-                join_pending_elapsed = None;
-                if join_elapsed.is_some() {
-                    ready_elapsed = elapsed_s;
-                }
-                bg_leave = false;
-                state = ClientState::InGame;
-            } else if content.contains("raiseTeleportInitFailedEvent")
-                || content.contains("Teleport failed")
-                || content.contains("Teleport init failed")
-            {
-                // Teleport failure dialog / error: the client is stuck on the
-                // error and is no longer in a playable game session.
-                teleporting = false;
-                join_pending_elapsed = None;
-                state = if bg_leave {
-                    ClientState::Backgrounded
-                } else {
-                    ClientState::Disconnected
-                };
-            } else if content.contains("Lost connection with reason")
-                || content.contains("Lost connection")
-                || content.contains("Connection lost")
-                || content.contains("Disconnected from")
-                || content.contains("Kicked")
-            {
-                // Explicit connection failure: real drop even mid-teleport.
-                teleporting = false;
-                join_pending_elapsed = None;
-                state = if bg_leave {
-                    ClientState::Backgrounded
-                } else {
-                    ClientState::Disconnected
-                };
-            } else if content.contains("Client:Disconnect")
-                || content.contains("Destroying MegaReplicator")
-                || content.contains("Time to disconnect replication data")
-            {
-                // Stale teardown right after the new server confirmed?
-                let late_teardown = match (ready_elapsed, elapsed_s) {
-                    (Some(re), Some(e)) => e - re <= 10.0,
-                    _ => false,
-                };
-                if late_teardown && !teleporting {
-                    // Keep InGame: old connection cleaning up after a slow
-                    // teleport already completed successfully.
-                } else if teleporting || join_pending_elapsed.is_some() {
-                    // The old server's Client:Disconnect/Destroying MegaReplicator
-                    // arrives several seconds after the new `! Joining game`
-                    // line on slow teleports (observed 5.7-6.8s+). Stay
-                    // Teleporting until the new server confirms with
-                    // Server RobloxGitHash / setStage UGCGame; explicit
-                    // connection-failure markers are handled above.
-                    state = ClientState::Teleporting;
-                } else if bg_leave {
-                    state = ClientState::Backgrounded;
-                } else {
-                    state = ClientState::Disconnected;
-                }
-            } else if teleporting {
-                state = ClientState::Teleporting;
-            } else if bg_leave {
-                state = ClientState::Backgrounded;
-            } else {
-                state = ClientState::Disconnected;
-            }
-        }
-        // Background marker with no explicit leave marker yet: keep it in
-        // the non-drop Backgrounded state instead of the initial default.
-        if bg_leave && state == ClientState::Disconnected {
-            state = ClientState::Backgrounded;
-        }
-        probe.state = state;
-        // Roblox logs `setStage: UGCGame` a moment before the actual
-        // `! Joining game` line. Until the join line exists there is no place
-        // id yet - report Starting instead of In game place=0.
-        if probe.state == ClientState::InGame && probe.join_line == 0 {
-            probe.state = ClientState::Starting;
-        }
-        if probe.state == ClientState::Starting
-            && stuck_join_error(
-                probe.join_line,
-                ugc_no_join,
-                ages.get(&pkg).copied().unwrap_or(0),
-                progs.get(&pkg).copied(),
-            )
-        {
-            probe.state = ClientState::Disconnected;
-        }
-        if let Some((num, content)) = last_join {
-            probe.join_line = num;
-            if let Some(pos) = content.find(" place ") {
-                let digits: String = content[pos + " place ".len()..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
-                if !digits.is_empty() {
-                    probe.place_id = digits;
-                }
-            }
-        }
+        views.insert((*pkg).to_string(), view);
+        map.insert((*pkg).to_string(), probe);
     }
     Ok(map)
-}
-
-/// Is the Monke app itself in the foreground? On these phones Roblox ends
-/// its game when it goes to the background (`endGameInBackground`), so while
-/// the user is reading this app the engine must not fight it by restarting.
-/// True when the client's latest log file was written within `max_age_secs`,
-/// i.e. the client is still progressing through a slow cold start.
-pub fn client_log_active(
-    cfg: &Config,
-    pad_code: &str,
-    package: &str,
-    max_age_secs: u64,
-) -> bool {
-    let pkg = package.trim();
-    if pkg.is_empty() {
-        return false;
-    }
-    let script = format!(
-        "f=$(ls -t /data/data/{pkg}/files/appData/logs/*_last.log 2>/dev/null | head -1); [ -n \"$f\" ] && [ $(( $(date +%s) - $(stat -c %Y \"$f\" 2>/dev/null || echo 0) )) -le {max_age_secs} ] && echo YES || echo NO"
-    );
-    run_script(cfg, pad_code, &script)
-        .map(|o| o.contains("YES"))
-        .unwrap_or(false)
 }
 
 pub fn monke_foreground(cfg: &Config, pad_code: &str) -> bool {
@@ -848,17 +800,20 @@ pub fn monke_foreground(cfg: &Config, pad_code: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Current resumed activity component (e.g. free.nokaA/com.roblox...), or "".
-/// Shell snippet: parse the resumed activity into `$FG` (`pkg/activity`, or "").
-/// `dumpsys activity activities` first (`mResumedActivity` / `ResumedActivity:`);
-/// falls back to `dumpsys window` `mCurrentFocus` when the resumed line is
-/// missing/null (seen after focus changes on these phones).
-const FG_DETECT: &str = r#"fg(){ R=$(dumpsys activity activities 2>/dev/null | grep -m1 -E 'mResumedActivity|ResumedActivity:' | sed 's/.*ActivityRecord{[^ ]* *[^ ]* *//;s/ .*//'); [ -n "$R" ] || R=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | sed 's/.*Window{[^ ]* *[^ ]* *//;s/}.*//'); case "$R" in */*) echo "$R";; *) echo "";; esac; }; FG=$(fg)"#;
-const FG_REFRESH: &str = "FG=$(fg)";
+/// Shell snippet: parse the focused window into `$FG` (`pkg/activity`, or "").
+/// `dumpsys window` `mCurrentFocus` is the single focus source.
+const FG_DETECT: &str = r#"FG=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | sed 's/.*Window{[^ ]* *[^ ]* *//;s/}.*//'); case "$FG" in */*) ;; *) FG="";; esac"#;
+const FG_REFRESH: &str = r#"FG=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | sed 's/.*Window{[^ ]* *[^ ]* *//;s/}.*//')"#;
 
-/// Shell snippet: `$T` = task id of `pkg` from `am stack list` (empty if none).
-fn task_of(pkg: &str) -> String {
-    format!(r#"T=$(am stack list 2>/dev/null | grep -a "taskId=.*: {pkg}/" | head -1 | sed 's/.*taskId=\([0-9][0-9]*\).*/\1/')"#)
+/// Resume an existing task without starting a new session: the activity
+/// component comes from `dumpsys activity activities`, then
+/// `am start -f 0x10020000 -n <pkg>/<activity>` (`NEW_TASK |
+/// RESET_TASK_IF_NEEDED` brings the existing task to the front).
+fn resume_script(pkg: &str) -> String {
+    let pkg = pkg.trim();
+    format!(
+        r#"A=$(dumpsys activity activities 2>/dev/null | grep -oE "u0 {pkg}/[A-Za-z0-9_.]+" | head -1 | cut -d' ' -f2); [ -n "$A" ] && am start -f 0x10020000 -n "$A" >/dev/null 2>&1"#
+    )
 }
 
 /// Fixed 2x2 quadrant slots for AppCloner floating windows (content rects).
@@ -974,6 +929,129 @@ pub fn client_states(
         .into_iter()
         .map(|(k, v)| (k, v.state))
         .collect())
+}
+
+/// Device-level health snapshot for the slow (30 s) checks.
+#[derive(Clone, Debug, Default)]
+pub struct Health {
+    /// Focused component (`pkg/activity`), empty when unknown.
+    pub focus: String,
+    /// Raw `mCurrentFocus` line (for Not Responding / package matching).
+    pub focus_line: String,
+    pub not_responding: bool,
+    pub awake: bool,
+    pub mem_available_kb: u64,
+    pub mem_total_kb: u64,
+}
+
+impl Health {
+    pub fn mem_used_pct(&self) -> f32 {
+        if self.mem_total_kb == 0 {
+            0.0
+        } else {
+            100.0 * (1.0 - self.mem_available_kb as f32 / self.mem_total_kb as f32)
+        }
+    }
+}
+
+fn focus_component(line: &str) -> String {
+    let Some(pos) = line.find("u0 ") else {
+        return String::new();
+    };
+    let token: String = line[pos + 3..]
+        .chars()
+        .take_while(|c| *c != '}' && *c != ' ')
+        .collect();
+    if token.contains('/') {
+        token
+    } else {
+        String::new()
+    }
+}
+
+/// Focus window, wakefulness and memory in one round trip.
+const HEALTH_SCRIPT: &str = concat!(
+    "echo \"FOCUS $(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus)\"; ",
+    "echo \"WAKE $(dumpsys power 2>/dev/null | grep -m1 mWakefulness)\"; ",
+    "echo \"MEM $(grep -E 'MemTotal|MemAvailable' /proc/meminfo | tr '\n' ' ')\"",
+);
+
+/// MD5 of the current screen (frozen-screen check).
+const SCREEN_HASH_SCRIPT: &str = "screencap -p | md5sum | cut -d' ' -f1";
+
+pub fn health_probe(cfg: &Config, pad_code: &str) -> Health {
+    let out = run_script(cfg, pad_code, HEALTH_SCRIPT).unwrap_or_default();
+    let mut health = Health::default();
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("FOCUS ") {
+            health.focus_line = rest.trim().to_string();
+            health.not_responding = rest.contains("Not Responding");
+            health.focus = focus_component(rest);
+        } else if let Some(rest) = line.strip_prefix("WAKE ") {
+            health.awake = rest.contains("Awake");
+        } else if let Some(rest) = line.strip_prefix("MEM ") {
+            let nums: Vec<u64> = rest
+                .split_whitespace()
+                .filter_map(|w| w.parse().ok())
+                .collect();
+            if nums.len() >= 2 {
+                health.mem_total_kb = nums[0];
+                health.mem_available_kb = nums[1];
+            }
+        }
+    }
+    health
+}
+
+/// MD5 of the current screen, used by the frozen-screen check.
+pub fn screen_hash(cfg: &Config, pad_code: &str) -> Option<String> {
+    let out = run_script(cfg, pad_code, SCREEN_HASH_SCRIPT).ok()?;
+    let hash = out.trim().split_whitespace().next().unwrap_or("");
+    if hash.len() == 32 {
+        Some(hash.to_string())
+    } else {
+        None
+    }
+}
+
+/// Resume a client's existing task (backgrounded / focus lost) without
+/// restarting its game session.
+pub fn resume_client(cfg: &Config, pad_code: &str, package: &str) {
+    let _ = run_script(cfg, pad_code, &resume_script(package));
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for ch in input.bytes() {
+        let value = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// PNG of the current screen (Android/LocalShell only - the cloud transport
+/// clips stdout at 2000 chars, which cannot carry an image).
+pub fn screenshot_png(cfg: &Config, pad_code: &str) -> Option<Vec<u8>> {
+    if cfg.device_mode != DeviceMode::LocalShell {
+        return None;
+    }
+    let b64 = run_script(cfg, pad_code, "screencap -p | base64 | tr -d '\\n'").ok()?;
+    decode_base64(&b64).filter(|png| png.starts_with(&[0x89, b'P', b'N', b'G']))
 }
 
 // ---- executor heartbeat ---------------------------------------------------
@@ -1413,28 +1491,26 @@ pub fn kill_all_script(packages: &[String]) -> String {
     out
 }
 
-/// BootReceiver: explicitly open the Monke UI via am start MainActivity.
+/// BootReceiver / foreground: bring Monke to the front without a new task.
 pub fn open_monke_script() -> String {
-    "am start -n com.monke.tool/.MainActivity >/dev/null 2>&1; sleep 1; true".to_string()
+    "am start -f 0x10020000 -n com.monke.tool/.MainActivity >/dev/null 2>&1; sleep 1; true"
+        .to_string()
 }
 
-/// Bring the Monke app to the foreground using task focus only (no activity
-/// launch). No launcher task fallback.
+/// Bring the Monke app to the foreground by resuming its existing task.
+/// Refuses to continue (exit 42) when another app still owns the focus.
 pub fn monke_foreground_script() -> String {
     let mut s = String::from(FG_DETECT);
-    s.push_str(r#"; case "$FG" in com.monke.tool/*) ;; *) "#);
-    s.push_str(&task_of("com.monke.tool"));
-    s.push_str(r#"; if [ -n "$T" ]; then am task focus "$T" >/dev/null 2>&1; sleep 3; fi; "#);
+    s.push_str(r#"; case "$FG" in com.monke.tool/*) ;; *) am start -f 0x10020000 -n com.monke.tool/.MainActivity >/dev/null 2>&1; sleep 3; "#);
     s.push_str(FG_REFRESH);
     s.push_str(r#"; case "$FG" in com.monke.tool/*|com.android.mxLauncher3/*|*/.FallbackHome|*com.android.launcher3.Launcher*) ;; *) echo "BLOCKED_FOREGROUND monke"; exit 42 ;; esac ;; esac"#);
     s
 }
 
-/// Simple foreground guard: if the target package is resumed, task-focus the
-/// next configured client task, wait 3 seconds, then let the caller kill it.
-/// Falls back to task-focusing Monke's existing task if no other client task
-/// exists. Never starts MainActivity; if the target is still resumed, print
-/// BLOCKED_FOREGROUND and exit 42.
+/// Foreground guard: if the target package is focused, resume the next
+/// configured client (or Monke) through `am start -f 0x10020000`, wait 3
+/// seconds, and let the caller kill the target. Prints BLOCKED_FOREGROUND and
+/// exits 42 when the target still owns the focus.
 pub fn switch_off_script(cfg: &Config, package: &str) -> String {
     let pkg = package.trim();
     let mut packages: Vec<String> = Vec::new();
@@ -1461,12 +1537,14 @@ pub fn switch_off_script(cfg: &Config, package: &str) -> String {
     s.push_str(&format!(r#"; case "$FG" in {pkg}/*) SWITCHED=0; "#));
     for c in &ordered {
         s.push_str(r#"if [ "$SWITCHED" = 0 ]; then "#);
-        s.push_str(&task_of(c));
-        s.push_str(r#"; if [ -n "$T" ]; then am task focus "$T" >/dev/null 2>&1; sleep 3; SWITCHED=1; fi; fi; "#);
+        s.push_str(&resume_script(c));
+        s.push_str(r#"; sleep 3; SWITCHED=1; fi; "#);
     }
     s.push_str(r#"if [ "$SWITCHED" = 0 ]; then "#);
-    s.push_str(&task_of("com.monke.tool"));
-    s.push_str(r#"; if [ -n "$T" ]; then am task focus "$T" >/dev/null 2>&1; sleep 3; fi; fi; "#);
+    s.push_str(
+        r#"am start -f 0x10020000 -n com.monke.tool/.MainActivity >/dev/null 2>&1; sleep 3; "#,
+    );
+    s.push_str(r#"fi; "#);
     s.push_str(FG_REFRESH);
     s.push_str(&format!(r#"; case "$FG" in {pkg}/*) echo "BLOCKED_FOREGROUND {pkg}"; exit 42 ;; esac ;; esac"#));
     s
@@ -1484,34 +1562,40 @@ fn wait_dead_task_script(package: &str) -> String {
     )
 }
 
+/// Bring the freshly launched deep link to the front when another app is
+/// still focused: `am start` creates the task in the background then.
+fn focus_after(pkg: &str) -> String {
+    format!(
+        r#"sleep 1; {FG_REFRESH}; case "$FG" in {pkg}/*) ;; *) {resume}; esac"#,
+        resume = resume_script(pkg)
+    )
+}
+
 /// Join command:
-/// `am start [-S] -a android.intent.action.VIEW -n <pkg>/<activity> -d roblox://placeID=<server>`.
-/// `force_stop=true` adds `-S` after the foreground guard (restart/rejoin);
-/// initial launch uses force_stop=false and an explicit MAIN start first.
+/// `am start -a android.intent.action.VIEW -n <pkg>/<activity> -d <deep link>`.
+/// `server` accepts a place id, a roblox:// link, a private-server link or a
+/// share link (see `model::parse_target`). `force_stop=true` kills the target
+/// safely first (restart/rejoin).
 pub fn join_command(cfg: &Config, package: &str, server: &str, force_stop: bool) -> String {
     let pkg = package.trim();
     let target = format!("{pkg}/{}", crate::model::ROBLOX_ACTIVITY);
-    let data = if server.chars().all(|c| c.is_ascii_digit()) && !server.is_empty() {
-        format!("roblox://placeID={server}")
-    } else {
-        format!("\"{server}\"")
-    };
-    // After the deep link, focus the new task: when another app (Monke
-    // MainActivity) is resumed, `am start` creates the client task in the
-    // background (visible=false) and it never draws until brought forward.
-    let focus = format!(
-        r#"; sleep 1; i=0; while [ $i -lt 6 ]; do {task}; [ -n "$T" ] && break; sleep 1; i=$((i+1)); done; [ -n "$T" ] && am task focus "$T" >/dev/null 2>&1"#,
-        task = task_of(pkg)
-    );
+    let link = crate::model::parse_target(server);
+    if link.is_empty() {
+        return format!("echo \"BAD_TARGET {pkg}\"; false");
+    }
+    let data = format!("\"{link}\"");
+    let focus = focus_after(pkg);
     if force_stop {
         // Restart: switch away + force-stop the target so its task/services are
-        // gone, wait for task cleanup, then open the deep link (no `-S`).
+        // gone, wait for task cleanup, then open the deep link.
         let stop = kill_script(cfg, pkg);
         let wait = wait_dead_task_script(pkg);
-        format!("{stop}; {wait}; am start -a android.intent.action.VIEW -n {target} -d {data}{focus}")
+        format!(
+            "{stop}; {wait}; am start -a android.intent.action.VIEW -n {target} -d {data}; {focus}"
+        )
     } else {
-        // Cold launch joins directly with the deep link (no MAIN activity step).
-        format!("am start -a android.intent.action.VIEW -n {target} -d {data}{focus}")
+        // Cold launch joins directly with the deep link.
+        format!("am start -a android.intent.action.VIEW -n {target} -d {data}; {focus}")
     }
 }
 
@@ -1646,21 +1730,22 @@ pub fn telemetry(cfg: &Config, pad_code: &str, name: &str) -> Result<Telemetry, 
 
 #[cfg(test)]
 mod tests {
-    use super::stuck_join_error;
-
     #[test]
-    fn probe_script_queries_teleport_failure_markers() {
-        let s = super::probe_script(&["free.nokaC"]);
-        assert!(s.contains("raiseTeleportInitFailedEvent"));
-        assert!(s.contains("Teleport failed"));
-    }
-
-    #[test]
-    fn join_error_detected_when_ugc_stage_has_no_join_line() {
-        // Roblox error 529: UGCGame reached at 22s, log frozen, no Joining game.
-        assert!(stuck_join_error(0, Some(22.0), 64, Some(23.6)));
-        // Log still active and has moved >15s past UGCGame without a join line.
-        assert!(stuck_join_error(0, Some(22.0), 0, Some(40.0)));
+    fn probe_scripts_stay_small_and_watch_markers() {
+        for incremental in [true, false] {
+            let s = super::probe_script(&["free.nokaA", "free.nokaB"], incremental);
+            assert!(s.len() < 4096, "probe script too long: {}", s.len());
+            assert!(s.contains("head -c 1750"));
+            assert!(s.contains("raiseTeleportInitFailedEvent"));
+            assert!(s.contains("Teleport failed"));
+            assert!(s.contains("Joining game"));
+            assert!(s.contains("Disconnect"));
+            if incremental {
+                assert!(s.contains("monke_lc_"));
+            } else {
+                assert!(!s.contains("monke_lc_"));
+            }
+        }
     }
 
     fn cfg_with(accounts: &[(&str, &str)]) -> crate::model::Config {
@@ -1686,7 +1771,8 @@ mod tests {
         assert_eq!(r[1], (800, 80, 1600, 470));
         assert_eq!(r[2], (0, 510, 800, 900));
         assert_eq!(r[3], (800, 510, 1600, 900));
-        let script = super::layout_window_script(&cfg, &["free.nokaB".into(), "free.nokaA".into()]);
+        let script =
+            super::layout_window_script(&cfg, &["free.nokaB".into(), "free.nokaA".into()]);
         assert!(script.contains("app_cloner_current_window_left\" value=\"0\""));
         assert!(script.contains("app_cloner_current_window_left\" value=\"800\""));
         assert!(script.contains("chown $U:$G"));
@@ -1694,43 +1780,41 @@ mod tests {
     }
 
     #[test]
-    fn foreground_scripts_use_task_focus_and_verify_resumed() {
+    fn foreground_scripts_resume_existing_tasks() {
         let cfg = cfg_with(&[("a", "free.nokaA"), ("b", "free.nokaB")]);
         let scripts = [
             super::kill_script(&cfg, "free.nokaA"),
             super::switch_off_script(&cfg, "free.nokaA"),
             super::monke_foreground_script(),
+            super::join_command(&cfg, "free.nokaA", "123", false),
+            super::join_command(&cfg, "free.nokaA", "123", true),
         ];
         for s in &scripts {
+            assert!(!s.contains("am task focus"), "task focus removed: {s}");
             assert!(!s.contains("task lock"), "task lock must be gone: {s}");
-            assert!(!s.contains(".MainActivity"), "no MainActivity launch for foregrounding: {s}");
-            assert!(!s.contains("no_show_until"), "no showClients suppression marker: {s}");
-            assert!(!s.contains("exit 0"), "embedded snippet must not exit 0: {s}");
+            assert!(!s.contains("no_show_until"));
+            assert!(!s.contains("exit 0"));
             assert_eq!(
                 s.matches("case ").count(),
                 s.matches("esac").count(),
                 "unbalanced case/esac: {s}"
             );
-            assert!(s.len() < 4096, "script too long for async-cmd: {}", s.len());
+            assert!(s.len() < 4096, "script too long: {}", s.len());
         }
         let sw = super::switch_off_script(&cfg, "free.nokaA");
-        assert!(sw.contains("am task focus"));
+        assert!(sw.contains("-f 0x10020000"));
         assert!(sw.contains("free.nokaB/"));
         assert!(sw.contains("sleep 3"));
-        assert!(!sw.contains(".MainActivity"));
-        assert!(!sw.contains("no_show_until"));
-        assert!(!sw.contains("FallbackHome"));
-        assert!(!sw.contains("mxLauncher3"));
         assert!(sw.contains("BLOCKED_FOREGROUND free.nokaA"));
         assert!(sw.contains("exit 42"));
         let kill = super::kill_script(&cfg, "free.nokaA");
         assert!(kill.contains("am force-stop free.nokaA"));
-        let join = super::join_command(&cfg, "free.nokaA", "123", false);
-        assert!(join.contains("am task focus"));
         let mfg = super::monke_foreground_script();
-        assert!(mfg.contains("am task focus"));
-        assert!(!mfg.contains(".MainActivity"));
-        // Worst case: 4 configured client packages still under async-cmd's limit.
+        assert!(mfg.contains("-f 0x10020000"));
+        assert!(mfg.contains(".MainActivity"));
+        let join = super::join_command(&cfg, "free.nokaA", "123", false);
+        assert!(join.contains("roblox://placeID=123"));
+        assert!(join.contains("ActivityProtocolLaunch"));
         let cfg4 = cfg_with(&[
             ("a", "free.nokaA"),
             ("b", "free.nokaB"),
@@ -1739,6 +1823,16 @@ mod tests {
         ]);
         assert!(super::switch_off_script(&cfg4, "free.nokaA").len() < 4096);
         assert!(super::kill_script(&cfg4, "free.nokaA").len() < 4096);
+    }
+
+    #[test]
+    fn join_command_understands_private_server_links() {
+        let cfg = cfg_with(&[("a", "free.nokaA")]);
+        let url = "https://www.roblox.com/games/123/Foo?privateServerLinkCode=abc";
+        let join = super::join_command(&cfg, "free.nokaA", url, false);
+        assert!(join.contains("roblox://placeId=123&linkCode=abc"));
+        let bad = super::join_command(&cfg, "free.nokaA", "not a link", false);
+        assert!(bad.contains("BAD_TARGET"));
     }
 
     #[test]
@@ -1756,6 +1850,9 @@ mod tests {
             ("restart", super::join_command(&cfg, "free.nokaB", "8304191830", true)),
             ("launch", super::launch_sequence(&cfg, "free.nokaB", "8304191830")),
             ("logout", super::logout_script(&cfg, "free.nokaB")),
+            ("probe", super::probe_script(&["free.nokaA", "free.nokaB"], true)),
+            ("probe_tail", super::probe_script(&["free.nokaA"], false)),
+            ("health", super::SCREEN_HASH_SCRIPT.to_string()),
         ];
         for (name, s) in &scripts {
             let out = std::process::Command::new("sh")
@@ -1771,13 +1868,11 @@ mod tests {
     }
 
     #[test]
-    fn healthy_join_and_normal_boot_are_not_join_errors() {
-        // Healthy join has a Joining game line before UGCGame.
-        assert!(!stuck_join_error(219, Some(4.7), 0, Some(5.0)));
-        // Still booting: no UGCGame marker yet.
-        assert!(!stuck_join_error(0, None, 30, Some(30.0)));
-        // UGCGame just reached and log is fresh: give it time.
-        assert!(!stuck_join_error(0, Some(22.0), 2, Some(23.0)));
+    fn health_probe_script_is_valid() {
+        let out = std::process::Command::new("sh")
+            .args(["-n", "-c", super::HEALTH_SCRIPT])
+            .output()
+            .expect("run sh -n");
+        assert!(out.status.success());
     }
 }
-

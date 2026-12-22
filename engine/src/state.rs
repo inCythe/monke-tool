@@ -236,6 +236,9 @@ pub fn account_label(status: crate::model::Status, detail: &str) -> &'static str
         "launching" | "queued" | "starting client" | "waiting to join" => "Launching",
         "restarting" | "manual rejoin" | "executor not loaded" => "Restarting",
         "disconnected" => "Disconnected",
+        "banned (stopped)" => "Banned",
+        "frozen" | "low memory" | "not responding" | "app closed"
+        | "app restarted itself" | "stuck loading" => "Offline",
         "offline" | "teleport timed out" => "Offline",
         _ => status.label(),
     }

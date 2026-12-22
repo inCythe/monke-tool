@@ -700,6 +700,7 @@ pub extern "system" fn Java_com_monke_tool_Native_accounts<'l>(
                     crate::device::ClientState::Starting => "Starting",
                     crate::device::ClientState::Disconnected => "Disconnected",
                     crate::device::ClientState::Dead => "Offline",
+                    crate::device::ClientState::Banned => "Banned",
                 })
                 .unwrap_or("Offline");
             if !out.is_empty() {

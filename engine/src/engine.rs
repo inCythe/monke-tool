@@ -9,9 +9,9 @@
 //!   per device and nobody blocks on presence during startup.
 //! - Every sleep and presence probe must honour the stop flag.
 
+use crate::apis;
 use crate::device::{join_command, run_script, truncate};
 use crate::model::{fmt_duration, Account, Config, Level, Status};
-use crate::apis::{self, Webhook};
 use crate::state::{self, lock, log, set_status, SharedRef};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -269,6 +269,8 @@ struct StateInput {
     backgrounded_since: Option<Instant>,
     starting_since: Option<Instant>,
     disconnect_streak: u32,
+    banned: bool,
+    force_reason: Option<String>,
     now: Instant,
 }
 
@@ -338,7 +340,41 @@ fn decide(inp: &StateInput) -> AccountView {
             starting_since: None,
         };
     }
+    if inp.banned {
+        return AccountView {
+            status: Status::Failed,
+            detail: "banned (stopped)".into(),
+            timer: String::new(),
+            online: false,
+            trigger_rejoin: false,
+            teleport_since: None,
+            backgrounded_since: None,
+            starting_since: None,
+        };
+    }
+    if let Some(reason) = &inp.force_reason {
+        return AccountView {
+            status: Status::Offline,
+            detail: reason.clone(),
+            timer: String::new(),
+            online: false,
+            trigger_rejoin: true,
+            teleport_since: None,
+            backgrounded_since: None,
+            starting_since: None,
+        };
+    }
     match inp.probe {
+        crate::device::ClientState::Banned => AccountView {
+            status: Status::Failed,
+            detail: "banned (stopped)".into(),
+            timer: String::new(),
+            online: false,
+            trigger_rejoin: false,
+            teleport_since: None,
+            backgrounded_since: None,
+            starting_since: None,
+        },
         crate::device::ClientState::InGame => AccountView {
             status: Status::Online,
             detail: "in game".into(),
@@ -486,6 +522,33 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
     let mut exec_watch: std::collections::HashMap<i64, ExecWatch> =
         std::collections::HashMap::new();
     let mut last_full_kill = Instant::now();
+    let mut probe_views: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, crate::logscan::SessionView>,
+    > = std::collections::HashMap::new();
+    let mut handled_ev: std::collections::HashMap<i64, f64> =
+        std::collections::HashMap::new();
+    let mut prev_pid: std::collections::HashMap<i64, u32> =
+        std::collections::HashMap::new();
+    let mut health: std::collections::HashMap<String, crate::device::Health> =
+        std::collections::HashMap::new();
+    let mut screen_hashes: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut low_mem: std::collections::HashMap<i64, u32> =
+        std::collections::HashMap::new();
+    let mut frozen: std::collections::HashMap<i64, (String, Instant)> =
+        std::collections::HashMap::new();
+    let mut last_resume: std::collections::HashMap<i64, Instant> =
+        std::collections::HashMap::new();
+    let mut last_health = Instant::now() - Duration::from_secs(60);
+    let hook_busy = Arc::new(AtomicBool::new(false));
+    let (hook_tx, hook_rx) = std::sync::mpsc::channel::<Option<String>>();
+    let mut webhook_msg: Option<String> = None;
+    let mut next_status = Instant::now() + Duration::from_secs(3);
+
+    // Fresh monitor start: drop the logcat cursors so the first probe reads
+    // the current buffer (NEW session view from the markers still present).
+    let _ = crate::device::run_script(&cfg, &cfg.pad_code, "rm -f /data/local/tmp/monke_lc_*");
 
     // Put the heartbeat script where the executor will run it, on every
     // autoexec folder this phone has (names differ per executor).
@@ -584,10 +647,33 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
             continue;
         }
 
-        // Roblox's public presence API is unusable without a signed-in session
-        // (403 code 4): the state comes from each client's own log file
-        // (pidof for dead, join/stage/disconnect markers for in game vs not).
-        // See device::client_probes.
+        // Slow health snapshot (focus, wakefulness, memory) every 30 s.
+        if last_health.elapsed() >= Duration::from_secs(30) {
+            last_health = Instant::now();
+            let mut pads: Vec<String> = targets
+                .iter()
+                .map(|(_, a)| cfg.effective_pad(a))
+                .collect();
+            pads.sort();
+            pads.dedup();
+            for pad in pads {
+                let h = crate::device::health_probe(&cfg, &pad);
+                if cfg.freeze_secs > 0 && h.awake {
+                    let focused = h.focus.split('/').next().unwrap_or("").to_string();
+                    let watched = targets.iter().any(|(_, a)| {
+                        cfg.effective_pad(a) == pad && a.package_or_default() == focused
+                    });
+                    if watched {
+                        if let Some(hash) = crate::device::screen_hash(&cfg, &pad) {
+                            screen_hashes.insert(format!("{pad}|{focused}"), hash);
+                        }
+                    }
+                }
+                health.insert(pad, h);
+            }
+        }
+
+        // Client state comes from each client's Roblox logcat stream.
         {
             let mut by_pad: Vec<(String, Vec<(i64, String)>)> = Vec::new();
             for (_, account) in &targets {
@@ -601,51 +687,89 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                     None => by_pad.push((pad, vec![(id, pkg)])),
                 }
             }
-            // Per-client watchers: every account is probed on its own thread,
-            // so one slow/hung shell call never delays or mis-reports another
-            // client. monke_foreground is also resolved per pad in parallel.
+            // One round trip per pad: every client is read in the same shell
+            // call, and each pad gets its own foreground query.
             let mut pads: Vec<String> = by_pad.iter().map(|(p, _)| p.clone()).collect();
             pads.sort();
             pads.dedup();
             let fg_map: std::sync::Mutex<
                 std::collections::HashMap<String, (String, Vec<String>)>,
             > = std::sync::Mutex::new(std::collections::HashMap::new());
-            let probe_map: std::sync::Mutex<
-                std::collections::HashMap<i64, Result<crate::device::ClientProbe, String>>,
+            let pad_map: std::sync::Mutex<
+                std::collections::HashMap<
+                    String,
+                    (
+                        Result<
+                            std::collections::HashMap<String, crate::device::ClientProbe>,
+                            String,
+                        >,
+                        std::collections::HashMap<String, crate::logscan::SessionView>,
+                    ),
+                >,
             > = std::sync::Mutex::new(std::collections::HashMap::new());
             std::thread::scope(|scope| {
                 for pad in &pads {
                     let cfg_c = cfg.clone();
                     let pad_c = pad.clone();
                     let fg_ref = &fg_map;
+                    let pad_ref = &pad_map;
+                    let mut views = probe_views.remove(&pad_c).unwrap_or_default();
+                    let mut pkgs: Vec<String> = by_pad
+                        .iter()
+                        .filter(|(p, _)| *p == pad_c)
+                        .flat_map(|(_, items)| items.iter().map(|(_, pkg)| pkg.clone()))
+                        .collect();
+                    pkgs.sort();
+                    pkgs.dedup();
                     scope.spawn(move || {
-                        let v = crate::device::foreground_state(&cfg_c, &pad_c);
+                        let fg = crate::device::foreground_state(&cfg_c, &pad_c);
                         fg_ref
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(pad_c, v);
+                            .insert(pad_c.clone(), fg);
+                        let res = crate::device::client_probes_stateful(
+                            &cfg_c, &pad_c, &pkgs, &mut views,
+                        );
+                        pad_ref
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(pad_c, (res, views));
                     });
-                }
-                for (pad, items) in &by_pad {
-                    for (id, pkg) in items {
-                        let cfg_c = cfg.clone();
-                        let pad_c = pad.clone();
-                        let pkg_c = pkg.clone();
-                        let id_c = *id;
-                        let probe_ref = &probe_map;
-                        scope.spawn(move || {
-                            let r = crate::device::client_probes(&cfg_c, &pad_c, &[pkg_c.clone()])
-                                .map(|m| m.get(&pkg_c).cloned().unwrap_or_default());
-                            probe_ref
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(id_c, r);
-                        });
-                    }
                 }
             });
             let fg_by_pad = fg_map.into_inner().unwrap_or_else(|e| e.into_inner());
-            let probes = probe_map.into_inner().unwrap_or_else(|e| e.into_inner());
+            let mut probes: std::collections::HashMap<
+                i64,
+                Result<crate::device::ClientProbe, String>,
+            > = std::collections::HashMap::new();
+            for (pad, (res, views)) in pad_map.into_inner().unwrap_or_else(|e| e.into_inner())
+            {
+                probe_views.insert(pad.clone(), views);
+                let items: Vec<(i64, String)> = by_pad
+                    .iter()
+                    .find(|(p, _)| *p == pad)
+                    .map(|(_, i)| i.clone())
+                    .unwrap_or_default();
+                match res {
+                    Ok(map) => {
+                        for (id, pkg) in items {
+                            match map.get(&pkg) {
+                                Some(p) => {
+                                    probes.insert(id, Ok(p.clone()));
+                                }
+                                None => {
+                                    probes.insert(id, Err("no probe line (truncated)".into()));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        for (id, _pkg) in items {
+                            probes.insert(id, Err(e.clone()));
+                        }
+                    }
+                }
+            }
             let now = Instant::now();
 
             // Read heartbeats once per cycle for every watched account.
@@ -699,16 +823,15 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                     let in_game_probe = st == crate::device::ClientState::InGame;
 
                     // Arm the executor check once per join session.
-                    if cfg.exec_check && probe.join_line > 0 && (in_game_probe || visible) {
-                        let key = format!("{}:{}", probe.log_name, probe.join_line);
+                    if cfg.exec_check && probe.join_epoch > 0.0 && (in_game_probe || visible)
+                    {
+                        let key = format!("{:.3}", probe.join_epoch);
                         let prev_key = prev_session.get(&id).cloned();
                         let new_session = prev_key.as_deref() != Some(key.as_str());
                         if new_session || !exec_watch.contains_key(&id) {
-                            let same_log = prev_key
-                                .as_deref()
-                                .map(|k| k.starts_with(&format!("{}:", probe.log_name)))
-                                .unwrap_or(false);
-                            let previously_loaded = same_log
+                            let same_proc =
+                                prev_pid.get(&id).copied() == Some(probe.pid) && probe.pid != 0;
+                            let previously_loaded = same_proc
                                 && exec_watch.get(&id).map(|w| w.loaded).unwrap_or(false);
                             if new_session {
                                 prev_session.insert(id, key);
@@ -786,7 +909,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                         }
                     }
 
-                    let streak = if st == crate::device::ClientState::Disconnected {
+                    let mut streak = if st == crate::device::ClientState::Disconnected {
                         let c = disconnect_confirm.entry(id).or_insert(0);
                         *c = c.saturating_add(1);
                         *c
@@ -794,6 +917,15 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                         disconnect_confirm.remove(&id);
                         0
                     };
+                    let fresh_disconnect = probe.last_disconnect_epoch > 0.0
+                        && probe.last_disconnect_epoch
+                            > handled_ev.get(&id).copied().unwrap_or(0.0);
+                    if fresh_disconnect {
+                        handled_ev.insert(id, probe.last_disconnect_epoch);
+                        if streak < DISCONNECT_CONFIRM {
+                            streak += 1;
+                        }
+                    }
 
                     let (
                         old_status,
@@ -819,6 +951,104 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                         )
                     };
 
+                    if probe.banned && cfg.check_ban {
+                        let was_banned = {
+                            let g = lock(&shared);
+                            g.accounts.get(idx).map(|rt| rt.banned).unwrap_or(true)
+                        };
+                        if !was_banned {
+                            let ping = if cfg.webhook_ping.trim().is_empty() {
+                                None
+                            } else {
+                                Some(cfg.webhook_ping.clone())
+                            };
+                            send_event(
+                                &cfg,
+                                "Banned",
+                                &format!(
+                                    "**{}** banned from the experience — stopped",
+                                    display_name(&account)
+                                ),
+                                apis::color_for(apis::Tone::Bad),
+                                ping.as_deref(),
+                            );
+                        }
+                    }
+                    let h = health.get(&pad).cloned().unwrap_or_default();
+                    let mut force_reason: Option<String> = None;
+                    let prev_seen_pid = prev_pid.insert(id, probe.pid);
+                    if old_status == Status::Online
+                        && probe.pid != 0
+                        && prev_seen_pid.map(|p| p != probe.pid).unwrap_or(false)
+                    {
+                        force_reason = Some("app restarted itself".into());
+                    }
+                    if st == crate::device::ClientState::Dead && old_status == Status::Online {
+                        force_reason = Some("app closed".into());
+                    }
+                    if h.not_responding
+                        && (h.focus_line.contains(&pkg) || h.focus.is_empty())
+                    {
+                        force_reason = Some("not responding".into());
+                    }
+                    let focused_this = h.focus.starts_with(&format!("{pkg}/"));
+                    if in_game_probe && cfg.freeze_secs > 0 && h.awake && focused_this {
+                        let key = format!("{pad}|{pkg}");
+                        if let Some(hash) = screen_hashes.get(&key) {
+                            match frozen.get(&id) {
+                                Some((prev, since)) if prev == hash => {
+                                    if since.elapsed().as_secs() >= cfg.freeze_secs {
+                                        force_reason = Some("frozen".into());
+                                    }
+                                }
+                                _ => {
+                                    frozen.insert(id, (hash.clone(), Instant::now()));
+                                }
+                            }
+                        }
+                    } else if !focused_this {
+                        frozen.remove(&id);
+                    }
+                    if in_game_probe && cfg.low_mem_pct > 0 && h.mem_total_kb > 0 {
+                        let free_pct = 100.0 - h.mem_used_pct();
+                        if free_pct < cfg.low_mem_pct as f32 {
+                            let c = low_mem.entry(id).or_insert(0);
+                            *c = c.saturating_add(1);
+                            if *c >= 3 {
+                                force_reason = Some("low memory".into());
+                            }
+                        } else {
+                            low_mem.remove(&id);
+                        }
+                    }
+                    if cfg.focus_guard
+                        && h.awake
+                        && matches!(
+                            st,
+                            crate::device::ClientState::InGame
+                                | crate::device::ClientState::Backgrounded
+                        )
+                        && !h.focus.is_empty()
+                        && !h.focus.starts_with(&format!("{pkg}/"))
+                        && !h.focus.contains("com.monke.tool")
+                        && !targets.iter().any(|(_, a)| {
+                            h.focus.starts_with(&format!("{}/", a.package_or_default()))
+                        })
+                    {
+                        let ok = last_resume
+                            .get(&id)
+                            .map(|t| t.elapsed().as_secs() >= 60)
+                            .unwrap_or(true);
+                        if ok {
+                            last_resume.insert(id, now);
+                            let cfg_c = cfg.clone();
+                            let pad_c = pad.clone();
+                            let pkg_c = pkg.clone();
+                            thread::spawn(move || {
+                                crate::device::resume_client(&cfg_c, &pad_c, &pkg_c);
+                            });
+                        }
+                    }
                     let launch_limit = cfg.launch_timeout + launch_extra;
                     let launch_timer = launch_since
                         .filter(|_| old_status == Status::Launching)
@@ -850,6 +1080,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                         backgrounded_since: bg_since,
                         starting_since: start_since,
                         disconnect_streak: streak,
+                        banned: probe.banned && cfg.check_ban,
+                        force_reason: force_reason.clone(),
                         now,
                     };
                     let view = decide(&inp);
@@ -874,23 +1106,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                                 if !w.timed_out {
                                     if elapsed < limit {
                                         exec_timer = format!("exec {}s", limit - elapsed);
-                                    } else if w.extra_s < cfg.exec_wait_s
-                                        && crate::device::client_log_active(&cfg, &pad, &pkg, 45)
-                                    {
-                                        let add = cfg.exec_wait_s.min(120);
-                                        w.extra_s = w.extra_s.saturating_add(add);
-                                        log(
-                                            &shared,
-                                            Level::Info,
-                                            format!(
-                                                "{}: still loading (log active) - extending executor wait by {}s",
-                                                username, add
-                                            ),
-                                        );
-                                        exec_timer = format!(
-                                            "exec {}s",
-                                            cfg.exec_wait_s + w.extra_s - elapsed
-                                        );
                                     } else {
                                         w.timed_out = true;
                                     }
@@ -918,6 +1133,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                             }
                             rt.status = view.status;
                             rt.detail = view.detail.clone();
+                            rt.place_id = probe.place_id.clone();
+                            if probe.banned && cfg.check_ban {
+                                rt.banned = true;
+                            }
                             rt.timer = final_timer;
                             rt.exec = if cfg.exec_check { exec_flag } else { None };
                             rt.disconnect_since = view.teleport_since;
@@ -941,7 +1160,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                                 &shared,
                                 Level::Info,
                                 format!(
-                                    "{}: {} [log={} place={}]",
+                                    "{}: {} [{} place={}]",
                                     pkg,
                                     match (view.status, view.detail.as_str()) {
                                         (_, "in game") => "in game",
@@ -952,7 +1171,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                                         (Status::Offline, _) => "not running",
                                         _ => view.detail.as_str(),
                                     },
-                                    probe.log_name,
+                                    probe.activity,
                                     if probe.place_id.is_empty() || probe.place_id == "0" {
                                         "-"
                                     } else {
@@ -975,6 +1194,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                             match g.accounts.get_mut(idx) {
                                 Some(rt) => {
                                     let ok = !rt.restarting
+                                        && !rt.banned
                                         && rt.status != Status::Idle
                                         && rt.status != Status::Launching;
                                     if ok {
@@ -982,8 +1202,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                                         rt.status = Status::Restarting;
                                         rt.detail = if exec_timed_out && !view.trigger_rejoin {
                                             "executor not loaded".into()
-                                        } else {
+                                        } else if view.detail == "offline" {
                                             "restarting".into()
+                                        } else {
+                                            view.detail.clone()
                                         };
                                         rt.launching_since = Some(now);
                                         rt.launch_extra_s = 0;
@@ -1023,12 +1245,16 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                                             .unwrap_or(1)
                                     };
                                     if attempt == 1 {
-                                        crate::notify::notify(
-                                            "Monke Tool · offline",
+                                        send_event(
+                                            &cfg,
+                                            "Rejoining",
                                             &format!(
-                                                "{} dropped — rejoining",
-                                                display_name(&account)
+                                                "**{}** {} — rejoining",
+                                                display_name(&account),
+                                                view.detail
                                             ),
+                                            apis::color_for(apis::Tone::Warn),
+                                            None,
                                         );
                                     }
                                     log(
@@ -1049,11 +1275,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
                                 let account2 = account.clone();
                                 let server2 = cfg.effective_server(&account);
                                 thread::spawn(move || {
-                                    let agent = apis::agent();
-                                    restart(
-                                        &cfg2, &shared2, idx2, &account2, &server2, &agent,
-                                        &stop2,
-                                    );
+                                    restart(&cfg2, &shared2, idx2, &account2, &server2, &stop2);
                                 });
                             } else {
                                 // Cooldown: drop ownership so the UI never sits
@@ -1077,6 +1299,61 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
         {
             let mut s = lock(&shared);
             state::record_sample(&mut s);
+        }
+
+        // Discord live status message, sent from this app to Discord directly.
+        while let Ok(id) = hook_rx.try_recv() {
+            if let Some(id) = id {
+                webhook_msg = Some(id);
+            }
+        }
+        if !cfg.webhook_url.trim().is_empty()
+            && cfg.webhook_interval_s > 0
+            && Instant::now() >= next_status
+            && !hook_busy.swap(true, Ordering::Relaxed)
+        {
+            next_status = Instant::now() + Duration::from_secs(cfg.webhook_interval_s);
+            let embed = status_snapshot(&shared);
+            let url = cfg.webhook_url.clone();
+            let msg = webhook_msg.clone();
+            let busy = hook_busy.clone();
+            let tx = hook_tx.clone();
+            let cfg_c = cfg.clone();
+            let pad = cfg.pad_code.clone();
+            thread::spawn(move || {
+                let agent = apis::agent();
+                let mut embed = embed;
+                let png = if cfg_c.webhook_screenshot {
+                    crate::device::screenshot_png(&cfg_c, &pad)
+                } else {
+                    None
+                };
+                embed.png = png.is_some();
+                let res = apis::send(
+                    &agent,
+                    &url,
+                    &embed,
+                    png.as_deref(),
+                    msg.as_deref(),
+                    None,
+                );
+                let id = match res {
+                    Ok(apis::Sent::Message(id)) => Some(id),
+                    Ok(apis::Sent::Edited) => None,
+                    Ok(apis::Sent::Gone) => {
+                        embed.png = png.is_some();
+                        match apis::send(&agent, &url, &embed, png.as_deref(), None, None) {
+                            Ok(apis::Sent::Message(id)) => Some(id),
+                            _ => None,
+                        }
+                    }
+                    Err(_) => None,
+                };
+                if id.is_some() {
+                    let _ = tx.send(id);
+                }
+                busy.store(false, Ordering::Relaxed);
+            });
         }
 
         // Device telemetry, sampled off-thread so presence stays responsive.
@@ -1189,6 +1466,98 @@ pub fn collect_telemetry(shared: &SharedRef, stop: &Arc<AtomicBool>) {
     crate::state::wake();
 }
 
+fn tone_for(detail: &str, status: Status) -> apis::Tone {
+    let d = detail.to_ascii_lowercase();
+    if d == "banned (stopped)" {
+        return apis::Tone::Bad;
+    }
+    if status == Status::Failed {
+        return apis::Tone::Bad;
+    }
+    if d == "in game" {
+        return apis::Tone::Good;
+    }
+    if d == "idle" || d == "stopped" {
+        return apis::Tone::Muted;
+    }
+    if matches!(status, Status::Online) {
+        return apis::Tone::Warn;
+    }
+    apis::Tone::Bad
+}
+
+fn status_snapshot(shared: &SharedRef) -> apis::Embed {
+    let s = lock(shared);
+    let cfg = &s.config;
+    let pad = cfg.pad_code.clone();
+    let device = s
+        .devices
+        .iter()
+        .find(|d| d.pad_code == pad)
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "device".into());
+    let rows: Vec<apis::StatusRow> = s
+        .accounts
+        .iter()
+        .map(|rt| apis::StatusRow {
+            name: display_name(&rt.account),
+            state: state::account_label(rt.status, &rt.detail).to_string(),
+            tone: tone_for(&rt.detail, rt.status),
+            session: rt.uptime().unwrap_or_else(|| "-".into()),
+        })
+        .collect();
+    let online = s
+        .accounts
+        .iter()
+        .filter(|rt| rt.detail.eq_ignore_ascii_case("in game")
+            || rt.detail.eq_ignore_ascii_case("teleporting")
+            || rt.detail.eq_ignore_ascii_case("backgrounded"))
+        .count();
+    let tel = s
+        .telemetry
+        .iter()
+        .find(|t| t.pad_code == pad)
+        .cloned()
+        .unwrap_or_default();
+    let stats = apis::DeviceStats {
+        cpu_pct: tel.cpu_pct,
+        ram_pct: tel.mem_pct() * 100.0,
+        ram_used_gb: tel.mem_used_mb as f32 / 1024.0,
+        ram_total_gb: tel.mem_total_mb as f32 / 1024.0,
+        swap_used_gb: tel.swap_used_mb as f32 / 1024.0,
+        swap_total_gb: tel.swap_total_mb as f32 / 1024.0,
+        disk_used_gb: tel.disk_used_gb,
+        disk_total_gb: tel.disk_total_gb,
+        temp_c: tel.temp_c,
+        uptime: fmt_duration(s.started.elapsed().as_secs()),
+    };
+    let place = cfg
+        .accounts
+        .first()
+        .map(|a| cfg.effective_server(a))
+        .unwrap_or_default();
+    apis::status_embed(&device, &place, online, &rows, &stats)
+}
+
+fn send_event(
+    cfg: &Config,
+    title: &str,
+    body: &str,
+    color: u32,
+    ping: Option<&str>,
+) {
+    if cfg.webhook_url.trim().is_empty() {
+        return;
+    }
+    let embed = apis::event_embed("device", title, body, color);
+    let url = cfg.webhook_url.clone();
+    let ping = ping.map(|p| p.to_string());
+    thread::spawn(move || {
+        let agent = apis::agent();
+        let _ = apis::send(&agent, &url, &embed, None, None, ping.as_deref());
+    });
+}
+
 fn display_name(account: &Account) -> String {
     if account.username.trim().is_empty() {
         account.user_id.clone()
@@ -1289,6 +1658,13 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>) {
         // Validate first so a bad account does not consume a launch slot.
         let mut queue: Vec<(usize, Account, String)> = Vec::new();
         for (idx, acc) in &list {
+            let is_banned = {
+                let g = lock(shared);
+                g.accounts.get(*idx).map(|rt| rt.banned).unwrap_or(false)
+            };
+            if is_banned {
+                continue;
+            }
             let uid = acc.user_id.trim();
             let server = cfg.effective_server(acc);
             if uid.is_empty() {
@@ -1411,10 +1787,7 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>) {
                         Level::Error,
                         format!("{}: launch failed: {e}", display_name(acc)),
                     );
-                    crate::notify::notify(
-                        "Monke Tool",
-                        &format!("Launch failed: {}", truncate(&e, 90)),
-                    );
+                    let _ = truncate(&e, 90);
                     continue;
                 }
             }
@@ -1464,36 +1837,6 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>) {
                     disconnected_since = None;
                 }
                 if Instant::now() >= deadline {
-                    let still_loading = crate::device::client_log_active(cfg, &pad, pkg, 45);
-                    let extra = {
-                        let g = lock(shared);
-                        g.accounts
-                            .get(*idx)
-                            .map(|rt| rt.launch_extra_s)
-                            .unwrap_or(0)
-                    };
-                    if still_loading && extra < cfg.launch_timeout {
-                        let add = cfg.launch_timeout.min(120);
-                        {
-                            let mut g = lock(shared);
-                            if let Some(rt) = g.accounts.get_mut(*idx) {
-                                rt.launch_extra_s = rt.launch_extra_s.saturating_add(add);
-                            }
-                        }
-                        log(
-                            shared,
-                            Level::Info,
-                            format!(
-                                "{}: {} still loading (log active) - extending launch wait by {}s",
-                                display_name(acc),
-                                pkg,
-                                add
-                            ),
-                        );
-                        deadline = Instant::now() + Duration::from_secs(add);
-                        dead_since = None;
-                        continue;
-                    }
                     break;
                 }
                 if !sleep_interruptible(stop, cfg.poll_secs.clamp(1, 60) as f32) {
@@ -1577,7 +1920,6 @@ fn restart(
     idx: usize,
     account: &Account,
     server: &str,
-    agent: &ureq::Agent,
     stop: &Arc<AtomicBool>,
 ) {
     if stop.load(Ordering::Relaxed) || LOGOUT_IN_PROGRESS.load(Ordering::Relaxed) {
@@ -1651,20 +1993,7 @@ fn restart(
                     server
                 ),
             );
-            let _ = apis::send_webhook(
-                agent,
-                Webhook {
-                    url: &cfg.webhook_url,
-                    title: "Monke Tool · rejoin",
-                    description: &format!(
-                        "**{}** restarted into `{}`",
-                        display_name(account),
-                        server
-                    ),
-                    color: 0xF5_A6_23,
-                },
-            );
-            wait_online(cfg, shared, idx, account, agent, stop);
+            wait_online(cfg, shared, idx, account, stop);
         }
         Err(e) => {
             set_status(shared, idx, Status::Error, e.clone());
@@ -1683,7 +2012,6 @@ fn wait_online(
     shared: &SharedRef,
     idx: usize,
     account: &Account,
-    agent: &ureq::Agent,
     stop: &Arc<AtomicBool>,
 ) {
     let step = cfg.poll_secs.clamp(1, 10) as f32;
@@ -1718,51 +2046,9 @@ fn wait_online(
                 Level::Ok,
                 format!("{} is online", display_name(account)),
             );
-            crate::notify::notify(
-                "Monke Tool · online",
-                &format!("{} is back online", display_name(account)),
-            );
-            let _ = apis::send_webhook(
-                agent,
-                Webhook {
-                    url: &cfg.webhook_url,
-                    title: "Monke Tool · online",
-                    description: &format!("**{}** is back online", display_name(account)),
-                    color: 0x2E_CC_71,
-                },
-            );
             return;
         }
         if Instant::now() >= deadline {
-            let extra = {
-                let g = lock(shared);
-                g.accounts
-                    .get(idx)
-                    .map(|rt| rt.launch_extra_s)
-                    .unwrap_or(0)
-            };
-            if extra < cfg.launch_timeout
-                && crate::device::client_log_active(cfg, &pad, &pkg, 45)
-            {
-                let add = cfg.launch_timeout.min(120);
-                {
-                    let mut g = lock(shared);
-                    if let Some(rt) = g.accounts.get_mut(idx) {
-                        rt.launch_extra_s = rt.launch_extra_s.saturating_add(add);
-                    }
-                }
-                log(
-                    shared,
-                    Level::Info,
-                    format!(
-                        "{}: still loading (log active) - extending rejoin wait by {}s",
-                        display_name(account),
-                        add
-                    ),
-                );
-                deadline = Instant::now() + Duration::from_secs(add);
-                continue;
-            }
             break;
         }
     }
@@ -1800,6 +2086,11 @@ pub fn rejoin_now(cfg: Config, shared: SharedRef, idx: usize) {
     {
         let mut s = state::lock(&shared);
         if let Some(rt) = s.accounts.get_mut(idx) {
+            if rt.banned {
+                drop(s);
+                state::log(&shared, Level::Warn, "account is banned - not rejoining");
+                return;
+            }
             if rt.restarting || rt.status == Status::Restarting {
                 drop(s);
                 state::log(&shared, Level::Warn, "rejoin already in progress");
@@ -1821,9 +2112,8 @@ pub fn rejoin_now(cfg: Config, shared: SharedRef, idx: usize) {
     // Run the actual restart on a worker thread; the state resolver owns the
     // display while `restarting` is set, so nothing else can flip it back.
     thread::spawn(move || {
-        let agent = apis::agent();
         let stop = Arc::new(AtomicBool::new(false));
-        restart(&cfg, &shared, idx, &account, &server, &agent, &stop);
+        restart(&cfg, &shared, idx, &account, &server, &stop);
     });
 }
 
@@ -1848,6 +2138,8 @@ mod tests {
             backgrounded_since: None,
             starting_since: None,
             disconnect_streak: 0,
+            banned: false,
+            force_reason: None,
             now,
         }
     }

@@ -1,0 +1,661 @@
+//! Roblox log interpretation: one line in, one session state out.
+//!
+//! `device::client_probes` feeds the client's Roblox logcat lines (tag
+//! `Roblox`, payload starting with the ISO timestamp CSV) into `parse_line`,
+//! then `fold` walks the events in log order and returns what the client is
+//! doing. Pure functions only - no device access - so the state machine is
+//! unit-tested against real log lines captured from the phones.
+
+/// What one Roblox log line means for the session.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventKind {
+    /// `setStage: (stage:Name)` for a stage other than UGCGame.
+    Stage(String),
+    /// `! Joining game '<session>' place <N>`.
+    Join { session: String, place: String },
+    /// `Server RobloxGitHash` or `setStage: (stage:UGCGame)` after a join.
+    Ready,
+    /// Any teleport handshake marker (doTeleport, Teleported., ...).
+    Teleport,
+    /// Old or new connection cleanup (Client:Disconnect, MegaReplicator).
+    Teardown,
+    /// Explicit connection failure or a counted disconnect code.
+    Disconnect { code: Option<u32>, text: String },
+    /// Permanently banned from the experience.
+    Ban,
+    /// App sent to the background (not a drop).
+    Background,
+    /// Teleport could not start or could not complete.
+    TeleportFail,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogEvent {
+    /// Logcat epoch seconds (ordering clock across polls).
+    pub epoch: f64,
+    /// Roblox's own elapsed-seconds field (ordering clock inside one log).
+    pub elapsed: f64,
+    pub kind: EventKind,
+}
+
+/// How a numeric disconnect code should be treated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeClass {
+    /// Clean client-side disconnect (`reason: 0`).
+    Clean,
+    /// Roblox kick/disconnect code (2xx: 267 kicked, 277, ...).
+    Kick,
+    /// HTTP 4xx noise (asset/API failures).
+    Transport,
+    /// HTTP 500-509 server noise (one failed request).
+    Server,
+    /// Join failure (510-599, e.g. 529).
+    JoinError,
+    /// Anything else: not a disconnect signal.
+    Other,
+}
+
+pub fn classify_code(code: u32) -> CodeClass {
+    if code == 0 {
+        CodeClass::Clean
+    } else if code / 100 == 2 {
+        CodeClass::Kick
+    } else if (400..500).contains(&code) {
+        CodeClass::Transport
+    } else if (500..510).contains(&code) {
+        CodeClass::Server
+    } else if (510..600).contains(&code) {
+        CodeClass::JoinError
+    } else {
+        CodeClass::Other
+    }
+}
+
+/// Session state derived from the log.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LogState {
+    #[default]
+    Starting,
+    InGame,
+    Teleporting,
+    Backgrounded,
+    Disconnected,
+    Banned,
+}
+
+/// Everything the engine needs from one client's log.
+#[derive(Clone, Debug, Default)]
+pub struct SessionView {
+    pub state: LogState,
+    pub place: String,
+    pub session: String,
+    pub join_epoch: f64,
+    pub ready_epoch: f64,
+    pub join_elapsed: Option<f64>,
+    pub ready_elapsed: Option<f64>,
+    pub teleporting: bool,
+    pub join_pending: bool,
+    pub bg_leave: bool,
+    pub banned: bool,
+    pub ugc_no_join: Option<f64>,
+    /// Newest counted disconnect seen in this scan (one-shot events).
+    pub last_disconnect: Option<Disconnect>,
+    /// Epoch of the newest log line folded so far (quiet-log clock).
+    pub last_epoch: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Disconnect {
+    pub epoch: f64,
+    pub code: Option<u32>,
+    pub text: String,
+}
+
+/// A teardown marker within this many elapsed seconds of the new server's
+/// ready marker is the old connection cleaning up after a slow teleport.
+const STALE_TEARDOWN_SECS: f64 = 10.0;
+/// A join that reaches UGCGame without a join line and stays quiet this long
+/// is a failed join (529 / expired session) rather than a slow load.
+const STUCK_JOIN_QUIET_SECS: f64 = 20.0;
+const STUCK_JOIN_PAST_UGC_SECS: f64 = 15.0;
+
+fn lower(line: &str) -> String {
+    line.to_ascii_lowercase()
+}
+
+/// Text after the `[FLog::Tag]` bracket, or the whole line without one.
+fn message_of(payload: &str) -> &str {
+    if let Some(open) = payload.find("Log::") {
+        if let Some(close) = payload[open..].find("] ") {
+            return &payload[open + close + 2..];
+        }
+    }
+    payload
+}
+
+fn number_after(text: &str, keys: &[&str]) -> Option<u32> {
+    let hay = lower(text);
+    for key in keys {
+        if let Some(pos) = hay.find(key) {
+            let tail = &hay[pos + key.len()..];
+            let digits: String = tail
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn quoted<'a>(text: &'a str) -> Option<&'a str> {
+    let start = text.find('\'')? + 1;
+    let end = text[start..].find('\'')? + start;
+    Some(&text[start..end])
+}
+
+fn place_after(text: &str) -> Option<String> {
+    let pos = text.find(" place ")?;
+    let digits: String = text[pos + " place ".len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+/// Parse one Roblox logcat payload (the CSV after the `Roblox :` tag).
+pub fn parse_line(epoch: f64, payload: &str) -> Option<LogEvent> {
+    let mut parts = payload.splitn(3, ',');
+    let _iso = parts.next()?;
+    let elapsed: f64 = parts.next()?.trim().parse().ok()?;
+    let rest = parts.next().unwrap_or("");
+    let text = message_of(rest);
+    let low = lower(text);
+
+    let code_keys: [&str; 2] = ["disconnect with reason", "error code"];
+    let explicit = [
+        "lost connection",
+        "connection lost",
+        "disconnected from",
+        "kicked",
+        "disconnection notification",
+    ];
+    let has_explicit = explicit.iter().any(|p| low.contains(p));
+    let has_code = code_keys.iter().any(|k| low.contains(k));
+
+    let kind = if low.contains("banned") && (has_explicit || has_code) {
+        EventKind::Ban
+    } else if low.contains("! joining game") {
+        EventKind::Join {
+            session: quoted(text).unwrap_or("").to_string(),
+            place: place_after(text).unwrap_or_else(|| "0".into()),
+        }
+    } else if let Some(pos) = text.find("setStage: (stage:") {
+        let tail = &text[pos + "setStage: (stage:".len()..];
+        let stage = tail.split(')').next().unwrap_or("").to_string();
+        if stage == "UGCGame" {
+            EventKind::Ready
+        } else {
+            EventKind::Stage(stage)
+        }
+    } else if low.contains("server robloxgithash") {
+        EventKind::Ready
+    } else if low.contains("doteleport")
+        || low.contains("finishteleportwithjoinscriptpayload")
+        || low.contains("teleported.")
+        || low.contains("teleporting to")
+        || low.contains("teleportplaceid")
+    {
+        EventKind::Teleport
+    } else if low.contains("raiseteleportinitfailedevent")
+        || low.contains("teleport failed")
+        || low.contains("teleport init failed")
+    {
+        EventKind::TeleportFail
+    } else if low.contains("client:disconnect")
+        || low.contains("destroying megareplicator")
+        || low.contains("time to disconnect replication data")
+    {
+        EventKind::Teardown
+    } else if low.contains("detected application backgrounding")
+        || low.contains("nativeappbridgev2leavegame")
+        || low.contains("endgameinbackground")
+    {
+        EventKind::Background
+    } else if has_explicit || has_code {
+        let code = number_after(text, &code_keys);
+        let counted = has_explicit
+            || code
+                .map(|c| matches!(classify_code(c), CodeClass::Kick | CodeClass::JoinError))
+                .unwrap_or(false);
+        if !counted {
+            return None;
+        }
+        EventKind::Disconnect {
+            code,
+            text: text.chars().take(80).collect(),
+        }
+    } else {
+        return None;
+    };
+    Some(LogEvent {
+        epoch,
+        elapsed,
+        kind,
+    })
+}
+
+fn is_stuck_join(view: &SessionView, now_epoch: f64) -> bool {
+    if view.join_epoch > 0.0 {
+        return false;
+    }
+    let Some(ugc) = view.ugc_no_join else {
+        return false;
+    };
+    let quiet = now_epoch - view.last_epoch;
+    let last_elapsed = view.join_elapsed.unwrap_or(ugc);
+    quiet >= STUCK_JOIN_QUIET_SECS || last_elapsed - ugc >= STUCK_JOIN_PAST_UGC_SECS
+}
+
+/// Walk events in log order and resolve the client's state.
+pub fn fold(events: &[LogEvent], now_epoch: f64) -> SessionView {
+    fold_from(SessionView::default(), events, now_epoch)
+}
+
+/// Fold the new events of one poll onto the session state from the last poll.
+pub fn fold_from(
+    mut view: SessionView,
+    events: &[LogEvent],
+    now_epoch: f64,
+) -> SessionView {
+    for ev in events {
+        view.last_epoch = ev.epoch;
+        let text = match &ev.kind {
+            EventKind::Disconnect { text, .. } => text.clone(),
+            _ => String::new(),
+        };
+        match &ev.kind {
+            EventKind::Join { session, place } => {
+                view.session = session.clone();
+                view.place = place.clone();
+                view.join_epoch = ev.epoch;
+                view.join_elapsed = Some(ev.elapsed);
+                view.ready_elapsed = None;
+                view.bg_leave = false;
+                if view.teleporting {
+                    view.join_pending = true;
+                    view.state = LogState::Teleporting;
+                } else {
+                    view.state = LogState::InGame;
+                }
+            }
+            EventKind::Ready => {
+                if view.join_epoch == 0.0 && view.ugc_no_join.is_none() {
+                    view.ugc_no_join = Some(ev.elapsed);
+                }
+                view.bg_leave = false;
+                if view.join_elapsed.is_some() {
+                    view.ready_epoch = ev.epoch;
+                    view.ready_elapsed = Some(ev.elapsed);
+                }
+                if view.teleporting {
+                    if view.join_pending {
+                        view.teleporting = false;
+                        view.join_pending = false;
+                        view.state = LogState::InGame;
+                    } else {
+                        view.state = LogState::Teleporting;
+                    }
+                } else if view.join_epoch > 0.0 {
+                    view.state = LogState::InGame;
+                }
+            }
+            EventKind::Stage(_) => {
+                if view.teleporting || view.join_pending {
+                    view.state = LogState::Teleporting;
+                } else if view.bg_leave {
+                    view.state = LogState::Backgrounded;
+                } else if view.join_epoch == 0.0 {
+                    view.state = LogState::Starting;
+                } else {
+                    view.state = LogState::Disconnected;
+                }
+            }
+            EventKind::Teleport => {
+                view.teleporting = true;
+                view.join_pending = false;
+                view.join_elapsed = None;
+                view.ready_elapsed = None;
+                view.ready_epoch = 0.0;
+                view.bg_leave = false;
+                view.state = LogState::Teleporting;
+            }
+            EventKind::TeleportFail => {
+                view.teleporting = false;
+                view.join_pending = false;
+                view.state = if view.bg_leave {
+                    LogState::Backgrounded
+                } else {
+                    LogState::Disconnected
+                };
+            }
+            EventKind::Disconnect { code, .. } => {
+                view.teleporting = false;
+                view.join_pending = false;
+                view.last_disconnect = Some(Disconnect {
+                    epoch: ev.epoch,
+                    code: *code,
+                    text,
+                });
+                view.state = if view.bg_leave {
+                    LogState::Backgrounded
+                } else {
+                    LogState::Disconnected
+                };
+            }
+            EventKind::Ban => {
+                view.banned = true;
+                view.teleporting = false;
+                view.join_pending = false;
+                view.state = LogState::Banned;
+            }
+            EventKind::Background => {
+                view.bg_leave = true;
+            }
+            EventKind::Teardown => {
+                let stale = view
+                    .ready_elapsed
+                    .map(|ready| ev.elapsed - ready <= STALE_TEARDOWN_SECS)
+                    .unwrap_or(false);
+                if stale && !view.teleporting {
+                    // Old connection finished cleaning up after a slow teleport.
+                } else if view.teleporting || view.join_pending {
+                    view.state = LogState::Teleporting;
+                } else if view.bg_leave {
+                    view.state = LogState::Backgrounded;
+                } else {
+                    view.state = LogState::Disconnected;
+                }
+            }
+        }
+    }
+    if view.bg_leave && view.state == LogState::Disconnected {
+        view.state = LogState::Backgrounded;
+    }
+    if view.state == LogState::InGame && view.join_epoch == 0.0 {
+        view.state = LogState::Starting;
+    }
+    if view.last_epoch == 0.0 {
+        view.last_epoch = now_epoch;
+    }
+    if view.state == LogState::Starting && is_stuck_join(&view, now_epoch) {
+        view.state = LogState::Disconnected;
+    }
+    view
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(epoch: f64, payload: &str) -> LogEvent {
+        parse_line(epoch, payload).expect("event")
+    }
+
+    // Verbatim payloads from data/logs/free.nokaB__2.749.0.1427_*.log
+    const B_STAGE_NATIVE: &str =
+        "2026-12-21T18:13:34.110Z,9.110000,43296d50,6 [FLog::SingleSurfaceApp] setStage: (stage:Native)";
+    const B_STAGE_UGC: &str =
+        "2026-12-21T18:13:49.627Z,24.627378,43296d50,6 [FLog::SingleSurfaceApp] setStage: (stage:UGCGame)";
+    const B_JOIN: &str =
+        "2026-12-21T18:13:50.941Z,25.941515,43296d50,6 [FLog::Output] ! Joining game '5bc8cee1-ab27-4c3b-894f-1d69b5110af8' place 8304191830 at 10.47.6.80";
+    const B_GIT_HASH: &str =
+        "2026-12-21T18:14:31.507Z,66.507072,43296d50,6 [FLog::ClientRunInfo] Server RobloxGitHash: a9eee1b1c513425fb8a6740f1bc3a95315a0b55a";
+    const B_DO_TELEPORT: &str =
+        "2026-12-21T18:16:56.854Z,202.522598,43296d50,6,Info [FLog::UgcExperienceController] UgcExperienceController: doTeleport: url https://assetgame.roblox.com";
+    const B_TELEPORTED: &str =
+        "2026-12-21T18:16:59.096Z,204.765411,b3fe6d50,6 [FLog::SessionTransitionFSM] Teleported.";
+    const B_DISCONNECT_OLD: &str =
+        "2026-12-21T18:16:57.734Z,203.402161,43296d50,6,Info [DFLog::NetworkClient] Client:Disconnect";
+    const B_DISCONNECT_NEW: &str =
+        "2026-12-21T18:17:11.068Z,217.068573,43296d50,6,Info [DFLog::NetworkClient] Client:Disconnect";
+    const B_REPLICATOR: &str =
+        "2026-12-21T18:17:11.501Z,217.501755,43091d50,7 [DFLog::MegaReplicatorLogDisconnectCleanUpLog] Destroying MegaReplicator.";
+    const B_NOISE: &str =
+        "2026-12-21T18:13:59.281Z,25.281662,43296d50,6,Warning [FLog::CreatorWarning] Warning: [Roblox][CorePackages.LuauForgeChunks.bundled] HTTP error code:`nil`";
+    const B_ASSET: &str =
+        "2026-12-21T18:14:56.877Z,82.877884,3739d50,6,Error [DFLog::AssetProvider] AssetResolutionWorkflow to get assetid: https://assetdelivery.roblox.com/v1/asset?id=5957972787&serverplaceid=8304191830";
+
+    #[test]
+    fn cold_start_ugc_before_join() {
+        let events = vec![
+            ev(1.0, B_STAGE_NATIVE),
+            ev(2.0, B_STAGE_UGC),
+            ev(3.0, B_JOIN),
+            ev(4.0, B_GIT_HASH),
+        ];
+        let v = fold(&events, 5.0);
+        assert_eq!(v.state, LogState::InGame);
+        assert_eq!(v.place, "8304191830");
+        assert_eq!(v.session, "5bc8cee1-ab27-4c3b-894f-1d69b5110af8");
+        assert_eq!(v.join_epoch, 3.0);
+        assert_eq!(v.ready_epoch, 4.0);
+    }
+
+    #[test]
+    fn cold_start_join_before_ugc() {
+        // nokaA 2026-12-21 18:37:53 session: join line arrives before UGCGame.
+        let events = vec![
+            ev(1.0, B_JOIN),
+            ev(2.0, B_STAGE_UGC),
+            ev(3.0, B_GIT_HASH),
+        ];
+        let v = fold(&events, 4.0);
+        assert_eq!(v.state, LogState::InGame);
+        assert_eq!(v.place, "8304191830");
+        assert_eq!(v.ready_epoch, 3.0);
+    }
+
+    #[test]
+    fn teleport_teardown_before_ready_stays_teleporting() {
+        let events = vec![
+            ev(1.0, B_JOIN),
+            ev(2.0, B_GIT_HASH),
+            ev(10.0, B_DO_TELEPORT),
+            ev(11.0, B_DISCONNECT_OLD),
+            ev(12.0, B_TELEPORTED),
+            ev(13.0, B_JOIN),
+            ev(14.0, B_DISCONNECT_NEW),
+            ev(15.0, B_REPLICATOR),
+            ev(20.0, B_GIT_HASH),
+        ];
+        let v = fold(&events, 21.0);
+        assert_eq!(v.state, LogState::InGame);
+        assert!(!v.teleporting);
+        assert_eq!(v.ready_epoch, 20.0);
+    }
+
+    #[test]
+    fn mid_teleport_is_teleporting_not_offline() {
+        let events = vec![
+            ev(1.0, B_JOIN),
+            ev(2.0, B_GIT_HASH),
+            ev(10.0, B_DO_TELEPORT),
+            ev(11.0, B_DISCONNECT_OLD),
+            ev(12.0, B_TELEPORTED),
+            ev(13.0, B_JOIN),
+            ev(14.0, B_DISCONNECT_NEW),
+        ];
+        let v = fold(&events, 15.0);
+        assert_eq!(v.state, LogState::Teleporting);
+    }
+
+    #[test]
+    fn slow_teleport_ready_57s_after_join() {
+        let mut events = vec![
+            ev(1.0, B_JOIN),
+            ev(2.0, B_GIT_HASH),
+            ev(10.0, B_DO_TELEPORT),
+            ev(13.0, B_TELEPORTED),
+            ev(14.0, B_JOIN),
+            ev(16.0, B_DISCONNECT_NEW),
+            ev(17.0, B_REPLICATOR),
+        ];
+        // Ready arrives 57 s after the join; still fine before a timeout.
+        events.push(ev(85.0, B_GIT_HASH));
+        let v = fold(&events, 86.0);
+        assert_eq!(v.state, LogState::InGame);
+        assert_eq!(v.place, "8304191830");
+    }
+
+    fn line(elapsed: f64, tag: &str, msg: &str) -> String {
+        format!("2026-12-21T18:00:00.000Z,{elapsed:.3},t,6 [FLog::{tag}] {msg}")
+    }
+
+    #[test]
+    fn stale_teardown_after_ready_is_ignored() {
+        let events = vec![
+            ev(1.0, &line(1.0, "Output", "! Joining game 'a' place 1 at 1.1.1.1")),
+            ev(2.0, &line(2.0, "ClientRunInfo", "Server RobloxGitHash: x")),
+            ev(10.0, &line(10.0, "UgcExperienceController", "UgcExperienceController: doTeleport: url x")),
+            ev(11.0, &line(11.0, "SessionTransitionFSM", "Teleported.")),
+            ev(12.0, &line(12.0, "Output", "! Joining game 'b' place 2 at 1.1.1.1")),
+            ev(20.0, &line(20.0, "ClientRunInfo", "Server RobloxGitHash: y")),
+            ev(23.0, &line(23.0, "NetworkClient", "Client:Disconnect")),
+            ev(24.0, &line(24.0, "MegaReplicatorLogDisconnectCleanUpLog", "Destroying MegaReplicator.")),
+        ];
+        let v = fold(&events, 25.0);
+        assert_eq!(v.state, LogState::InGame);
+    }
+
+    #[test]
+    fn late_teardown_counts_as_disconnect() {
+        let events = vec![
+            ev(1.0, B_JOIN),
+            ev(2.0, B_GIT_HASH),
+            ev(30.0, B_DISCONNECT_NEW),
+        ];
+        let v = fold(&events, 31.0);
+        assert_eq!(v.state, LogState::Disconnected);
+    }
+
+    #[test]
+    fn noise_lines_produce_no_event() {
+        assert!(parse_line(1.0, B_NOISE).is_none());
+        assert!(parse_line(1.0, B_ASSET).is_none());
+    }
+
+    #[test]
+    fn code_classes_match_looni_rules() {
+        assert_eq!(classify_code(0), CodeClass::Clean);
+        assert_eq!(classify_code(267), CodeClass::Kick);
+        assert_eq!(classify_code(277), CodeClass::Kick);
+        assert_eq!(classify_code(404), CodeClass::Transport);
+        assert_eq!(classify_code(503), CodeClass::Server);
+        assert_eq!(classify_code(529), CodeClass::JoinError);
+    }
+
+    #[test]
+    fn http_error_codes_are_ignored_but_kicks_count() {
+        assert!(parse_line(
+            1.0,
+            "2026-12-21T18:00:00.000Z,1.0,t,6 [FLog::Output] HTTP request failed, Error Code: 404"
+        )
+        .is_none());
+        assert!(parse_line(
+            1.0,
+            "2026-12-21T18:00:00.000Z,1.0,t,6 [FLog::Output] HTTP request failed, Error Code: 503"
+        )
+        .is_none());
+        let kick = parse_line(
+            1.0,
+            "2026-12-21T18:00:00.000Z,1.0,t,6 [FLog::Output] Sending disconnect with reason: 277",
+        );
+        assert!(matches!(
+            kick.map(|e| e.kind),
+            Some(EventKind::Disconnect { code: Some(277), .. })
+        ));
+        let join_err = parse_line(
+            1.0,
+            "2026-12-21T18:00:00.000Z,1.0,t,6 [FLog::Output] Sending disconnect with reason: 0",
+        );
+        assert!(join_err.is_none());
+        let err529 = parse_line(
+            1.0,
+            "2026-12-21T18:00:00.000Z,1.0,t,6 [FLog::Output] Error Code: 529",
+        );
+        assert!(matches!(
+            err529.map(|e| e.kind),
+            Some(EventKind::Disconnect { code: Some(529), .. })
+        ));
+        let kicked = parse_line(
+            1.0,
+            "2026-12-21T18:00:00.000Z,1.0,t,6 [FLog::Output] You were kicked from this experience: AFK (Error Code: 267)",
+        );
+        assert!(matches!(
+            kicked.map(|e| e.kind),
+            Some(EventKind::Disconnect { code: Some(267), .. })
+        ));
+    }
+
+    #[test]
+    fn banned_line_is_terminal() {
+        let events = vec![
+            ev(1.0, B_JOIN),
+            ev(2.0, B_GIT_HASH),
+            ev(
+                3.0,
+                "2026-12-21T18:00:00.000Z,3.0,t,6 [FLog::Output] You have been permanently banned from this experience (Error Code: 267)",
+            ),
+        ];
+        let v = fold(&events, 4.0);
+        assert_eq!(v.state, LogState::Banned);
+        assert!(v.banned);
+    }
+
+    #[test]
+    fn teleport_failure_ends_handshake() {
+        let events = vec![
+            ev(1.0, B_JOIN),
+            ev(2.0, B_GIT_HASH),
+            ev(10.0, B_DO_TELEPORT),
+            ev(11.0, B_TELEPORTED),
+            ev(
+                12.0,
+                "2026-12-21T18:00:00.000Z,12.0,t,6 [FLog::Output] raiseTeleportInitFailedEvent",
+            ),
+        ];
+        let v = fold(&events, 13.0);
+        assert_eq!(v.state, LogState::Disconnected);
+        assert!(!v.teleporting);
+    }
+
+    #[test]
+    fn backgrounding_markers_are_not_a_drop() {
+        let events = vec![
+            ev(1.0, B_JOIN),
+            ev(2.0, B_GIT_HASH),
+            ev(
+                3.0,
+                "2026-12-21T18:00:00.000Z,3.0,t,6 [FLog::Output] Detected application backgrounding",
+            ),
+            ev(4.0, B_STAGE_NATIVE),
+        ];
+        let v = fold(&events, 5.0);
+        assert_eq!(v.state, LogState::Backgrounded);
+    }
+
+    #[test]
+    fn stuck_join_error_goes_disconnected_when_quiet() {
+        let events = vec![ev(1.0, B_STAGE_UGC)];
+        assert_eq!(fold(&events, 5.0).state, LogState::Starting);
+        assert_eq!(fold(&events, 25.0).state, LogState::Disconnected);
+    }
+}

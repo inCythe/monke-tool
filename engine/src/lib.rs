@@ -16,8 +16,8 @@ pub mod engine;
 pub mod icons;
 #[cfg(target_os = "android")]
 pub mod jni_bridge;
+pub mod logscan;
 pub mod model;
-pub mod notify;
 pub mod apis;
 pub mod state;
 pub mod theme;
@@ -35,7 +35,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     android_logger::init_once(
         android_logger::Config::default().with_max_level(log::LevelFilter::Info),
     );
-    notify::init(&app);
+    device::wake_lock::init(&app);
     let options = eframe::NativeOptions {
         android_app: Some(app),
         ..viewport_options()
@@ -177,7 +177,6 @@ impl App {
     fn start_monitoring(&mut self) {
         if self.cfg.accounts.is_empty() {
             state::log(&self.shared, Level::Warn, "add an account first");
-            notify::notify("Monke Tool", "Add an account before starting");
             return;
         }
         // Without root nothing the engine does can work, so say so instead of
@@ -189,7 +188,6 @@ impl App {
                 Level::Error,
                 format!("{info} — root is required to start monitoring"),
             );
-            notify::notify("Monke Tool", "Root access is required to monitor clients");
             return;
         }
         // A place id is what the deep link launches into; without one every
@@ -205,7 +203,6 @@ impl App {
                 Level::Error,
                 "no place id set — add one in Settings (Game → Place ID) before starting",
             );
-            notify::notify("Monke Tool", "Set a Place ID in Settings before starting");
             return;
         }
         {
@@ -221,12 +218,8 @@ impl App {
             s.started = Instant::now();
             s.running = true;
         }
-        notify::notify(
-            "Monke Tool",
-            &format!("Monitoring {} account(s)", self.cfg.accounts.len()),
-        );
         // Keep the CPU alive while monitoring, even with Roblox in front.
-        notify::hold_wake_lock(true);
+        device::wake_lock::hold(true);
         // And keep the process out of Doze so the engine is never frozen.
         device::ensure_unrestricted();
         self.engine = Some(engine::Engine::start(self.cfg.clone(), self.shared.clone()));
@@ -247,9 +240,8 @@ impl App {
                 rt.detail = "stopped".into();
             }
         }
-        notify::hold_wake_lock(false);
+        device::wake_lock::hold(false);
         state::log(&self.shared, Level::Info, "monitoring stopped");
-        notify::notify("Monke Tool", "Monitoring stopped");
     }
 
     /// One telemetry sample at startup so the dashboard is populated before Start.
