@@ -13,6 +13,16 @@ import android.os.IBinder
 class MonkeService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_ORIENTATION) {
+            val orientation = intent.getIntExtra(EXTRA_ORIENTATION, -1)
+            if (orientation < 0) {
+                OrientationOverlay.hide(this)
+                stopSelf()
+            } else {
+                OrientationOverlay.show(this, orientation)
+            }
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_STOP) {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putBoolean(KEY_WANT_RUNNING, false).apply()
@@ -47,6 +57,7 @@ class MonkeService : Service() {
         // Never stop the engine here: Android can tear a service down on its
         // own while monitoring should keep running. Stopping is explicit via
         // ACTION_STOP.
+        OrientationOverlay.hide(this)
         super.onDestroy()
     }
 
@@ -56,6 +67,16 @@ class MonkeService : Service() {
         const val PREFS = "monke_prefs"
         const val KEY_WANT_RUNNING = "want_running"
         const val ACTION_STOP = "com.monke.tool.STOP"
+        const val ACTION_ORIENTATION = "com.monke.tool.ORIENTATION"
+        const val EXTRA_ORIENTATION = "orientation"
+
+        fun setOrientation(ctx: Context, orientation: Int) {
+            ctx.startService(
+                Intent(ctx, MonkeService::class.java)
+                    .setAction(ACTION_ORIENTATION)
+                    .putExtra(EXTRA_ORIENTATION, orientation),
+            )
+        }
 
         fun start(ctx: Context) {
             ctx.startService(Intent(ctx, MonkeService::class.java))

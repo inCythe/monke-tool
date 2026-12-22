@@ -103,6 +103,12 @@ private val METRIC = 28.sp
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent?.action == "com.monke.tool.TEST_ORIENTATION") {
+            val on = intent.getBooleanExtra("landscape", true)
+            MonkeService.setOrientation(this, if (on) OrientationOverlay.LANDSCAPE else -1)
+            finish()
+            return
+        }
         Native.load()
         // Auto-apply the configured resolution + landscape rotation when the
         // app opens (default 720x1080, sw 540dp -> 213 dpi).
