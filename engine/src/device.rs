@@ -1304,13 +1304,13 @@ fn display_keeper_script(width: i32, height: i32, smallest_width_dp: i32) -> Str
         0
     };
     let mut body = format!(
-        "#!/system/bin/sh\necho $$ > /data/local/tmp/monke_display_keep.pid\nW={base_w}; H={base_h}; D={density}\nwhile true; do\n  S=$(wm size 2>/dev/null | grep -a 'Override size' | tail -1)\n  [ \"$S\" = \"Override size: ${{W}}x${{H}}\" ] || wm size ${{W}}x${{H}} >/dev/null 2>&1\n"
+        "#!/system/bin/sh\necho $$ > /data/local/tmp/monke_display_keep.pid\nW={base_w}; H={base_h}; D={density}\nwm set-fix-to-user-rotation enabled >/dev/null 2>&1\nwhile true; do\n  S=$(wm size 2>/dev/null | grep -a 'Override size' | tail -1)\n  [ \"$S\" = \"Override size: ${{W}}x${{H}}\" ] || wm size ${{W}}x${{H}} >/dev/null 2>&1\n"
     );
     if density > 0 {
         body.push_str("  DN=$(wm density 2>/dev/null | grep -a 'Override density' | tail -1)\n  [ \"$DN\" = \"Override density: $D\" ] || wm density $D >/dev/null 2>&1\n");
     }
     body.push_str(
-        "  R=$(settings get system user_rotation 2>/dev/null | tr -d ' \\r\\n')\n  A=$(settings get system accelerometer_rotation 2>/dev/null | tr -d ' \\r\\n')\n  if [ \"$R\" != \"1\" ] || [ \"$A\" != \"0\" ]; then\n    settings put system accelerometer_rotation 0 >/dev/null 2>&1\n    settings put system user_rotation 1 >/dev/null 2>&1\n    wm set-user-rotation lock 1 >/dev/null 2>&1\n  fi\n  sleep 3\ndone\n",
+        "  R=$(settings get system user_rotation 2>/dev/null | tr -d ' \\r\\n')\n  A=$(settings get system accelerometer_rotation 2>/dev/null | tr -d ' \\r\\n')\n  O=$(dumpsys display 2>/dev/null | grep -m1 'mCurrentOrientation=' | tail -1)\n  if [ \"$R\" != \"1\" ] || [ \"$A\" != \"0\" ] || [ \"$O\" != \"mCurrentOrientation=1\" ]; then\n    settings put system accelerometer_rotation 0 >/dev/null 2>&1\n    settings put system user_rotation 1 >/dev/null 2>&1\n    wm set-fix-to-user-rotation enabled >/dev/null 2>&1\n    wm set-user-rotation lock 1 >/dev/null 2>&1\n  fi\n  sleep 2\ndone\n",
     );
     body
 }

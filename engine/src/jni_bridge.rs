@@ -379,6 +379,7 @@ fn apply_display_now(width: i32, height: i32, smallest_width_dp: i32) -> Result<
         format!("wm size {base_w}x{base_h}"),
         "settings put system accelerometer_rotation 0".to_string(),
         "settings put system user_rotation 1".to_string(),
+        "wm set-fix-to-user-rotation enabled".to_string(),
         "wm set-user-rotation lock 1".to_string(),
     ];
     let mut note = String::new();
@@ -530,9 +531,8 @@ pub extern "system" fn Java_com_monke_tool_Native_ensureDisplay<'l>(
         if !display_matches(w, h, d) {
             let _ = apply_display_now(w, h, d);
         }
-        if !crate::device::display_keeper_running() {
-            let _ = crate::device::start_display_keeper(w, h, d);
-        }
+        // Always (re)start the keeper so an updated script replaces an old one.
+        let _ = crate::device::start_display_keeper(w, h, d);
     }
     jstring_out(&mut env, "")
 }
@@ -596,7 +596,7 @@ pub extern "system" fn Java_com_monke_tool_Native_resetDisplay<'l>(
 ) -> jstring {
     init_logging();
     let _ = crate::device::stop_display_keeper();
-    let script = "wm size reset; wm density reset; wm set-user-rotation free";
+    let script = "wm size reset; wm density reset; wm set-fix-to-user-rotation disabled; wm set-user-rotation free";
     match crate::device::run_on_this_device(script) {
         Ok(_) => {
             let rt = runtime();
