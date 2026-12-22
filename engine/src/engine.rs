@@ -619,19 +619,27 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>) {
     let _ = crate::device::run_script(&cfg, &cfg.pad_code, "rm -f /data/local/tmp/monke_lc_*");
 
     // Put the heartbeat script where the executor will run it, on every
-    // autoexec folder this phone has (names differ per executor).
+    // autoexec folder this phone has (names differ per executor). Runs in the
+    // background so launching clients does not wait on the folder scan.
     {
-        let pad = cfg.pad_code.clone();
-        let n = crate::device::install_heartbeat_script(&cfg, &pad);
-        if n > 0 {
-            log(
-                &shared,
-                Level::Ok,
-                format!("executor heartbeat installed in {n} autoexec folder(s)"),
-            );
-        } else {
-            log(&shared, Level::Warn, "no autoexec folder found - executor check disabled");
-        }
+        let cfg_h = cfg.clone();
+        let shared_h = shared.clone();
+        thread::spawn(move || {
+            let n = crate::device::install_heartbeat_script(&cfg_h, &cfg_h.pad_code);
+            if n > 0 {
+                log(
+                    &shared_h,
+                    Level::Ok,
+                    format!("executor heartbeat installed in {n} autoexec folder(s)"),
+                );
+            } else {
+                log(
+                    &shared_h,
+                    Level::Warn,
+                    "no autoexec folder found - executor check disabled",
+                );
+            }
+        });
     }
 
     // Fire every client now; nothing waits for a slow account.

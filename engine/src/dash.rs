@@ -271,22 +271,30 @@ pub fn settings_page(ui: &mut egui::Ui, cfg: &mut Config) -> bool {
     ui.spacing_mut().item_spacing = vec2(GAP, 10.0);
     page_title(ui, "Settings", "Changes save automatically");
 
-    section(ui, "Game", "where accounts rejoin, and where alerts go");
+    section(ui, "Game", "where accounts rejoin");
     ui.columns(2, |c| {
         tile(&mut c[0], "Default place ID", "Used when an account has none of its own", |ui| {
             dirty |= text_field(ui, &mut cfg.default_server, "e.g. 1234567890");
         });
-        tile(&mut c[1], "Discord webhook", "Leave empty to turn alerts off", |ui| {
-            dirty |= text_field(ui, &mut cfg.webhook_url, "https://discord.com/api/webhooks/…");
+        tile(&mut c[1], "Clean start", "Close every Roblox client before first launch", |ui| {
+            dirty |= toggle(ui, &mut cfg.kill_all_before_launch);
         });
     });
+    ui.add_space(GAP);
+    let mut kill_after = cfg.kill_all_after_min;
+    ui.columns(2, |c| {
+        tile(&mut c[0], "Full restart every", "Kill and relaunch all clients (0 = off)", |ui| {
+            dirty |= stepper(ui, &mut kill_after, 0, 1440, 10, " min");
+        });
+    });
+    cfg.kill_all_after_min = kill_after;
 
     section(ui, "Monitoring", "polling, recovery and the executor check");
     let mut fails = cfg.max_failures as u64;
     let mut poll = cfg.poll_secs;
     let mut grace = cfg.teleport_grace_s;
     ui.columns(3, |c| {
-        tile(&mut c[0], "Poll every", "How often client state is read", |ui| {
+        tile(&mut c[0], "Poll every", "Idle check interval (logcat wakes it instantly)", |ui| {
             dirty |= stepper(ui, &mut poll, 1, 60, 1, " s");
         });
         tile(&mut c[1], "Teleport grace", "Max time a teleport may stay in flight", |ui| {
@@ -301,7 +309,7 @@ pub fn settings_page(ui: &mut egui::Ui, cfg: &mut Config) -> bool {
     let mut wait = cfg.launch_wait_s as u64;
     let mut gap = cfg.launch_gap_s as u64;
     ui.columns(3, |c| {
-        tile(&mut c[0], "Executor wait", "Heartbeat window after each join", |ui| {
+        tile(&mut c[0], "Executor wait", "Heartbeat window after each loaded join", |ui| {
             dirty |= stepper(ui, &mut exec_wait, 10, 300, 5, " s");
         });
         tile(&mut c[1], "Wait for pid", "Launch wait per client", |ui| {
@@ -319,8 +327,21 @@ pub fn settings_page(ui: &mut egui::Ui, cfg: &mut Config) -> bool {
         tile(&mut c[1], "Launch timeout", "How long a client may take to join", |ui| {
             dirty |= stepper(ui, &mut cfg.launch_timeout, 30, 600, 10, " s");
         });
-        tile(&mut c[2], "Clean start", "Close every Roblox client before first launch", |ui| {
-            dirty |= toggle(ui, &mut cfg.kill_all_before_launch);
+        tile(&mut c[2], "Low memory limit", "Restart under this free-memory percent (0 = off)", |ui| {
+            let mut low = cfg.low_mem_pct as u64;
+            if stepper(ui, &mut low, 0, 50, 1, " %") {
+                cfg.low_mem_pct = low as u32;
+                dirty = true;
+            }
+        });
+    });
+    ui.add_space(GAP);
+    ui.columns(3, |c| {
+        tile(&mut c[0], "Focus guard", "Bring a backgrounded client back to the front", |ui| {
+            dirty |= toggle(ui, &mut cfg.focus_guard);
+        });
+        tile(&mut c[1], "Ban detection", "Stop restarting an account after an experience ban", |ui| {
+            dirty |= toggle(ui, &mut cfg.check_ban);
         });
     });
     cfg.max_failures = fails as u32;
@@ -329,6 +350,45 @@ pub fn settings_page(ui: &mut egui::Ui, cfg: &mut Config) -> bool {
     cfg.exec_wait_s = exec_wait;
     cfg.launch_wait_s = wait as u32;
     cfg.launch_gap_s = gap as u32;
+
+    ui.add_space(GAP);
+    section(ui, "Webhook", "Discord status message and event alerts");
+    tile(ui, "Webhook URL", "Leave empty to turn every webhook off", |ui| {
+        dirty |= text_field(ui, &mut cfg.webhook_url, "https://discord.com/api/webhooks/...");
+    });
+    ui.add_space(GAP);
+    let mut interval = cfg.webhook_interval_s;
+    tile(ui, "Status interval", "How often the live status message is edited (0 = events only)", |ui| {
+        dirty |= stepper(ui, &mut interval, 0, 3600, 30, " s");
+    });
+    tile(ui, "Ping user ID", "Discord user id mentioned on a ban (empty = no ping)", |ui| {
+        dirty |= text_field(ui, &mut cfg.webhook_ping, "e.g. 123456789012345678");
+    });
+    cfg.webhook_interval_s = interval;
+    ui.add_space(GAP);
+    ui.columns(3, |c| {
+        tile(&mut c[0], "Accounts table", "Colored accounts block in the embed", |ui| {
+            dirty |= toggle(ui, &mut cfg.webhook_accounts);
+        });
+        tile(&mut c[1], "Cookies in account file", "Include cookie lines in accounts.txt", |ui| {
+            dirty |= toggle(ui, &mut cfg.webhook_cookies);
+        });
+        tile(&mut c[2], "Accounts file on change", "Send accounts.txt when an account/cookie changes", |ui| {
+            dirty |= toggle(ui, &mut cfg.webhook_accounts_file);
+        });
+    });
+    ui.add_space(GAP);
+    ui.columns(3, |c| {
+        tile(&mut c[0], "Device block", "CPU, RAM, Swap, Disk, Temp and uptime", |ui| {
+            dirty |= toggle(ui, &mut cfg.webhook_device);
+        });
+        tile(&mut c[1], "Event alerts", "Full status message on rejoin and ban", |ui| {
+            dirty |= toggle(ui, &mut cfg.webhook_events);
+        });
+        tile(&mut c[2], "Screenshot", "Attach screen.png to webhook messages", |ui| {
+            dirty |= toggle(ui, &mut cfg.webhook_screenshot);
+        });
+    });
 
     ui.add_space(GAP);
     let path = format!("Config file: {}", Config::config_path().display());

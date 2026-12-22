@@ -45,7 +45,7 @@ impl Page {
             Page::Dashboard => "Live fleet health, per device and per account",
             Page::Accounts => "Accounts are grouped by the phone they run on",
             Page::Devices => "Where shell commands run",
-            Page::Settings => "Intervals, place and notifications",
+            Page::Settings => "Intervals, place and webhook",
             Page::Logs => "Everything the engine has done this session",
         }
     }

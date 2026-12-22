@@ -195,6 +195,9 @@ private fun App() {
     var navCollapsed by remember { mutableStateOf(false) }
     var timerBases by remember { mutableStateOf<Map<String, TimerBase>>(emptyMap()) }
     var uiNow by remember { mutableStateOf(android.os.SystemClock.elapsedRealtime()) }
+    // Instant Start/Stop feedback: the button flips immediately while the
+    // engine thread starts or stops in the background.
+    var optimisticRunning by remember { mutableStateOf<Pair<Boolean, Long>?>(null) }
 
     // Local 250 ms ticker: recomposes the rows so countdowns run live between
     // engine polls (the engine still drives the authoritative value).
@@ -275,20 +278,26 @@ private fun App() {
         }
     }
 
+    val optAge = optimisticRunning?.let { android.os.SystemClock.elapsedRealtime() - it.second }
+    val runningUi = if (optimisticRunning != null && optAge != null && optAge < 5000) {
+        optimisticRunning!!.first
+    } else {
+        st.running
+    }
+    val stUi = if (runningUi != st.running) {
+        st.copy(running = runningUi, uptimeSecs = if (runningUi) 0 else st.uptimeSecs)
+    } else {
+        st
+    }
     Surface(color = Ground, modifier = Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxSize()) {
-            Sidebar(tab, st.running, st.uptimeSecs, navCollapsed, { navCollapsed = it }) { tab = it }
+            Sidebar(tab, stUi.running, stUi.uptimeSecs, navCollapsed, { navCollapsed = it }) { tab = it }
             Box(Modifier.fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 18.dp, bottom = 20.dp)) {
                 when (tab) {
-                    Tab.Home -> Dashboard(st, accs, liveTel, execCheck, timerBases, uiNow) {
-                        if (st.running) MonkeService.stop(ctx) else {
-                            if (android.os.Build.VERSION.SDK_INT >= 33) {
-                                (ctx as? android.app.Activity)?.requestPermissions(
-                                    arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1
-                                )
-                            }
-                            MonkeService.start(ctx)
-                        }
+                    Tab.Home -> Dashboard(stUi, accs, liveTel, execCheck, timerBases, uiNow) {
+                        val target = !stUi.running
+                        optimisticRunning = target to android.os.SystemClock.elapsedRealtime()
+                        if (target) MonkeService.start(ctx) else MonkeService.stop(ctx)
                         st = readStat()
                     }
                     Tab.Accounts -> AccountsPage(accs, execCheck, timerBases, uiNow) { accs = readAccounts(); st = readStat() }
@@ -618,7 +627,18 @@ private fun SettingsPage() {
     var execWait by remember { mutableStateOf("180") }
     var execCheck by remember { mutableStateOf(true) }
     var failures by remember { mutableStateOf("5") }
+    var lowMem by remember { mutableStateOf("8") }
+    var focusGuard by remember { mutableStateOf(true) }
+    var checkBan by remember { mutableStateOf(true) }
     var webhook by remember { mutableStateOf("") }
+    var webhookInterval by remember { mutableStateOf("300") }
+    var webhookPing by remember { mutableStateOf("") }
+    var whAccounts by remember { mutableStateOf(true) }
+    var whCookies by remember { mutableStateOf(true) }
+    var whAccountsFile by remember { mutableStateOf(true) }
+    var whDevice by remember { mutableStateOf(true) }
+    var whEvents by remember { mutableStateOf(true) }
+    var whScreenshot by remember { mutableStateOf(true) }
     var kills by remember { mutableStateOf(true) }
     var killAfter by remember { mutableStateOf("180") }
     var scrW by remember { mutableStateOf("900") }
@@ -638,7 +658,18 @@ private fun SettingsPage() {
             execWait = o.optInt("exec_wait_s", 180).toString()
             execCheck = o.optBoolean("exec_check", true)
             failures = o.optInt("max_failures", 5).toString()
+            lowMem = o.optInt("low_mem_pct", 8).toString()
+            focusGuard = o.optBoolean("focus_guard", true)
+            checkBan = o.optBoolean("check_ban", true)
             webhook = o.optString("webhook_url", "")
+            webhookInterval = o.optInt("webhook_interval_s", 300).toString()
+            webhookPing = o.optString("webhook_ping", "")
+            whAccounts = o.optBoolean("webhook_accounts", true)
+            whCookies = o.optBoolean("webhook_cookies", true)
+            whAccountsFile = o.optBoolean("webhook_accounts_file", true)
+            whDevice = o.optBoolean("webhook_device", true)
+            whEvents = o.optBoolean("webhook_events", true)
+            whScreenshot = o.optBoolean("webhook_screenshot", true)
             kills = o.optBoolean("kill_all_before_launch", true)
             killAfter = o.optInt("kill_all_after_min", 180).toString()
             scrW = o.optInt("screen_width", 900).toString()
@@ -661,7 +692,18 @@ private fun SettingsPage() {
         o.put("exec_wait_s", execWait.trim().toLongOrNull() ?: 180L)
         o.put("exec_check", execCheck)
         o.put("max_failures", failures.trim().toIntOrNull() ?: 5)
+        o.put("low_mem_pct", lowMem.trim().toIntOrNull() ?: 8)
+        o.put("focus_guard", focusGuard)
+        o.put("check_ban", checkBan)
         o.put("webhook_url", webhook.trim())
+        o.put("webhook_interval_s", webhookInterval.trim().toLongOrNull() ?: 300L)
+        o.put("webhook_ping", webhookPing.trim())
+        o.put("webhook_accounts", whAccounts)
+        o.put("webhook_cookies", whCookies)
+        o.put("webhook_accounts_file", whAccountsFile)
+        o.put("webhook_device", whDevice)
+        o.put("webhook_events", whEvents)
+        o.put("webhook_screenshot", whScreenshot)
         o.put("kill_all_before_launch", kills)
         o.put("kill_all_after_min", killAfter.trim().toLongOrNull() ?: 180L)
         o.put("screen_width", scrW.trim().toIntOrNull() ?: 0)
@@ -671,7 +713,12 @@ private fun SettingsPage() {
     }
 
     // Every change saves itself; no Save button to forget to press.
-    LaunchedEffect(loaded, place, timeout, wait, inGameDelay, poll, grace, execWait, execCheck, failures, webhook, kills, killAfter, scrW, scrH, scrDpi) {
+    LaunchedEffect(
+        loaded, place, timeout, wait, inGameDelay, poll, grace, execWait, execCheck,
+        failures, lowMem, focusGuard, checkBan, webhook, webhookInterval, webhookPing,
+        whAccounts, whCookies, whAccountsFile, whDevice, whEvents, whScreenshot,
+        kills, killAfter, scrW, scrH, scrDpi,
+    ) {
         if (!loaded) return@LaunchedEffect
         delay(500)
         val err = runCatching { Native.saveConfig(snapshot().toString()) }.getOrElse { it.message ?: "failed" }
@@ -688,20 +735,16 @@ private fun SettingsPage() {
         }
         Spacer(Modifier.height(14.dp))
 
-        Card(Modifier.fillMaxWidth()) {
-            Text("Place", color = Fg, fontSize = SUBTITLE, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(12.dp))
+        SettingsCard("Game", "Where accounts rejoin and how clients are reset") {
             Field("Place ID (default server)", place, "8304191830", number = true) { place = it }
             Spacer(Modifier.height(12.dp))
-            Toggle("Close every client before the first launch", kills) { kills = it }
+            ToggleRow("Close every client before the first launch", "Clean start when monitoring begins", kills) { kills = it }
             Spacer(Modifier.height(12.dp))
-            Field("Kill all clients after (minutes, 0 = off)", killAfter, "180", number = true) { killAfter = it }
+            Field("Full restart every (minutes, 0 = off)", killAfter, "180", number = true) { killAfter = it }
         }
 
         Spacer(Modifier.height(12.dp))
-        Card(Modifier.fillMaxWidth()) {
-            Text("Launch", color = Fg, fontSize = SUBTITLE, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(12.dp))
+        SettingsCard("Launch", "How fast clients are started one after another") {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -713,31 +756,51 @@ private fun SettingsPage() {
         }
 
         Spacer(Modifier.height(12.dp))
-        Card(Modifier.fillMaxWidth()) {
-            Text("Recovery", color = Fg, fontSize = SUBTITLE, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(12.dp))
+        SettingsCard("Monitoring", "State detection, executor check and health restarts") {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Box(Modifier.weight(1f)) { Field("Poll every (s)", poll, "3", number = true) { poll = it } }
                 Box(Modifier.weight(1f)) { Field("Teleport grace (s)", grace, "180", number = true) { grace = it } }
             }
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Box(Modifier.weight(1f)) { Field("Exec heartbeat wait (s)", execWait, "180", number = true) { execWait = it } }
+                Box(Modifier.weight(1f)) { Field("Executor wait (s)", execWait, "180", number = true) { execWait = it } }
+                Box(Modifier.weight(1f)) { Field("Max failures", failures, "5", number = true) { failures = it } }
+                Box(Modifier.weight(1f)) { Field("Low memory (% free)", lowMem, "8", number = true) { lowMem = it } }
             }
             Spacer(Modifier.height(12.dp))
-            Toggle("Require executor heartbeat after every join", execCheck) { execCheck = it }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "On each new join the app waits for the executor to run its autoexec script (a file in the " +
-                    "executor workspace). No heartbeat in time means the client is restarted.",
-                color = Fg3, fontSize = META,
-            )
+            ToggleRow("Require executor heartbeat after every join", "No heartbeat inside the window restarts the client", execCheck) { execCheck = it }
+            Spacer(Modifier.height(10.dp))
+            ToggleRow("Focus guard", "Bring a backgrounded client back to the front", focusGuard) { focusGuard = it }
+            Spacer(Modifier.height(10.dp))
+            ToggleRow("Ban detection", "Stop restarting an account after an experience ban", checkBan) { checkBan = it }
         }
 
         Spacer(Modifier.height(12.dp))
-        Card(Modifier.fillMaxWidth()) {
-            Text("Display", color = Fg, fontSize = SUBTITLE, fontWeight = FontWeight.SemiBold)
+        SettingsCard("Webhook", "Discord status message and event alerts") {
+            Field("Webhook URL", webhook, "https://discord.com/api/webhooks/...") { webhook = it }
             Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(Modifier.weight(1f)) { Field("Status interval (s, 0 = off)", webhookInterval, "300", number = true) { webhookInterval = it } }
+                Box(Modifier.weight(1f)) { Field("Ping user ID (on ban)", webhookPing, "optional") { webhookPing = it } }
+            }
+            Spacer(Modifier.height(14.dp))
+            Text("What to send", color = Fg3, fontSize = MICRO)
+            Spacer(Modifier.height(8.dp))
+            ToggleRow("Accounts table", "Colored accounts block in the embed", whAccounts) { whAccounts = it }
+            Spacer(Modifier.height(8.dp))
+            ToggleRow("Cookies in account file", "Include cookie lines in accounts.txt", whCookies) { whCookies = it }
+            Spacer(Modifier.height(8.dp))
+            ToggleRow("Accounts file on change", "Send accounts.txt when an account or cookie changes", whAccountsFile) { whAccountsFile = it }
+            Spacer(Modifier.height(8.dp))
+            ToggleRow("Device block", "CPU, RAM, Swap, Disk, Temp and uptime", whDevice) { whDevice = it }
+            Spacer(Modifier.height(8.dp))
+            ToggleRow("Event alerts", "Full status message on rejoin and ban", whEvents) { whEvents = it }
+            Spacer(Modifier.height(8.dp))
+            ToggleRow("Screenshot", "Attach screen.png to webhook messages", whScreenshot) { whScreenshot = it }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        SettingsCard("Display", "Applied automatically when the app opens (0 = leave alone)") {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -767,29 +830,6 @@ private fun SettingsPage() {
                     }
                 }
             }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "Applied automatically when the app opens: resolution, landscape rotation and density from the smallest width in dp (default 900x1600, sw 540dp). Use 0 to disable.",
-                color = Fg3, fontSize = META,
-            )
-        }
-
-        Spacer(Modifier.height(12.dp))
-        Card(Modifier.fillMaxWidth()) {
-            Text("Notifications", color = Fg, fontSize = SUBTITLE, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(12.dp))
-            Field("Discord webhook (optional)", webhook, "https://discord.com/api/webhooks/...") { webhook = it }
-        }
-
-        Spacer(Modifier.height(12.dp))
-        Card(Modifier.fillMaxWidth()) {
-            Text("Engine", color = Fg, fontSize = SUBTITLE, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "Clients launch one at a time and rejoin via roblox://placeId=<place>. State is read from " +
-                    "each client's own log (join/disconnect markers); root is required.",
-                color = Fg3, fontSize = META,
-            )
         }
 
         Spacer(Modifier.height(16.dp))
@@ -807,7 +847,18 @@ private fun SettingsPage() {
                     execWait = d.optLong("exec_wait_s", 180L).toString()
                     execCheck = d.optBoolean("exec_check", true)
                     failures = d.optInt("max_failures", 5).toString()
+                    lowMem = d.optInt("low_mem_pct", 8).toString()
+                    focusGuard = d.optBoolean("focus_guard", true)
+                    checkBan = d.optBoolean("check_ban", true)
                     webhook = d.optString("webhook_url", "")
+                    webhookInterval = d.optInt("webhook_interval_s", 300).toString()
+                    webhookPing = d.optString("webhook_ping", "")
+                    whAccounts = d.optBoolean("webhook_accounts", true)
+                    whCookies = d.optBoolean("webhook_cookies", true)
+                    whAccountsFile = d.optBoolean("webhook_accounts_file", true)
+                    whDevice = d.optBoolean("webhook_device", true)
+                    whEvents = d.optBoolean("webhook_events", true)
+                    whScreenshot = d.optBoolean("webhook_screenshot", true)
                     kills = d.optBoolean("kill_all_before_launch", true)
                     killAfter = d.optLong("kill_all_after_min", 180L).toString()
                     scrW = d.optInt("screen_width", 900).toString()
@@ -821,6 +872,41 @@ private fun SettingsPage() {
             }
         }
         Spacer(Modifier.height(20.dp))
+    }
+}
+
+@Composable
+private fun SettingsCard(title: String, subtitle: String, content: @Composable () -> Unit) {
+    Card(Modifier.fillMaxWidth()) {
+        Text(title, color = Fg, fontSize = SUBTITLE, fontWeight = FontWeight.SemiBold)
+        if (subtitle.isNotBlank()) {
+            Spacer(Modifier.height(3.dp))
+            Text(subtitle, color = Fg3, fontSize = META)
+        }
+        Spacer(Modifier.height(14.dp))
+        content()
+    }
+}
+
+@Composable
+private fun ToggleRow(label: String, description: String, on: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable { onChange(!on) },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(label, color = Fg2, fontSize = BODY)
+            Text(description, color = Fg3, fontSize = MICRO)
+        }
+        Spacer(Modifier.width(10.dp))
+        Box(
+            Modifier.width(40.dp).height(22.dp)
+                .background(if (on) Accent else Surface3, RoundedCornerShape(11.dp))
+                .padding(3.dp),
+            contentAlignment = if (on) Alignment.CenterEnd else Alignment.CenterStart,
+        ) {
+            Box(Modifier.size(16.dp).background(if (on) OnAccent else Fg3, CircleShape))
+        }
     }
 }
 
