@@ -8,9 +8,11 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MonkeTool/0.4";
-const GREEN: u32 = 0x2E_CC_71;
-const AMBER: u32 = 0xF5_A6_23;
-const RED: u32 = 0xE7_4C_3C;
+/// The state colours of the app and the dashboard (`Theme.kt`, `style.css`).
+const GREEN: u32 = 0x35_C2_7E;
+const AMBER: u32 = 0xF0_8C_2E;
+const RED: u32 = 0xFF_6B_6B;
+const GREY: u32 = 0x8B_93_A1;
 
 pub fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -61,7 +63,8 @@ pub fn id_from_username(agent: &ureq::Agent, name: &str) -> Result<String, Strin
         .ok_or_else(|| format!("no user named {name}"))
 }
 
-/// ANSI colour of one account state (green / amber / red / grey).
+/// How one account is doing. Shown as a coloured dot: phones do not render the
+/// ANSI colours of code blocks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tone {
     Good,
@@ -71,19 +74,20 @@ pub enum Tone {
 }
 
 impl Tone {
-    fn code(self) -> &'static str {
+    fn dot(self) -> &'static str {
         match self {
-            Tone::Good => "32",
-            Tone::Warn => "33",
-            Tone::Bad => "31",
-            Tone::Muted => "90",
+            Tone::Good => "🟢",
+            Tone::Warn => "🟠",
+            Tone::Bad => "🔴",
+            Tone::Muted => "⚪",
         }
     }
     fn color(self) -> u32 {
         match self {
             Tone::Good => GREEN,
             Tone::Warn => AMBER,
-            Tone::Bad | Tone::Muted => RED,
+            Tone::Bad => RED,
+            Tone::Muted => GREY,
         }
     }
 }
@@ -94,7 +98,8 @@ pub struct StatusRow {
     pub name: String,
     pub state: String,
     pub tone: Tone,
-    pub session: String,
+    /// When this game session began, epoch seconds.
+    pub since: Option<i64>,
 }
 
 /// Phone numbers shown in the device block.
@@ -109,65 +114,73 @@ pub struct DeviceStats {
     pub disk_used_gb: f32,
     pub disk_total_gb: f32,
     pub temp_c: f32,
-    pub uptime: String,
+    /// When monitoring began, epoch seconds.
+    pub started: i64,
 }
 
-fn ansi(code: &str, text: &str) -> String {
-    format!("\u{1b}[0;{code}m{text}\u{1b}[0m")
+/// Names can hold characters Discord reads as formatting.
+fn plain(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let escape = matches!(c, '_' | '*' | '~' | '`' | '|' | '>');
+            escape.then_some('\\').into_iter().chain(Some(c))
+        })
+        .collect()
 }
 
-/// Accounts block: colour only on the state word, columns aligned.
-pub fn accounts_block(rows: &[StatusRow]) -> String {
-    let mut out = String::from("```ansi\n");
-    for row in rows {
-        let name: String = row.name.chars().take(14).collect();
-        let state = ansi(row.tone.code(), &row.state);
-        let pad = 13usize.saturating_sub(row.state.chars().count());
-        out.push_str(&format!(
-            "{name:<14}{state}{:pad$} {}\n",
-            "",
-            row.session,
-            pad = pad
-        ));
+/// One line per account. Discord counts `<t:…:R>` up by itself, so the time
+/// stays right between two updates.
+pub fn accounts_text(rows: &[StatusRow]) -> String {
+    if rows.is_empty() {
+        return "No accounts set up yet.".into();
     }
-    out.push_str("```");
-    out
+    rows.iter()
+        .map(|row| {
+            let state = match row.since {
+                Some(t) if row.tone == Tone::Good => format!("{}, joined <t:{t}:R>", row.state),
+                _ => row.state.clone(),
+            };
+            format!("{} **{}**\u{2003}{state}", row.tone.dot(), plain(&row.name))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-/// Device block: one colour per phone value, grey labels.
-pub fn device_block(d: &DeviceStats) -> String {
-    let label = |l: &str| ansi("90", l);
-    let mut out = String::from("```ansi\n");
-    out.push_str(&format!(
-        "{}        {}\n",
-        label("CPU"),
-        ansi("32", &format!("{:.0}%", d.cpu_pct))
-    ));
-    out.push_str(&format!(
-        "{}        {}  ({:.1} / {:.1} GB)\n",
-        label("RAM"),
-        ansi("36", &format!("{:.0}%", d.ram_pct)),
-        d.ram_used_gb,
-        d.ram_total_gb
-    ));
-    out.push_str(&format!(
-        "{}       {}\n",
-        label("Swap"),
-        ansi("35", &format!("{:.1} / {:.1} GB", d.swap_used_gb, d.swap_total_gb))
-    ));
-    out.push_str(&format!(
-        "{}       {}\n",
-        label("Disk"),
-        ansi("33", &format!("{:.1} / {:.1} GB", d.disk_used_gb, d.disk_total_gb))
-    ));
-    out.push_str(&format!(
-        "{}       {}\n",
-        label("Temp"),
-        ansi("31", &format!("{:.0}°C", d.temp_c))
-    ));
-    out.push_str(&format!("{}     {}\n", label("Uptime"), ansi("37", &d.uptime)));
-    out.push_str("```");
-    out
+fn meter(pct: f32) -> String {
+    let full = (pct.clamp(0.0, 100.0) / 12.5).round() as usize;
+    format!("`{}{}` {pct:.0}%", "█".repeat(full), "░".repeat(8 - full))
+}
+
+/// Three phone numbers side by side, each with a bar.
+fn device_fields(d: &DeviceStats) -> Vec<(String, String, bool)> {
+    let disk_pct = if d.disk_total_gb > 0.0 { d.disk_used_gb / d.disk_total_gb * 100.0 } else { 0.0 };
+    let temp = if d.temp_c > 0.0 { format!("\n{:.0} °C", d.temp_c) } else { String::new() };
+    vec![
+        ("CPU".into(), format!("{}{temp}", meter(d.cpu_pct)), true),
+        (
+            "RAM".into(),
+            format!("{}\n{:.1} of {:.1} GB", meter(d.ram_pct), d.ram_used_gb, d.ram_total_gb),
+            true,
+        ),
+        (
+            "Storage".into(),
+            format!("{}\n{:.0} of {:.0} GB", meter(disk_pct), d.disk_used_gb, d.disk_total_gb),
+            true,
+        ),
+    ]
+}
+
+/// The start place as a link. A private server link holds its access code, so
+/// that one is only named.
+fn place_text(place: &str) -> Option<String> {
+    let place = place.trim();
+    if place.is_empty() {
+        None
+    } else if place.chars().all(|c| c.is_ascii_digit()) {
+        Some(format!("[Place {place}](https://www.roblox.com/games/{place})"))
+    } else {
+        Some("Private server".into())
+    }
 }
 
 pub struct Embed {
@@ -190,7 +203,7 @@ impl Embed {
             .collect();
         let mut embed = json!({
             "title": self.title.chars().take(256).collect::<String>(),
-            "description": self.description.chars().take(500).collect::<String>(),
+            "description": self.description.chars().take(4000).collect::<String>(),
             "color": self.color,
             "fields": fields,
             "footer": { "text": self.footer },
@@ -249,13 +262,12 @@ impl Default for EmbedOptions {
     }
 }
 
-/// Live status message. `headline` replaces the online counter in the title
-/// (event posts), `note` adds a first description line, `force_tone` fixes the
-/// embed colour. Text uses sentence case ("Place ...").
+/// Live status message. `headline` replaces the counter in the title (event
+/// posts), `note` adds a first description line, `force_tone` fixes the colour.
+#[allow(clippy::too_many_arguments)]
 pub fn status_embed(
     device: &str,
     place: &str,
-    online: usize,
     rows: &[StatusRow],
     stats: &DeviceStats,
     opts: &EmbedOptions,
@@ -263,47 +275,53 @@ pub fn status_embed(
     note: Option<&str>,
     force_tone: Option<Tone>,
 ) -> Embed {
-    let worst = force_tone
-        .or_else(|| {
-            rows.iter()
-                .map(|r| r.tone)
-                .max_by_key(|t| match t {
-                    Tone::Bad => 2,
-                    Tone::Warn => 1,
-                    Tone::Muted | Tone::Good => 0,
-                })
-        })
-        .unwrap_or(Tone::Good);
-    let place_text = if place.is_empty() { "-" } else { place };
-    let line = format!("Place `{place_text}` · up {}", stats.uptime);
-    let description = match note {
-        Some(note) if !note.is_empty() => format!("{note}
-{line}"),
-        _ => line,
-    };
-    let mut fields: Vec<(String, String, bool)> = Vec::new();
-    if opts.accounts {
-        fields.push(("Accounts".to_string(), accounts_block(rows), false));
-    }
-    if opts.device {
-        fields.push(("Device".to_string(), device_block(stats), false));
-    }
+    let has = |t: Tone| rows.iter().any(|r| r.tone == t);
+    let tone = force_tone.unwrap_or(if has(Tone::Bad) {
+        Tone::Bad
+    } else if has(Tone::Warn) {
+        Tone::Warn
+    } else if has(Tone::Good) {
+        Tone::Good
+    } else {
+        Tone::Muted
+    });
+    let in_game = rows.iter().filter(|r| r.tone == Tone::Good).count();
     let title = match headline {
-        Some(h) => format!("{device} · {h}"),
-        None => format!("{device} · {online}/{} online", rows.len()),
+        Some(h) => h.to_string(),
+        None => format!(
+            "{in_game} of {} {} in game",
+            rows.len(),
+            if rows.len() == 1 { "account" } else { "accounts" }
+        ),
     };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(note) = note.filter(|n| !n.is_empty()) {
+        parts.push(note.to_string());
+    }
+    if opts.accounts {
+        parts.push(accounts_text(rows));
+    }
+    let mut facts: Vec<String> = Vec::new();
+    facts.extend(place_text(place));
+    if stats.started > 0 {
+        facts.push(format!("monitoring since <t:{}:R>", stats.started));
+    }
+    if !facts.is_empty() {
+        parts.push(format!("-# {}", facts.join(", ")));
+    }
+    let version = env!("CARGO_PKG_VERSION");
     Embed {
         title,
-        description,
-        color: worst.color(),
-        fields,
-        footer: format!("Monke Tool v0.4 · {device}"),
+        description: parts.join("\n\n"),
+        color: tone.color(),
+        fields: if opts.device { device_fields(stats) } else { Vec::new() },
+        footer: if device.is_empty() {
+            format!("Monke {version}")
+        } else {
+            format!("{device}, Monke {version}")
+        },
         png: false,
     }
-}
-
-pub fn color_for(tone: Tone) -> u32 {
-    tone.color()
 }
 
 fn multipart(payload: &str, files: &[(&str, &[u8])]) -> (Vec<u8>, String) {
@@ -451,103 +469,72 @@ mod tests {
     fn rows() -> Vec<StatusRow> {
         vec![
             StatusRow {
-                name: "AsterXx110".into(),
+                name: "Aster_Xx110".into(),
                 state: "In game".into(),
                 tone: Tone::Good,
-                session: "12m 04s".into(),
+                since: Some(1_700_000_000),
             },
             StatusRow {
                 name: "AsterXx120".into(),
                 state: "Teleporting".into(),
                 tone: Tone::Warn,
-                session: "00m 12s".into(),
+                since: Some(1_700_000_000),
             },
         ]
     }
 
-    #[test]
-    fn accounts_block_colors_only_the_state() {
-        let block = accounts_block(&rows());
-        assert!(block.starts_with("```ansi\n"));
-        assert!(block.contains("AsterXx110    \u{1b}[0;32mIn game\u{1b}[0m"));
-        assert!(block.contains("\u{1b}[0;33mTeleporting\u{1b}[0m"));
-        assert!(!block.contains("exec"));
-        assert!(!block.contains("place 8"));
-    }
-
-    #[test]
-    fn device_block_has_columns_and_no_net_or_battery() {
+    fn embed_of(place: &str, opts: EmbedOptions, headline: Option<&str>) -> Embed {
         let stats = DeviceStats {
             cpu_pct: 27.0,
-            ram_pct: 41.0,
-            ram_used_gb: 2.3,
-            ram_total_gb: 5.6,
-            swap_used_gb: 0.4,
-            swap_total_gb: 2.0,
-            disk_used_gb: 34.8,
-            disk_total_gb: 55.9,
+            ram_pct: 63.0,
+            ram_used_gb: 3.5,
+            ram_total_gb: 5.5,
+            disk_used_gb: 28.0,
+            disk_total_gb: 56.0,
             temp_c: 41.0,
-            uptime: "14h 22m".into(),
+            started: 1_700_000_000,
+            ..Default::default()
         };
-        let block = device_block(&stats);
-        assert!(block.contains("\u{1b}[0;32m27%\u{1b}[0m"));
-        assert!(block.contains("\u{1b}[0;36m41%\u{1b}[0m"));
-        assert!(!block.contains("Net"));
-        assert!(!block.contains("Battery"));
-        assert!(!block.contains("Clients"));
-        assert!(!block.contains("Load"));
+        status_embed("Astral-5", place, &rows(), &stats, &opts, headline, None, None)
     }
 
     #[test]
-    fn status_embed_has_accounts_and_device() {
-        let stats = DeviceStats {
-            uptime: "14h 22m".into(),
-            ..Default::default()
-        };
-        let embed = status_embed(
-            "Astral-5",
-            "8349889591",
-            2,
-            &rows(),
-            &stats,
-            &EmbedOptions::default(),
-            None,
-            None,
-            None,
-        );
-        assert_eq!(embed.title, "Astral-5 · 2/2 online");
-        assert_eq!(embed.fields.len(), 2);
-        assert_eq!(embed.fields[0].0, "Accounts");
-        assert_eq!(embed.fields[1].0, "Device");
-        assert!(embed
-            .description
-            .contains("Place `8349889591` · up 14h 22m"));
+    fn accounts_show_a_dot_the_state_and_a_live_time() {
+        let text = accounts_text(&rows());
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "🟢 **Aster\\_Xx110**\u{2003}In game, joined <t:1700000000:R>");
+        assert_eq!(lines[1], "🟠 **AsterXx120**\u{2003}Teleporting");
+        assert_eq!(accounts_text(&[]), "No accounts set up yet.");
+    }
+
+    #[test]
+    fn status_embed_counts_players_and_shows_the_phone() {
+        let e = embed_of("8349889591", EmbedOptions::default(), None);
+        assert_eq!(e.title, "1 of 2 accounts in game");
+        assert_eq!(e.color, AMBER);
+        assert!(e.description.contains("[Place 8349889591](https://www.roblox.com/games/8349889591)"));
+        let names: Vec<&str> = e.fields.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(names, ["CPU", "RAM", "Storage"]);
+        assert_eq!(e.fields[1].1, "`█████░░░` 63%\n3.5 of 5.5 GB");
+        assert_eq!(e.fields[2].1, "`████░░░░` 50%\n28 of 56 GB");
+        assert!(e.footer.starts_with("Astral-5, Monke "));
+    }
+
+    #[test]
+    fn private_server_code_stays_out_of_the_message() {
+        let link = "https://www.roblox.com/games/1/x?privateServerLinkCode=SECRET";
+        let e = embed_of(link, EmbedOptions::default(), None);
+        assert!(e.description.contains("Private server"));
+        assert!(!e.to_json().to_string().contains("SECRET"));
     }
 
     #[test]
     fn event_headline_and_section_toggles() {
-        let opts = EmbedOptions {
-            accounts: true,
-            device: false,
-        };
-        let embed = status_embed(
-            "Astral-5",
-            "8349889591",
-            1,
-            &rows(),
-            &DeviceStats::default(),
-            &opts,
-            Some("Rejoining · AsterXx110"),
-            Some("**AsterXx110** is offline — rejoining."),
-            Some(Tone::Warn),
-        );
-        assert_eq!(embed.title, "Astral-5 · Rejoining · AsterXx110");
-        assert!(embed
-            .description
-            .starts_with("**AsterXx110** is offline — rejoining.\nPlace `"));
-        assert_eq!(embed.fields.len(), 1);
-        assert_eq!(embed.fields[0].0, "Accounts");
-        assert_eq!(embed.color, AMBER);
+        let opts = EmbedOptions { accounts: false, device: false };
+        let e = embed_of("1", opts, Some("Rejoining AsterXx110"));
+        assert_eq!(e.title, "Rejoining AsterXx110");
+        assert!(e.fields.is_empty());
+        assert!(!e.description.contains("AsterXx120"));
     }
 
     #[test]
@@ -555,7 +542,6 @@ mod tests {
         let embed = status_embed(
             "Astral-5",
             "1",
-            0,
             &[],
             &DeviceStats::default(),
             &EmbedOptions::default(),
@@ -589,7 +575,6 @@ mod tests {
         let embed = status_embed(
             "Astral-5",
             "1",
-            1,
             &rows(),
             &DeviceStats::default(),
             &EmbedOptions::default(),

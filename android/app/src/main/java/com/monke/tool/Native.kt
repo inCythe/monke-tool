@@ -75,6 +75,8 @@ object Native {
     external fun rejoinAccount(user: String): String
     external fun killAccount(user: String): String
     external fun logoutAccount(user: String): String
+    /** Saved login cookie, "" when there is none. Encrypt it before it leaves the app. */
+    external fun accountCookie(user: String): String
     external fun logoutAllAccounts(): String
     external fun deleteAccount(user: String): String
 

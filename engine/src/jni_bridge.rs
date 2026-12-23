@@ -1343,6 +1343,29 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAccount<'l>(
     jstring_out(&mut env, &err)
 }
 
+/// The saved login cookie of one account, for the owner's dashboard. The caller
+/// encrypts it before it leaves the app. Never log it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_accountCookie<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    user: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
+    let cfg = Config::load();
+    let cookie = cfg
+        .accounts
+        .iter()
+        .find(|a| a.username.eq_ignore_ascii_case(&name))
+        .map(|a| a.package_or_default().to_string())
+        .and_then(|pkg| {
+            crate::device::cookie_values(&cfg, &cfg.pad_code, std::slice::from_ref(&pkg)).remove(&pkg)
+        })
+        .unwrap_or_default();
+    jstring_out(&mut env, &cookie)
+}
+
 /// Log out every configured account/client, relaunch each to the login page,
 /// and clear the configured account list before touching any client.
 #[unsafe(no_mangle)]

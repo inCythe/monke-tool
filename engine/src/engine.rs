@@ -1144,7 +1144,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                             send_event(
                                 &cfg,
                                 &shared,
-                                &format!("Banned · {}", display_name(&account)),
+                                &format!("{} was banned", display_name(&account)),
                                 &format!(
                                     "**{}** was banned from the experience and stopped.",
                                     display_name(&account)
@@ -1419,11 +1419,11 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                                             &cfg,
                                             &shared,
                                             &format!(
-                                                "Rejoining · {}",
+                                                "Rejoining {}",
                                                 display_name(&account)
                                             ),
                                             &format!(
-                                                "**{}** {} — rejoining.",
+                                                "**{}** {}, rejoining now.",
                                                 display_name(&account),
                                                 view.detail
                                             ),
@@ -1771,10 +1771,11 @@ fn tone_for(detail: &str, status: Status) -> apis::Tone {
     if d == "in game" {
         return apis::Tone::Good;
     }
-    if d == "idle" || d == "stopped" {
+    if status == Status::Idle || d == "idle" || d == "stopped" {
         return apis::Tone::Muted;
     }
-    if matches!(status, Status::Online) {
+    // On its way into a game, like in the app and the dashboard.
+    if matches!(status, Status::Online | Status::Launching | Status::Restarting) {
         return apis::Tone::Warn;
     }
     apis::Tone::Bad
@@ -1794,7 +1795,8 @@ fn status_snapshot(
         .iter()
         .find(|d| d.pad_code == pad)
         .map(|d| d.name.clone())
-        .unwrap_or_else(|| "Device".into());
+        .unwrap_or_default();
+    let now = now_epoch();
     let rows: Vec<apis::StatusRow> = s
         .accounts
         .iter()
@@ -1802,18 +1804,9 @@ fn status_snapshot(
             name: display_name(&rt.account),
             state: state::account_label(rt.status, &rt.detail).to_string(),
             tone: tone_for(&rt.detail, rt.status),
-            session: rt.uptime().unwrap_or_else(|| "-".into()),
+            since: rt.online_since.map(|t| now - t.elapsed().as_secs() as i64),
         })
         .collect();
-    let online = s
-        .accounts
-        .iter()
-        .filter(|rt| {
-            rt.detail.eq_ignore_ascii_case("in game")
-                || rt.detail.eq_ignore_ascii_case("teleporting")
-                || rt.detail.eq_ignore_ascii_case("backgrounded")
-        })
-        .count();
     let tel = s
         .telemetry
         .iter()
@@ -1830,7 +1823,7 @@ fn status_snapshot(
         disk_used_gb: tel.disk_used_gb,
         disk_total_gb: tel.disk_total_gb,
         temp_c: tel.temp_c,
-        uptime: fmt_duration(s.started.elapsed().as_secs()),
+        started: now - s.started.elapsed().as_secs() as i64,
     };
     let place = cfg
         .accounts
@@ -1844,7 +1837,6 @@ fn status_snapshot(
     apis::status_embed(
         &device,
         &place,
-        online,
         &rows,
         &stats,
         &opts,

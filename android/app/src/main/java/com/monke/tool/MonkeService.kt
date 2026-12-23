@@ -7,7 +7,17 @@ import android.os.IBinder
 import android.util.Base64
 import org.json.JSONObject
 import java.io.File
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.X509EncodedKeySpec
 import java.util.concurrent.Executors
+import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Keeps the process alive while monitoring is on. No notification: the
@@ -92,7 +102,8 @@ class MonkeService : Service() {
      * kill goes through the foreground guard and every config write through
      * the config lock. The result lands in `files/cmd/<id>` as `OK <msg>` or
      * `ERR <msg>`; the caller reads and deletes it. Op `settings` takes
-     * `--es data <base64 JSON>` with only the keys to change.
+     * `--es data <base64 JSON>` with only the keys to change; op `cookie` takes
+     * a public key there and answers encrypted for it (see [sealFor]).
      */
     private fun runCommand(intent: Intent, startId: Int) {
         val op = intent.getStringExtra("op").orEmpty()
@@ -100,6 +111,7 @@ class MonkeService : Service() {
         val id = intent.getStringExtra("id").orEmpty().filter { it.isLetterOrDigit() || it == '-' }.take(40)
         Thread {
             Native.load()
+            var reply = "$op ${user.ifEmpty { "all" }}"
             val err = runCatching {
                 when (op) {
                     "launch" -> Native.launchAccount(user)
@@ -110,6 +122,11 @@ class MonkeService : Service() {
                     "delete" -> Native.deleteAccount(user)
                     "logout_all" -> Native.logoutAllAccounts()
                     "sync" -> { Native.syncAccounts(); "" }
+                    "cookie" -> {
+                        val cookie = Native.accountCookie(user)
+                        if (cookie.isEmpty()) "no saved login for $user"
+                        else { reply = sealFor(intent.getStringExtra("data").orEmpty(), cookie); "" }
+                    }
                     "settings" -> applySettings(intent.getStringExtra("data").orEmpty())
                     else -> "unknown op '$op'"
                 }
@@ -118,13 +135,33 @@ class MonkeService : Service() {
                 runCatching {
                     val dir = File(filesDir, "cmd").apply { mkdirs() }
                     val tmp = File(dir, "$id.tmp")
-                    tmp.writeText(if (err.isEmpty()) "OK $op ${user.ifEmpty { "all" }}" else "ERR $err")
+                    tmp.writeText(if (err.isEmpty()) "OK $reply" else "ERR $err")
                     tmp.renameTo(File(dir, id))
                 }
             }
             // A command alone must not keep the service alive.
             if (!getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_WANT_RUNNING, false)) stopSelfResult(startId)
         }.apply { isDaemon = true }.start()
+    }
+
+    /**
+     * Encrypts [text] so only the holder of the private key to [publicKey]
+     * (base64 SPKI, P-256) can read it: `our public key.iv.ciphertext`, all
+     * base64. The reply travels through the VSPhone cloud.
+     */
+    private fun sealFor(publicKey: String, text: String): String {
+        val theirs = KeyFactory.getInstance("EC")
+            .generatePublic(X509EncodedKeySpec(Base64.decode(publicKey, Base64.DEFAULT)))
+        val ours = KeyPairGenerator.getInstance("EC")
+            .apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
+        val secret = KeyAgreement.getInstance("ECDH")
+            .apply { init(ours.private); doPhase(theirs, true) }.generateSecret()
+        val key = SecretKeySpec(MessageDigest.getInstance("SHA-256").digest(secret), "AES")
+        val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        val body = Cipher.getInstance("AES/GCM/NoPadding")
+            .apply { init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv)) }
+            .doFinal(text.toByteArray())
+        return listOf(ours.public.encoded, iv, body).joinToString(".") { Base64.encodeToString(it, Base64.NO_WRAP) }
     }
 
     /** Saves the given settings and applies the ones that act on the phone. */
