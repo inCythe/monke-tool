@@ -5,37 +5,48 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.Typeface
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-// ---- Design tokens (same values as the egui desktop build) ----------------
-internal val Ground = Color(0xFF0A0A0A)
-internal val Surface1 = Color(0xFF111111)
-internal val Surface2 = Color(0xFF171717)
-internal val Surface3 = Color(0xFF212121)
-internal val Surface4 = Color(0xFF2A2A2A)
-internal val Line = Color(0xFF262626)
-internal val Fg = Color(0xFFEDEDED)
-internal val Fg2 = Color(0xFFB4B4B4)
-internal val Fg3 = Color(0xFF8A8A8A)
-internal val Accent = Color(0xFFF5F5F5)
-internal val OnAccent = Color(0xFF0A0A0A)
-internal val Ok = Color(0xFF4ADE80)
-internal val Warn = Color(0xFFFBBF24)
-internal val Err = Color(0xFFF87171)
-internal val Info = Color(0xFF60A5FA)
+// ---- Design tokens (same values as the web dashboard's style.css) ---------
+internal val Ground = Color(0xFF14161A)
+internal val Surface1 = Color(0xFF181B20)
+internal val Surface2 = Color(0xFF1B1E24)
+internal val Surface3 = Color(0xFF242830)
+internal val Surface4 = Color(0xFF2C313B)
+internal val Line = Color(0xFF2B3038)
+internal val LineStrong = Color(0xFF3D4450)
+internal val Fg = Color(0xFFECEEF2)
+internal val Fg2 = Color(0xFFB9C0CC)
+internal val Fg3 = Color(0xFF97A0AF)
 
-internal val RADIUS = 14.dp
-internal val RADIUS_SM = 10.dp
+/** Banana: brand, the main action and "you are here". Never a status. */
+internal val Accent = Color(0xFFF2C744)
+internal val OnAccent = Color(0xFF1D1804)
+internal val Ok = Color(0xFF35C27E)
+internal val Warn = Color(0xFFF08C2E)
+internal val Err = Color(0xFFFF6B6B)
+internal val Info = Color(0xFF5B9DF5)
+internal val Idle = Color(0xFF6D7686)
+
+/** Condensed system face for headings, the app's counterpart to the web one. */
+internal val Display = FontFamily(
+    Typeface(android.graphics.Typeface.create("sans-serif-condensed", android.graphics.Typeface.BOLD)),
+)
+
+internal val RADIUS = 10.dp
+internal val RADIUS_SM = 8.dp
 internal val RADIUS_PILL = 6.dp
 
 internal val MICRO = 11.sp
 internal val META = 12.sp
 internal val BODY = 13.sp
 internal val SUBTITLE = 15.sp
-internal val TITLE = 20.sp
-internal val METRIC = 24.sp
+internal val TITLE = 18.sp
+internal val METRIC = 21.sp
 
 /**
  * Width class of the window, decided once at the top of the tree:
@@ -68,18 +79,25 @@ internal fun MonkeTheme(content: @Composable () -> Unit) {
     )
 }
 
-/** Colour for an account status label coming from the engine. */
-internal fun statusColor(status: String): Color = when {
-    status.contains("teleport", true) -> Info
-    status.contains("background", true) -> Warn
-    status.contains("game", true) -> Ok
-    status.contains("launch", true) || status.contains("restart", true) || status.contains("start", true) -> Info
-    status.contains("disconnect", true) -> Warn
-    status.contains("offline", true) ||
-        status.contains("fail", true) ||
-        status.contains("banned", true) ||
-        status.contains("error", true) -> Err
-    else -> Fg3
+/** What an account's state means to the person watching it. */
+internal enum class Tone(val color: Color) {
+    Ok(com.monke.tool.Ok),
+    Move(Info),
+    Bad(Err),
+    Idle(com.monke.tool.Idle),
+}
+
+/**
+ * In game is fine, launching or teleporting is on its way, closed on purpose
+ * is idle, and everything else (disconnected, banned, offline while
+ * monitoring) needs a look. The dashboard's `stateTone` uses the same rule.
+ */
+internal fun toneOf(status: String, running: Boolean): Tone = when (status) {
+    "In game", "Online" -> Tone.Ok
+    "Launching", "Restarting", "Starting", "Teleporting" -> Tone.Move
+    "Idle" -> Tone.Idle
+    "Offline" -> if (running) Tone.Bad else Tone.Idle
+    else -> Tone.Bad
 }
 
 /** Colour for a log level tag (INFO, OK, WARN, ERR, ACT). */

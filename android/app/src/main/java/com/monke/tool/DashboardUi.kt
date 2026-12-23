@@ -18,7 +18,7 @@ import androidx.compose.ui.unit.dp
 private fun loadColor(pct: Float): Color = when {
     pct >= 90f -> Err
     pct >= 75f -> Warn
-    else -> Accent
+    else -> Ok
 }
 
 @Composable
@@ -29,9 +29,15 @@ internal fun DashboardPage(model: AppModel, openAccounts: () -> Unit) {
     val compact = LocalWidthClass.current == WidthClass.Compact
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        val total = model.accounts.size
+        val inGame = model.accounts.count { toneOf(it.status, running) == Tone.Ok }
         PageHeader(
-            "Dashboard",
-            if (running) "Monitoring for ${fmtSession(st.uptimeSecs)}" else "Monitoring is off",
+            if (total == 0) "No accounts yet" else "$inGame of $total ${if (total == 1) "account" else "accounts"} in game",
+            when {
+                !running -> "Monitoring is off"
+                st.rejoins == 0 -> "Monitoring for ${fmtSession(st.uptimeSecs)}"
+                else -> "Monitoring for ${fmtSession(st.uptimeSecs)}, ${st.rejoins} ${if (st.rejoins == 1) "rejoin" else "rejoins"}"
+            },
         ) {
             PrimaryButton(
                 text = when (model.transition) {
@@ -45,29 +51,33 @@ internal fun DashboardPage(model: AppModel, openAccounts: () -> Unit) {
                 modifier = if (compact) Modifier.fillMaxWidth() else Modifier,
             ) { model.toggleMonitoring() }
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(12.dp))
+        if (model.accounts.isNotEmpty()) {
+            StateBar(model.accounts, running)
+            Spacer(Modifier.height(14.dp))
+        }
 
         Column {
             AnimatedVisibility(model.lastError.isNotEmpty() && !running) {
                 Column {
                     Banner(Err, "Monitoring did not start", model.lastError)
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(8.dp))
                 }
             }
             AnimatedVisibility(!model.rootOk) {
                 Column {
                     Banner(
                         Err,
-                        "Root access required",
-                        "Monke needs root to launch clients, read logs and switch apps. Grant root to Monke Tool in your root manager or the VSPhone root setting.\n${model.rootMsg}",
-                        "Retry root",
+                        "Monke needs root access",
+                        "Without it Monke can’t launch clients or read their logs. Allow Monke Tool in your root manager or the VSPhone root setting, then try again.\n${model.rootMsg}",
+                        "Try again",
                     ) { model.retryRoot() }
                     Spacer(Modifier.height(10.dp))
                 }
             }
             AnimatedVisibility(!model.overlayOk) {
                 Column {
-                    Banner(Warn, "Overlay permission needed", "Used for the landscape lock and floating client windows.", "Grant access") {
+                    Banner(Warn, "Allow Monke to draw over other apps", "Needed for the landscape lock and floating client windows.", "Open settings") {
                         val i = android.content.Intent(
                             android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                             android.net.Uri.parse("package:${ctx.packageName}"),
@@ -79,7 +89,7 @@ internal fun DashboardPage(model: AppModel, openAccounts: () -> Unit) {
             }
             AnimatedVisibility(!model.usageOk) {
                 Column {
-                    Banner(Warn, "Usage access needed", "Lets Monke see which app is on screen (focus guard).", "Grant access") {
+                    Banner(Warn, "Allow usage access", "Lets Monke see which app is on screen, for the focus guard.", "Open settings") {
                         val i = android.content.Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS)
                             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                         runCatching { ctx.startActivity(i) }
@@ -89,46 +99,34 @@ internal fun DashboardPage(model: AppModel, openAccounts: () -> Unit) {
             }
         }
 
-        val ramPct = model.live.ramPct10 / 10f
-        val cpuPct = model.live.cpuPct.toFloat()
-        AutoGrid(
-            minItem = 150.dp,
-            maxColumns = 4,
-            items = listOf(
-                { m ->
-                    Kpi(
-                        "Accounts online", "${st.online}/${st.total}",
-                        if (running) "in game, teleporting or loading" else "clients running now",
-                        Ico.Users, m,
-                        fraction = if (st.total > 0) st.online.toFloat() / st.total else 0f,
-                        meterColor = if (st.total > 0 && st.online == st.total) Ok else Warn,
-                    )
-                },
-                { m -> Kpi("Rejoins", "${st.rejoins}", "this monitoring session", Ico.Rotate, m) },
-                { m ->
-                    Kpi(
-                        "RAM", "%.1f%%".format(ramPct), "${model.live.usedMb} / ${model.live.totalMb} MB",
-                        Ico.Phone, m, fraction = ramPct / 100f, meterColor = loadColor(ramPct),
-                    )
-                },
-                { m -> Kpi("CPU", "${model.live.cpuPct}%", "live", Ico.Activity, m, fraction = cpuPct / 100f, meterColor = loadColor(cpuPct)) },
-            ),
-        )
-
-        Spacer(Modifier.height(20.dp))
-        Section("Accounts", "${st.online} of ${st.total} online")
-        Spacer(Modifier.height(10.dp))
         if (model.accounts.isEmpty()) {
             Card(Modifier.fillMaxWidth()) {
-                Text("No accounts yet", color = Fg, fontSize = BODY)
-                Spacer(Modifier.height(3.dp))
-                Text("Open Accounts and scan this phone to add your clients.", color = Fg3, fontSize = META)
+                Text("Sign in to Roblox in each client, then scan this phone to add them.", color = Fg2, fontSize = BODY)
                 Spacer(Modifier.height(12.dp))
                 GhostButton("Open Accounts", Ico.Users, onClick = openAccounts)
             }
         } else {
             AccountList(model, model.accounts, manage = false)
         }
+
+        Spacer(Modifier.height(16.dp))
+        val ramPct = model.live.ramPct10 / 10f
+        val cpuPct = model.live.cpuPct.toFloat()
+        AutoGrid(
+            minItem = 150.dp,
+            maxColumns = 2,
+            spacing = 10.dp,
+            items = listOf(
+                { m ->
+                    Kpi(
+                        "RAM", "%.0f%%".format(ramPct),
+                        "%.1f of %.1f GB used".format(model.live.usedMb / 1024f, model.live.totalMb / 1024f),
+                        Ico.Phone, m, fraction = ramPct / 100f, meterColor = loadColor(ramPct),
+                    )
+                },
+                { m -> Kpi("CPU", "${model.live.cpuPct}%", "", Ico.Activity, m, fraction = cpuPct / 100f, meterColor = loadColor(cpuPct)) },
+            ),
+        )
         Spacer(Modifier.height(24.dp))
     }
 }

@@ -45,6 +45,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -295,8 +297,8 @@ private fun App() {
 private fun PageFrame(modifier: Modifier, content: @Composable () -> Unit) {
     val wc = LocalWidthClass.current
     val short = LocalShort.current
-    val h = if (wc == WidthClass.Compact) 14.dp else 22.dp
-    val v = if (short) 12.dp else 18.dp
+    val h = if (wc == WidthClass.Compact) 12.dp else 18.dp
+    val v = if (short) 10.dp else 16.dp
     Box(modifier.fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
         Box(Modifier.widthIn(max = 1180.dp).fillMaxSize().padding(start = h, end = h, top = v)) {
             content()
@@ -308,15 +310,15 @@ private fun PageFrame(modifier: Modifier, content: @Composable () -> Unit) {
 private fun StatusLine(model: AppModel) {
     val running = model.running
     val label = when {
-        model.transition == true -> "starting…"
-        model.transition == false -> "stopping…"
-        running -> "monitoring · ${fmtSession(model.stat.uptimeSecs)}"
-        else -> "idle"
+        model.transition == true -> "Starting…"
+        model.transition == false -> "Stopping…"
+        running -> "Monitoring ${fmtSession(model.stat.uptimeSecs)}"
+        else -> "Monitoring is off"
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Dot(if (model.transition != null) Info else if (running) Ok else Fg3)
         Spacer(Modifier.width(8.dp))
-        Text(label, color = Fg3, fontSize = MICRO, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(label, color = Fg2, fontSize = META, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -337,7 +339,7 @@ private fun TopBar(model: AppModel) {
 private fun BottomNav(selected: Tab, onSelect: (Tab) -> Unit) {
     Column(Modifier.fillMaxWidth().background(Surface1)) {
         Divider()
-        Row(Modifier.fillMaxWidth().height(60.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
             Tab.entries.forEach { t ->
                 val on = t == selected
                 Column(
@@ -349,7 +351,7 @@ private fun BottomNav(selected: Tab, onSelect: (Tab) -> Unit) {
                         Modifier.clip(RoundedCornerShape(12.dp)).background(if (on) Surface3 else Surface1)
                             .padding(horizontal = 16.dp, vertical = 4.dp),
                     ) {
-                        Icon(t.icon, if (on) Fg else Fg3, 20.dp)
+                        Icon(t.icon, if (on) Accent else Fg3, 20.dp)
                     }
                     Spacer(Modifier.height(3.dp))
                     Text(t.label, color = if (on) Fg else Fg3, fontSize = MICRO, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
@@ -368,7 +370,7 @@ private fun Sidebar(
     onToggle: (Boolean) -> Unit,
     onSelect: (Tab) -> Unit,
 ) {
-    val width = if (collapsed) 68.dp else 220.dp
+    val width = if (collapsed) 64.dp else 200.dp
     Row(Modifier.fillMaxHeight()) {
         Column(
             Modifier.width(width).fillMaxHeight().background(Surface1).animateContentSize()
@@ -377,7 +379,7 @@ private fun Sidebar(
             if (collapsed) {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Box(Modifier.size(30.dp).background(Accent, RoundedCornerShape(9.dp)), contentAlignment = Alignment.Center) {
-                        Text("M", color = OnAccent, fontWeight = FontWeight.Black)
+                        Text("M", color = OnAccent, fontFamily = Display, fontWeight = FontWeight.Bold)
                     }
                 }
             } else {
@@ -387,14 +389,15 @@ private fun Sidebar(
             Tab.entries.forEach { t ->
                 val on = t == selected
                 Row(
-                    Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(RADIUS_SM))
+                    Modifier.fillMaxWidth().height(38.dp).clip(RoundedCornerShape(RADIUS_SM))
                         .background(if (on) Surface3 else Surface1)
                         .clickable(role = Role.Tab) { onSelect(t) }
+                        .semantics { if (collapsed) contentDescription = t.label }
                         .padding(horizontal = if (collapsed) 0.dp else 10.dp),
                     horizontalArrangement = if (collapsed) Arrangement.Center else Arrangement.Start,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(t.icon, if (on) Fg else Fg3, 18.dp)
+                    Icon(t.icon, if (on) Accent else Fg3, 18.dp)
                     if (!collapsed) {
                         Spacer(Modifier.width(11.dp))
                         Text(t.label, color = if (on) Fg else Fg2, fontSize = BODY, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
@@ -408,20 +411,14 @@ private fun Sidebar(
                     Dot(if (model.transition != null) Info else if (model.running) Ok else Fg3, 9.dp)
                 }
             } else {
-                Column(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(RADIUS_SM)).background(Surface2)
-                        .border(1.dp, Line, RoundedCornerShape(RADIUS_SM)).padding(10.dp),
-                ) {
-                    StatusLine(model)
-                    Spacer(Modifier.height(4.dp))
-                    Text("${model.stat.online}/${model.stat.total} online · ${model.stat.rejoins} rejoins", color = Fg3, fontSize = MICRO, maxLines = 1)
-                }
+                Box(Modifier.padding(horizontal = 10.dp)) { StatusLine(model) }
                 Spacer(Modifier.height(10.dp))
             }
             if (canCollapse) {
                 Box(
                     Modifier.fillMaxWidth().height(34.dp).clip(RoundedCornerShape(RADIUS_SM)).background(Surface2)
-                        .clickable(role = Role.Button) { onToggle(!collapsed) },
+                        .clickable(role = Role.Button) { onToggle(!collapsed) }
+                        .semantics { contentDescription = if (collapsed) "Show menu labels" else "Hide menu labels" },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(Ico.Panel, Fg2, 17.dp)

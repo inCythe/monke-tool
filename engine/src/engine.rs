@@ -57,8 +57,50 @@ fn adopted_view(state: crate::device::ClientState, now: f64) -> crate::logscan::
         last_epoch: now,
         teleporting: state == ClientState::Teleporting,
         bg_leave: state == ClientState::Backgrounded,
+        adopted: true,
         ..Default::default()
     }
+}
+
+/// Probe every client before a resume decides which ones to adopt. One package
+/// per call, because the shared output limit would cut off the later ones, and
+/// a failed or `Dead` answer is asked again: right after an APK update the
+/// phone is busy enough for either to be wrong. Packages that never answered
+/// are missing from the result.
+fn resume_probes(
+    cfg: &Config,
+    pad: &str,
+    pkgs: &[String],
+    stop: &Arc<AtomicBool>,
+) -> std::collections::HashMap<String, crate::device::ClientProbe> {
+    let mut out = std::collections::HashMap::new();
+    let mut pending: Vec<&String> = pkgs.iter().collect();
+    for attempt in 0..3 {
+        // Longer than the 2 s activity cache the probe script reads.
+        if pending.is_empty() || (attempt > 0 && !sleep_interruptible(stop, 2.5)) {
+            break;
+        }
+        pending.retain(|pkg| {
+            let found = crate::device::client_probes(cfg, pad, std::slice::from_ref(*pkg))
+                .ok()
+                .and_then(|mut m| m.remove(pkg.as_str()));
+            let Some(probe) = found else { return true };
+            let dead = probe.state == crate::device::ClientState::Dead;
+            let again = dead && !out.contains_key(*pkg);
+            out.insert((*pkg).clone(), probe);
+            again
+        });
+    }
+    out
+}
+
+/// Whether a client was adopted after this poll round had already started.
+fn adoption_pending(pad: &str, pkg: &str) -> bool {
+    ADOPTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(p, k, _)| p == pad && k == pkg)
 }
 
 /// Move this pad's adopted clients into its session views.
@@ -1040,6 +1082,13 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                             rt.launch_extra_s,
                         )
                     };
+                    // Adopted while this round was reading: its probe predates
+                    // the seed. Checked after the status was read, because the
+                    // resume pass queues the seed before it sets Online.
+                    if adoption_pending(&pad, &pkg) {
+                        disconnect_confirm.remove(&id);
+                        continue;
+                    }
 
                     if probe.banned && cfg.check_ban {
                         let was_banned = {
@@ -1994,27 +2043,27 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                 .iter()
                 .map(|(_, acc, _)| acc.package_or_default().to_string())
                 .collect();
-            let states = crate::device::client_states(cfg, &pad, &pkgs).unwrap_or_default();
+            let probes = resume_probes(cfg, &pad, &pkgs, stop);
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
             let mut adopted = 0usize;
             queue.retain(|(idx, acc, _)| {
-                let probed = states.get(acc.package_or_default()).copied();
-                let alive = matches!(
-                    probed,
-                    Some(
-                        crate::device::ClientState::InGame
-                            | crate::device::ClientState::Teleporting
-                            | crate::device::ClientState::Backgrounded
-                            | crate::device::ClientState::Starting
-                    )
-                );
-                if alive {
+                let pkg = acc.package_or_default();
+                let state = match probes.get(pkg) {
+                    Some(probe) => probe.adopt_as(),
+                    // The phone never answered. Relaunching could close a
+                    // client that is playing; the monitor loop restarts it if
+                    // it turns out to be gone.
+                    None => Some(crate::device::ClientState::InGame),
+                };
+                let alive = state.is_some();
+                if let Some(st) = state {
                     adopted += 1;
-                    if let Some(st) = probed {
-                        ADOPTED
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push((pad.clone(), acc.package_or_default().to_string(), st));
-                    }
+                    ADOPTED
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((pad.clone(), pkg.to_string(), st));
                     let mut g = lock(shared);
                     if let Some(rt) = g.accounts.get_mut(*idx) {
                         rt.status = Status::Online;
@@ -2022,6 +2071,14 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                         rt.online_since = Some(Instant::now());
                         rt.launching_since = None;
                     }
+                }
+                if !alive {
+                    let why = probes.get(pkg).map(|p| p.state);
+                    log(
+                        shared,
+                        Level::Info,
+                        format!("{}: not adopted ({why:?}), launching", display_name(acc)),
+                    );
                 }
                 !alive
             });
@@ -2706,6 +2763,8 @@ mod adopt_tests {
         assert_eq!(v.state, LogState::InGame);
         assert_eq!(v.join_epoch, 1000.0);
         assert!(!views.contains_key("free.nokaB"), "other pad untouched");
+        assert!(!adoption_pending("PAD1", "free.nokaA"));
+        assert!(adoption_pending("PAD2", "free.nokaB"));
         // Drained: a second pass does not overwrite a live view.
         views.get_mut("free.nokaA").unwrap().state = LogState::Disconnected;
         seed_adopted("PAD1", &mut views, 2000.0);

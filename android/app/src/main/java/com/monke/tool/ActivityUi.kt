@@ -27,14 +27,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
 private enum class LogFilter(val label: String, val match: (String) -> Boolean) {
     All("All", { true }),
     Actions("Actions", { it.startsWith("ACT", true) || it.startsWith("OK", true) }),
-    Warnings("Warnings", { it.startsWith("WARN", true) || it.startsWith("ERR", true) }),
+    Problems("Problems", { it.startsWith("WARN", true) || it.startsWith("ERR", true) }),
     Errors("Errors", { it.startsWith("ERR", true) }),
 }
 
@@ -43,14 +43,14 @@ private fun FilterChip(text: String, count: Int, on: Boolean, onClick: () -> Uni
     Row(
         Modifier
             .clip(RoundedCornerShape(RADIUS_SM))
-            .background(if (on) Accent else Surface3)
+            .background(if (on) Surface4 else Color.Transparent)
             .clickable(role = Role.Tab) { onClick() }
-            .padding(horizontal = 12.dp, vertical = 7.dp),
+            .padding(horizontal = 11.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(text, color = if (on) OnAccent else Fg2, fontSize = META, fontWeight = FontWeight.Medium)
+        Text(text, color = if (on) Fg else Fg2, fontSize = BODY, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
         Spacer(Modifier.width(6.dp))
-        Text("$count", color = if (on) OnAccent.copy(alpha = 0.6f) else Fg3, fontSize = MICRO)
+        Text("$count", color = Fg3, fontSize = MICRO)
     }
 }
 
@@ -62,7 +62,7 @@ internal fun ActivityPage(model: AppModel) {
     val shown = remember(all, filter) { all.filter { filter.match(it.level) }.asReversed() }
 
     Column(Modifier.fillMaxSize()) {
-        PageHeader("Activity", "Engine log, newest first")
+        PageHeader("Activity", "What the engine did, newest first")
         Spacer(Modifier.height(12.dp))
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -75,7 +75,7 @@ internal fun ActivityPage(model: AppModel) {
         Spacer(Modifier.height(12.dp))
         if (shown.isEmpty()) {
             Card(Modifier.fillMaxWidth()) {
-                Text(if (all.isEmpty()) "Nothing logged yet" else "No entries for this filter", color = Fg3, fontSize = BODY)
+                Text(if (all.isEmpty()) "Nothing has happened yet. Start monitoring to see launches and rejoins here." else "No entries match this filter.", color = Fg3, fontSize = BODY)
             }
             return@Column
         }
@@ -93,28 +93,37 @@ internal fun ActivityPage(model: AppModel) {
     }
 }
 
+private fun levelName(level: String): String = when (level.trim().uppercase()) {
+    "ERR" -> "Error"
+    "WARN" -> "Warning"
+    "ACT" -> "Action"
+    "OK" -> "Done"
+    else -> "Info"
+}
+
 @Composable
 private fun LogRow(line: LogLine, compact: Boolean) {
     val color = levelColor(line.level)
+    val level: @Composable (Modifier) -> Unit = { m ->
+        StateLabel(levelName(line.level), color, if (color == Err || color == Warn) color else Fg2, m)
+    }
     if (compact) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 9.dp)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Pill(line.level, color)
-                Spacer(Modifier.width(8.dp))
-                Text(line.at, color = Fg3, fontSize = MICRO, fontFamily = FontFamily.Monospace)
+                level(Modifier.weight(1f))
+                Text(line.at, color = Fg3, fontSize = META)
             }
-            Spacer(Modifier.height(4.dp))
-            Text(line.msg, color = Fg, fontSize = META)
+            Spacer(Modifier.height(2.dp))
+            Text(line.msg, color = Fg, fontSize = BODY)
         }
     } else {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 7.dp),
             verticalAlignment = Alignment.Top,
         ) {
-            Text(line.at, color = Fg3, fontSize = MICRO, fontFamily = FontFamily.Monospace, modifier = Modifier.width(72.dp).padding(top = 3.dp))
-            Box(Modifier.width(56.dp)) { Pill(line.level, color) }
-            Spacer(Modifier.width(8.dp))
-            Text(line.msg, color = Fg, fontSize = META, modifier = Modifier.weight(1f).padding(top = 1.dp))
+            Text(line.at, color = Fg3, fontSize = META, modifier = Modifier.width(78.dp))
+            level(Modifier.width(88.dp))
+            Text(line.msg, color = Fg, fontSize = META, modifier = Modifier.weight(1f))
         }
     }
 }

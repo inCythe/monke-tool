@@ -4,6 +4,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
+import android.util.Base64
+import org.json.JSONObject
 import java.io.File
 
 /**
@@ -82,7 +84,8 @@ class MonkeService : Service() {
      * The engine code that the app's own buttons use does the work, so every
      * kill goes through the foreground guard and every config write through
      * the config lock. The result lands in `files/cmd/<id>` as `OK <msg>` or
-     * `ERR <msg>`; the caller reads and deletes it.
+     * `ERR <msg>`; the caller reads and deletes it. Op `settings` takes
+     * `--es data <base64 JSON>` with only the keys to change.
      */
     private fun runCommand(intent: Intent, startId: Int) {
         val op = intent.getStringExtra("op").orEmpty()
@@ -100,6 +103,7 @@ class MonkeService : Service() {
                     "delete" -> Native.deleteAccount(user)
                     "logout_all" -> Native.logoutAllAccounts()
                     "sync" -> { Native.syncAccounts(); "" }
+                    "settings" -> applySettings(intent.getStringExtra("data").orEmpty())
                     else -> "unknown op '$op'"
                 }
             }.getOrElse { it.message ?: "failed" }
@@ -114,6 +118,24 @@ class MonkeService : Service() {
             // A command alone must not keep the service alive.
             if (!getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_WANT_RUNNING, false)) stopSelfResult(startId)
         }.apply { isDaemon = true }.start()
+    }
+
+    /** Saves the given settings and applies the ones that act on the phone. */
+    private fun applySettings(data: String): String {
+        val changes = JSONObject(String(Base64.decode(data, Base64.DEFAULT)))
+        if (changes.length() == 0) return "no settings given"
+        changes.keys().forEach { if (it !in REMOTE_SETTINGS) return "unknown setting '$it'" }
+        val err = Native.saveSettings(changes.toString())
+        if (err.isNotEmpty()) return err
+        if (changes.has("landscape")) OrientationOverlay.applyFromConfig(this)
+        if (changes.keys().asSequence().any { it.startsWith("screen_") }) {
+            val cfg = JSONObject(Native.configJson())
+            val w = cfg.optInt("screen_width")
+            val h = cfg.optInt("screen_height")
+            // 0 means "leave the display alone", same as in the app.
+            if (w > 0 && h > 0) return Native.applyDisplay(w, h, cfg.optInt("screen_dpi"))
+        }
+        return ""
     }
 
     override fun onDestroy() {
@@ -135,6 +157,17 @@ class MonkeService : Service() {
         const val ACTION_RESUME = "com.monke.tool.RESUME"
         const val ACTION_COMMAND = "com.monke.tool.COMMAND"
 
+        /** What the dashboard may change; never accounts or how the engine reaches the phone. */
+        private val REMOTE_SETTINGS = setOf(
+            "default_server", "kill_all_after_min", "kill_all_before_launch",
+            "launch_timeout", "launch_wait_s", "launch_in_game_delay_s",
+            "exec_check", "exec_wait_s", "focus_guard", "check_ban",
+            "teleport_grace_s", "poll_secs", "low_mem_pct",
+            "webhook_url", "webhook_interval_s", "webhook_ping", "webhook_accounts", "webhook_device",
+            "webhook_events", "webhook_screenshot", "webhook_accounts_file", "webhook_cookies",
+            "landscape", "screen_width", "screen_height", "screen_dpi",
+        )
+
         fun wantRunning(ctx: Context): Boolean =
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_WANT_RUNNING, false)
 
@@ -150,6 +183,13 @@ class MonkeService : Service() {
          *  Does nothing when monitoring is off or the engine already runs. */
         fun resume(ctx: Context) {
             if (wantRunning(ctx)) send(ctx, ACTION_RESUME)
+        }
+
+        /** Start monitoring even if it was off, adopting running clients. */
+        fun startAdopting(ctx: Context) {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_WANT_RUNNING, true).apply()
+            send(ctx, ACTION_RESUME)
         }
 
         private fun send(ctx: Context, action: String) {

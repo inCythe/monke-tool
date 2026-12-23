@@ -102,6 +102,8 @@ pub struct SessionView {
     pub last_disconnect: Option<Disconnect>,
     /// Epoch of the newest log line folded so far (quiet-log clock).
     pub last_epoch: f64,
+    /// Set by the resume pass, not read from the log; cleared by the next poll.
+    pub adopted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -263,6 +265,25 @@ fn is_stuck_join(view: &SessionView, now_epoch: f64) -> bool {
 /// Walk events in log order and resolve the client's state.
 pub fn fold(events: &[LogEvent], now_epoch: f64) -> SessionView {
     fold_from(SessionView::default(), events, now_epoch)
+}
+
+/// One client's view after a poll. `fresh` means the script had no cursor for
+/// this process and sent the log from its start. That restarts the view,
+/// except for a client that was just adopted: its log may begin mid-session,
+/// so the adopted state stands and only later lines count.
+pub fn next_view(
+    prev: Option<SessionView>,
+    fresh: bool,
+    events: &[LogEvent],
+    now_epoch: f64,
+) -> SessionView {
+    let mut prev = prev.unwrap_or_default();
+    let adopted = std::mem::take(&mut prev.adopted);
+    match (fresh, adopted) {
+        (true, true) => prev,
+        (true, false) => fold(events, now_epoch),
+        (false, _) => fold_from(prev, events, now_epoch),
+    }
 }
 
 /// Fold the new events of one poll onto the session state from the last poll.
@@ -443,6 +464,26 @@ mod tests {
         "2026-12-21T18:13:59.281Z,25.281662,43296d50,6,Warning [FLog::CreatorWarning] Warning: [Roblox][CorePackages.LuauForgeChunks.bundled] HTTP error code:`nil`";
     const B_ASSET: &str =
         "2026-12-21T18:14:56.877Z,82.877884,3739d50,6,Error [DFLog::AssetProvider] AssetResolutionWorkflow to get assetid: https://assetdelivery.roblox.com/v1/asset?id=5957972787&serverplaceid=8304191830";
+
+    #[test]
+    fn adopted_view_survives_a_cursorless_poll() {
+        let seeded = SessionView {
+            state: LogState::InGame,
+            join_epoch: 100.0,
+            ready_epoch: 100.0,
+            adopted: true,
+            ..Default::default()
+        };
+        // The log starts after the teleport: only the old server's teardown.
+        let cut = vec![ev(1.0, B_DISCONNECT_NEW), ev(2.0, B_REPLICATOR)];
+        assert_eq!(next_view(None, true, &cut, 3.0).state, LogState::Disconnected);
+        let v = next_view(Some(seeded), true, &cut, 3.0);
+        assert_eq!(v.state, LogState::InGame);
+        assert!(!v.adopted, "only the first poll is excused");
+        // From then on the client is watched like any other.
+        let kick = vec![ev(9.0, "2026-12-21T18:20:00.000Z,400.0,1,6 [FLog::Network] Lost connection")];
+        assert_eq!(next_view(Some(v), false, &kick, 9.0).state, LogState::Disconnected);
+    }
 
     #[test]
     fn cold_start_ugc_before_join() {

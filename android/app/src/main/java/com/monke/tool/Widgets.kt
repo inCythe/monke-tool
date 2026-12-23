@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -34,6 +35,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -49,10 +52,10 @@ internal fun Brand(compact: Boolean = false) {
             Modifier.size(if (compact) 24.dp else 26.dp).background(Accent, RoundedCornerShape(8.dp)),
             contentAlignment = Alignment.Center,
         ) {
-            Text("M", color = OnAccent, fontSize = 14.sp, fontWeight = FontWeight.Black)
+            Text("M", color = OnAccent, fontSize = 15.sp, fontFamily = Display, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.width(10.dp))
-        Text("MONKE", color = Fg, fontSize = 16.sp, fontWeight = FontWeight.Black, letterSpacing = 2.sp)
+        Text("Monke", color = Fg, fontSize = 18.sp, fontFamily = Display, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -62,15 +65,15 @@ internal fun PageHeader(title: String, subtitle: String = "", trailing: @Composa
     val compact = LocalWidthClass.current == WidthClass.Compact
     if (compact) {
         Column(Modifier.fillMaxWidth()) {
-            Text(title, color = Fg, fontSize = TITLE, fontWeight = FontWeight.Bold)
+            Text(title, color = Fg, fontSize = TITLE, fontFamily = Display, fontWeight = FontWeight.Bold)
             if (subtitle.isNotEmpty()) Text(subtitle, color = Fg3, fontSize = META)
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) { trailing() }
         }
     } else {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(title, color = Fg, fontSize = TITLE, fontWeight = FontWeight.Bold)
+                Text(title, color = Fg, fontSize = TITLE, fontFamily = Display, fontWeight = FontWeight.Bold)
                 if (subtitle.isNotEmpty()) Text(subtitle, color = Fg3, fontSize = META)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) { trailing() }
@@ -79,7 +82,7 @@ internal fun PageHeader(title: String, subtitle: String = "", trailing: @Composa
 }
 
 @Composable
-internal fun Card(modifier: Modifier = Modifier, padding: Dp = 16.dp, content: @Composable () -> Unit) {
+internal fun Card(modifier: Modifier = Modifier, padding: Dp = 14.dp, content: @Composable () -> Unit) {
     Box(
         modifier
             .clip(RoundedCornerShape(RADIUS))
@@ -100,7 +103,7 @@ internal fun ListCard(modifier: Modifier = Modifier, content: @Composable () -> 
 @Composable
 internal fun Section(title: String, subtitle: String = "") {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(title, color = Fg, fontSize = SUBTITLE, fontWeight = FontWeight.SemiBold)
+        Text(title, color = Fg, fontSize = SUBTITLE, fontFamily = Display, fontWeight = FontWeight.Bold)
         if (subtitle.isNotEmpty()) {
             Spacer(Modifier.width(8.dp))
             Text(subtitle, color = Fg3, fontSize = META)
@@ -118,17 +121,27 @@ internal fun Dot(color: Color, size: Dp = 7.dp) {
     Box(Modifier.size(size).background(color, CircleShape))
 }
 
+/** Coloured dot + plain text. The text only takes a colour for a problem. */
 @Composable
-internal fun Pill(text: String, color: Color, dot: Boolean = false) {
+internal fun StateLabel(text: String, dot: Color, textColor: Color = Fg, modifier: Modifier = Modifier) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        Dot(dot, 8.dp)
+        Spacer(Modifier.width(7.dp))
+        Text(text, color = textColor, fontSize = META, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** One segment per state, sized by how many accounts are in it. */
+@Composable
+internal fun StateBar(accounts: List<Acc>, running: Boolean) {
+    val groups = accounts.groupBy { it.status }.map { (status, list) -> Triple(status, list.size, toneOf(status, running)) }
+        .sortedWith(compareBy({ it.third.ordinal }, { -it.second }))
     Row(
-        Modifier.background(color.copy(alpha = 0.13f), RoundedCornerShape(RADIUS_PILL)).padding(horizontal = 8.dp, vertical = 3.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
+            .semantics { contentDescription = groups.joinToString { "${it.second} ${it.first}" } },
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        if (dot) {
-            Dot(color, 6.dp)
-            Spacer(Modifier.width(5.dp))
-        }
-        Text(text, color = color, fontSize = MICRO, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
+        groups.forEach { (_, n, tone) -> Box(Modifier.weight(n.toFloat()).fillMaxHeight().background(tone.color)) }
     }
 }
 
@@ -205,7 +218,6 @@ internal fun ActionChip(
     color: Color = Fg2,
     busy: Boolean = false,
     enabled: Boolean = true,
-    showLabel: Boolean = true,
     onClick: () -> Unit,
 ) {
     Row(
@@ -215,85 +227,25 @@ internal fun ActionChip(
             .background(Surface3)
             .clickable(enabled = enabled && !busy, role = Role.Button) { onClick() }
             .alpha(if (enabled || busy) 1f else 0.4f)
-            .padding(horizontal = if (showLabel) 9.dp else 8.dp, vertical = 6.dp),
+            .padding(horizontal = 9.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (busy) Spinner(color, 13.dp) else Icon(icon, color, 14.dp)
-        if (showLabel) {
-            Spacer(Modifier.width(5.dp))
-            Text(text, color = color, fontSize = MICRO, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
-        }
+        Spacer(Modifier.width(5.dp))
+        Text(text, color = color, fontSize = META, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
     }
 }
 
 @Composable
 internal fun Switch(on: Boolean) {
     val track by animateColorAsState(if (on) Accent else Surface4, label = "track")
-    val thumb by animateColorAsState(if (on) OnAccent else Fg3, label = "thumb")
+    val thumb by animateColorAsState(if (on) OnAccent else Fg2, label = "thumb")
     val bias by animateFloatAsState(if (on) 1f else -1f, label = "bias")
     Box(
         Modifier.width(40.dp).height(22.dp).background(track, RoundedCornerShape(11.dp)).padding(3.dp),
         contentAlignment = BiasAlignment(bias, 0f),
     ) {
         Box(Modifier.size(16.dp).background(thumb, CircleShape))
-    }
-}
-
-@Composable
-internal fun ToggleRow(label: String, description: String, on: Boolean, onChange: (Boolean) -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(RADIUS_SM))
-            .clickable(role = Role.Switch) { onChange(!on) }
-            .padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(label, color = Fg, fontSize = BODY)
-            if (description.isNotEmpty()) Text(description, color = Fg3, fontSize = MICRO)
-        }
-        Spacer(Modifier.width(12.dp))
-        Switch(on)
-    }
-}
-
-/** Single-line text field. `number` keeps only digits. */
-@Composable
-internal fun Field(
-    label: String,
-    value: String,
-    hint: String,
-    number: Boolean = false,
-    modifier: Modifier = Modifier,
-    onChange: (String) -> Unit,
-) {
-    Column(modifier) {
-        Text(label, color = Fg3, fontSize = MICRO, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Spacer(Modifier.height(5.dp))
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(min = 38.dp)
-                .background(Surface3, RoundedCornerShape(RADIUS_SM))
-                .border(1.dp, Line, RoundedCornerShape(RADIUS_SM))
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            BasicTextField(
-                value = value,
-                onValueChange = { v -> onChange(if (number) v.filter { it.isDigit() } else v) },
-                singleLine = true,
-                textStyle = TextStyle(color = Fg, fontSize = BODY),
-                cursorBrush = SolidColor(Accent),
-                keyboardOptions = KeyboardOptions(keyboardType = if (number) KeyboardType.Number else KeyboardType.Text),
-                modifier = Modifier.fillMaxWidth(),
-                decorationBox = { inner ->
-                    if (value.isEmpty()) Text(hint, color = Fg3, fontSize = BODY, maxLines = 1)
-                    inner()
-                },
-            )
-        }
     }
 }
 
@@ -344,19 +296,22 @@ internal fun Kpi(
     fraction: Float? = null,
     meterColor: Color = Accent,
 ) {
-    Card(modifier, padding = 14.dp) {
+    Card(modifier, padding = 12.dp) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(name, color = Fg3, fontSize = MICRO, maxLines = 1, modifier = Modifier.weight(1f))
-            Icon(icon, Fg3, 14.dp)
+            Icon(icon, Fg3, 13.dp)
+            Spacer(Modifier.width(6.dp))
+            Text(name, color = Fg3, fontSize = MICRO, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
         }
-        Spacer(Modifier.height(6.dp))
-        Text(value, color = Fg, fontSize = METRIC, fontWeight = FontWeight.Bold, maxLines = 1)
-        Spacer(Modifier.height(2.dp))
-        Text(note, color = Fg3, fontSize = MICRO, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.height(4.dp))
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(value, color = Fg, fontSize = METRIC, fontFamily = Display, fontWeight = FontWeight.Bold, maxLines = 1)
+            Spacer(Modifier.width(8.dp))
+            Text(note, color = Fg3, fontSize = MICRO, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(bottom = 3.dp))
+        }
         if (fraction != null) {
             val f by animateFloatAsState(fraction.coerceIn(0f, 1f), label = "meter")
-            Spacer(Modifier.height(10.dp))
-            Box(Modifier.fillMaxWidth().height(4.dp).background(Surface4, RoundedCornerShape(2.dp))) {
+            Spacer(Modifier.height(8.dp))
+            Box(Modifier.fillMaxWidth().height(3.dp).background(Surface4, RoundedCornerShape(2.dp))) {
                 Box(Modifier.fillMaxWidth(f).fillMaxHeight().background(meterColor, RoundedCornerShape(2.dp)))
             }
         }
@@ -397,3 +352,78 @@ internal fun AutoGrid(
         Grid(fit.coerceIn(1, maxColumns), items, spacing)
     }
 }
+
+/**
+ * One settings line: label + description on the left, a control on the
+ * right. `stack` puts a wide control under the text; `checked` makes the whole
+ * line a switch.
+ */
+@Composable
+internal fun SettingRow(
+    label: String,
+    description: String = "",
+    stack: Boolean = false,
+    checked: Boolean? = null,
+    onChange: (Boolean) -> Unit = {},
+    control: @Composable () -> Unit,
+) {
+    val base = Modifier.fillMaxWidth().let { m ->
+        if (checked != null) m.toggleable(checked, role = Role.Switch, onValueChange = onChange) else m
+    }.padding(horizontal = 14.dp, vertical = 10.dp)
+    if (stack) {
+        Column(base) {
+            Text(label, color = Fg, fontSize = BODY)
+            if (description.isNotEmpty()) Text(description, color = Fg3, fontSize = MICRO)
+            Spacer(Modifier.height(8.dp))
+            control()
+        }
+    } else {
+        Row(base, verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(label, color = Fg, fontSize = BODY)
+                if (description.isNotEmpty()) Text(description, color = Fg3, fontSize = MICRO)
+            }
+            Spacer(Modifier.width(14.dp))
+            control()
+        }
+    }
+}
+
+/** Small inline text box for a settings row; `number` keeps only digits. */
+@Composable
+internal fun InlineField(
+    value: String,
+    hint: String,
+    number: Boolean = true,
+    suffix: String = "",
+    modifier: Modifier = Modifier.width(110.dp),
+    onChange: (String) -> Unit,
+) {
+    Row(
+        modifier
+            .heightIn(min = 34.dp)
+            .background(Ground, RoundedCornerShape(8.dp))
+            .border(1.dp, LineStrong, RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        BasicTextField(
+            value = value,
+            onValueChange = { v -> onChange(if (number) v.filter { it.isDigit() } else v) },
+            singleLine = true,
+            textStyle = TextStyle(color = Fg, fontSize = BODY),
+            cursorBrush = SolidColor(Accent),
+            keyboardOptions = KeyboardOptions(keyboardType = if (number) KeyboardType.Number else KeyboardType.Text),
+            modifier = Modifier.weight(1f),
+            decorationBox = { inner ->
+                if (value.isEmpty()) Text(hint, color = Fg3, fontSize = BODY, maxLines = 1)
+                inner()
+            },
+        )
+        if (suffix.isNotEmpty()) {
+            Spacer(Modifier.width(6.dp))
+            Text(suffix, color = Fg3, fontSize = MICRO, maxLines = 1)
+        }
+    }
+}
+

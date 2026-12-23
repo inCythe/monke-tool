@@ -594,6 +594,30 @@ pub struct ClientProbe {
     pub banned: bool,
 }
 
+impl ClientProbe {
+    /// State to adopt this running client in after an engine restart, or
+    /// `None` when it has to be relaunched.
+    ///
+    /// logcat only holds a client's last few minutes. When its start cuts
+    /// through a teleport, what is left is the old server's teardown without
+    /// the teleport that explains it, which folds to Disconnected while the
+    /// client is playing. So Disconnected needs proof: an explicit disconnect
+    /// line, or a session seen from its ready marker to its end. A client that
+    /// is wrongly adopted is still caught by the executor watch.
+    pub fn adopt_as(&self) -> Option<ClientState> {
+        match self.state {
+            ClientState::Dead | ClientState::Banned => None,
+            ClientState::Disconnected
+                if self.last_disconnect_epoch > 0.0 || self.ready_epoch > 0.0 =>
+            {
+                None
+            }
+            ClientState::Disconnected => Some(ClientState::InGame),
+            live => Some(live),
+        }
+    }
+}
+
 impl Default for ClientProbe {
     fn default() -> Self {
         Self {
@@ -785,13 +809,13 @@ fn probe_round(
             map.insert((*pkg).to_string(), probe);
             continue;
         }
-        let prev = if fresh.contains(*pkg) {
-            crate::logscan::SessionView::default()
-        } else {
-            views.get(*pkg).cloned().unwrap_or_default()
-        };
         let evs = events.get(*pkg).map(|v| v.as_slice()).unwrap_or(&[]);
-        let view = crate::logscan::fold_from(prev, evs, now);
+        let view = crate::logscan::next_view(
+            views.get(*pkg).cloned(),
+            fresh.contains(*pkg),
+            evs,
+            now,
+        );
         probe.state = state_of(view.state);
         probe.place_id = if view.place.is_empty() {
             "0".into()
@@ -1795,6 +1819,66 @@ pub fn telemetry(cfg: &Config, pad_code: &str, name: &str) -> Result<Telemetry, 
 
 #[cfg(test)]
 mod tests {
+    use super::{ClientProbe, ClientState};
+
+    /// Probe as `probe_round` would build it from these log lines.
+    fn probe_of(lines: &[&str]) -> ClientProbe {
+        let events: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| crate::logscan::parse_line(1000.0 + i as f64, l))
+            .collect();
+        let v = crate::logscan::fold(&events, 1000.0 + lines.len() as f64);
+        ClientProbe {
+            state: super::state_of(v.state),
+            join_epoch: v.join_epoch,
+            ready_epoch: v.ready_epoch,
+            last_disconnect_epoch: v.last_disconnect.map(|d| d.epoch).unwrap_or(0.0),
+            ..Default::default()
+        }
+    }
+
+    // Marker lines of one teleport, Astral-5, 2026-12-23.
+    const TELEPORT: [&str; 8] = [
+        "2026-12-23T03:19:19.074Z,867.430847,a1fcdd50,6,Info [FLog::UgcExperienceController] UgcExperienceController: doTeleport: url",
+        "2026-12-23T03:19:19.127Z,867.483459,a1fcdd50,6,Info [FLog::UgcExperienceController] UgcExperienceController: finishTeleportWithJoinScriptPayload",
+        "2026-12-23T03:19:19.168Z,867.523865,955f5d50,6,Info [DFLog::NetworkClient] Client:Disconnect",
+        "2026-12-23T03:19:20.507Z,868.863403,93de1d50,6 [FLog::SessionTransitionFSM] Teleported.",
+        "2026-12-23T03:19:20.545Z,868.901489,93de1d50,6 [FLog::Output] ! Joining game '23940f2d' place 8349889591 at 10.0.0.1",
+        "2026-12-23T03:19:22.857Z,871.213501,941ebd50,6,Info [DFLog::NetworkClient] Client:Disconnect",
+        "2026-12-23T03:19:23.073Z,871.429565,941ebd50,7 [DFLog::MegaReplicatorLogDisconnectCleanUpLog] Destroying MegaReplicator.",
+        "2026-12-23T03:19:38.316Z,886.672302,955f5d50,6 [FLog::Output] Server RobloxGitHash: a9eee1b1c513425f",
+    ];
+
+    #[test]
+    fn playing_client_is_adopted_wherever_its_log_was_cut() {
+        let mut misread = 0;
+        for cut in 0..=TELEPORT.len() {
+            let probe = probe_of(&TELEPORT[cut..]);
+            misread += (probe.state == ClientState::Disconnected) as usize;
+            assert!(probe.adopt_as().is_some(), "cut at {cut}: {:?}", probe.state);
+        }
+        // The case that relaunched a healthy client on 2026-12-23.
+        assert!(misread > 0, "sequence no longer covers the misread");
+    }
+
+    #[test]
+    fn ended_session_is_not_adopted() {
+        let ended = |line| {
+            let mut l = TELEPORT.to_vec();
+            l.push(line);
+            probe_of(&l).adopt_as()
+        };
+        // Back to the menu long after the join.
+        assert_eq!(ended("2026-12-23T03:30:00.000Z,1500.0,1,6 [FLog::SingleSurfaceApp] setStage: (stage:Native)"), None);
+        assert_eq!(ended("2026-12-23T03:30:00.000Z,1500.0,1,6 [FLog::Network] Lost connection with reason : Disconnected"), None);
+        // An explicit drop is enough even without the join.
+        assert_eq!(probe_of(&["2026-12-23T03:30:00.000Z,1500.0,1,6 [FLog::Network] Lost connection"]).adopt_as(), None);
+        assert_eq!(ClientProbe::default().adopt_as(), None, "dead");
+        let banned = ClientProbe { state: ClientState::Banned, ..Default::default() };
+        assert_eq!(banned.adopt_as(), None);
+    }
+
     #[test]
     fn probe_scripts_stay_small_and_watch_markers() {
         for incremental in [true, false] {
