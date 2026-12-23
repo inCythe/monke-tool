@@ -1168,6 +1168,19 @@ pub fn spawn_logcat_events(
     rx
 }
 
+/// The login cookie inside raw bytes of the cookie database: the warning text
+/// up to `|_`, then the token. The next columns follow without a gap (path `/`
+/// and an expiry number), so stop at the first character a token cannot hold.
+fn cookie_in(bytes: &[u8]) -> Option<String> {
+    let text: String = bytes.iter().map(|b| *b as char).collect();
+    let value = &text[text.find("_|WARNING")?..];
+    let token = value.find("|_")? + 2;
+    let len = value[token..]
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        .unwrap_or(value.len() - token);
+    (len > 0 && value[..token].is_ascii()).then(|| value[..token + len].to_string())
+}
+
 /// Full `.ROBLOSECURITY` cookie value per package (webhook accounts file +
 /// on-device archive). The root shell writes it next to the app data and the
 /// engine reads that file directly: the shell's stdout drops large outputs.
@@ -1195,18 +1208,7 @@ pub fn cookie_values(
         );
         let _ = run_script(cfg, pad_code, &script);
         let bytes = std::fs::read(&tmp).unwrap_or_default();
-        let mut value = String::new();
-        let marker = [b'_', b'|', b'W', b'A', b'R', b'N', b'I', b'N', b'G'];
-        if let Some(pos) = bytes.windows(marker.len()).position(|w| w == marker) {
-            for b in &bytes[pos..] {
-                if b.is_ascii_graphic() {
-                    value.push(*b as char);
-                } else {
-                    break;
-                }
-            }
-        }
-        if value.starts_with("_|WARNING") {
+        if let Some(value) = cookie_in(&bytes) {
             map.insert(pkg.to_string(), value);
         }
         let _ = std::fs::remove_file(&tmp);
@@ -1875,6 +1877,16 @@ pub fn telemetry(cfg: &Config, pad_code: &str, name: &str) -> Result<Telemetry, 
 #[cfg(test)]
 mod tests {
     use super::{ClientProbe, ClientState};
+
+    #[test]
+    fn cookie_ends_where_the_next_database_column_starts() {
+        let db = b"\x00.roblox.com.ROBLOSECURITY_|WARNING:-DO-NOT-SHARE-THIS.--Items.|_CAEaAhAB.x_y-Z9//\x01\xf3 more";
+        let want = "_|WARNING:-DO-NOT-SHARE-THIS.--Items.|_CAEaAhAB.x_y-Z9";
+        assert_eq!(super::cookie_in(db).as_deref(), Some(want));
+        assert_eq!(super::cookie_in(want.as_bytes()).as_deref(), Some(want));
+        assert_eq!(super::cookie_in(b"_|WARNING:-cut"), None);
+        assert_eq!(super::cookie_in(b""), None);
+    }
 
     /// Probe as `probe_round` would build it from these log lines.
     fn probe_of(lines: &[&str]) -> ClientProbe {
