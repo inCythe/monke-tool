@@ -99,17 +99,6 @@ internal fun DashboardPage(model: AppModel, openAccounts: () -> Unit) {
             }
         }
 
-        if (model.accounts.isEmpty()) {
-            Card(Modifier.fillMaxWidth()) {
-                Text("Sign in to Roblox in each client, then scan this phone to add them.", color = Fg2, fontSize = BODY)
-                Spacer(Modifier.height(12.dp))
-                GhostButton("Open Accounts", Ico.Users, onClick = openAccounts)
-            }
-        } else {
-            AccountList(model, model.accounts, manage = false)
-        }
-
-        Spacer(Modifier.height(16.dp))
         val ramPct = model.live.ramPct10 / 10f
         val cpuPct = model.live.cpuPct.toFloat()
         AutoGrid(
@@ -127,6 +116,17 @@ internal fun DashboardPage(model: AppModel, openAccounts: () -> Unit) {
                 { m -> Kpi("CPU", "${model.live.cpuPct}%", "", Ico.Activity, m, fraction = cpuPct / 100f, meterColor = loadColor(cpuPct)) },
             ),
         )
+        Spacer(Modifier.height(14.dp))
+
+        if (model.accounts.isEmpty()) {
+            Card(Modifier.fillMaxWidth()) {
+                Text("Sign in to Roblox in each client, then scan this phone to add them.", color = Fg2, fontSize = BODY)
+                Spacer(Modifier.height(12.dp))
+                GhostButton("Open Accounts", Ico.Users, onClick = openAccounts)
+            }
+        } else {
+            AccountList(model, model.accounts, manage = false)
+        }
         Spacer(Modifier.height(24.dp))
     }
 }
