@@ -1,6 +1,6 @@
 [package]
 name = "monke-app"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2024"
 
 # `cdylib` is required for Android (cargo-apk loads it as a native lib);

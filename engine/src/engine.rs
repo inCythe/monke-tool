@@ -639,6 +639,23 @@ fn load_archive() -> AccountArchive {
         .unwrap_or_default()
 }
 
+/// The login cookie of a configured account as the monitor last read it.
+/// Opening a root shell can take 10 s on a loaded phone; this needs none.
+/// `None` when monitoring has not refreshed it in the last minutes.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn archived_cookie(user: &str) -> Option<String> {
+    recent_cookie(&load_archive(), user, now_epoch())
+}
+
+fn recent_cookie(archive: &AccountArchive, user: &str, now: i64) -> Option<String> {
+    archive
+        .accounts
+        .values()
+        .find(|e| e.active && e.username.eq_ignore_ascii_case(user))
+        .filter(|e| !e.cookie.is_empty() && now - e.last_seen < 180)
+        .map(|e| e.cookie.clone())
+}
+
 fn save_archive(archive: &AccountArchive) {
     let path = crate::model::Config::archive_path();
     let Ok(text) = serde_json::to_string_pretty(archive) else {
@@ -747,7 +764,9 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
         state::record_sample(&mut s);
     }
     let telemetry_busy = Arc::new(AtomicBool::new(false));
-    let mut last_telemetry = Instant::now();
+    // First sample right away: the first webhook message needs it.
+    let mut last_telemetry: Option<Instant> = None;
+    let loop_started = Instant::now();
 
     log(
         &shared,
@@ -1578,6 +1597,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
         if !cfg.webhook_url.trim().is_empty()
             && cfg.webhook_interval_s > 0
             && Instant::now() >= next_status
+            // Not before the phone was read once, unless that keeps failing.
+            && (phone_was_read(&shared) || loop_started.elapsed() >= Duration::from_secs(90))
             && !hook_busy.swap(true, Ordering::Relaxed)
         {
             next_status = Instant::now() + Duration::from_secs(cfg.webhook_interval_s);
@@ -1638,10 +1659,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
         }
 
         // Device telemetry, sampled off-thread so presence stays responsive.
-        if last_telemetry.elapsed() >= TELEMETRY_EVERY
+        if last_telemetry.map_or(true, |t| t.elapsed() >= TELEMETRY_EVERY)
             && !telemetry_busy.swap(true, Ordering::Relaxed)
         {
-            last_telemetry = Instant::now();
+            last_telemetry = Some(Instant::now());
             let shared2 = shared.clone();
             let stop2 = stop.clone();
             let busy = telemetry_busy.clone();
@@ -1684,6 +1705,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
     // Keep the last state briefly for the dashboard; it goes stale on its own.
     state::write_runtime_state(&shared);
     log(&shared, Level::Info, "engine stopped");
+}
+
+fn phone_was_read(shared: &SharedRef) -> bool {
+    lock(shared).telemetry.iter().any(|t| t.mem_total_mb > 0)
 }
 
 pub fn collect_telemetry(shared: &SharedRef, stop: &Arc<AtomicBool>) {
@@ -1745,13 +1770,13 @@ pub fn collect_telemetry(shared: &SharedRef, stop: &Arc<AtomicBool>) {
                 }
                 rows.push(t);
             }
+            // Keep the last numbers: zeros would read as real values.
             Err(e) => rows.push(state::Telemetry {
                 pad_code: pad.clone(),
                 name,
                 error: e,
                 checked_at: Some(Instant::now()),
-                history: prev.map(|p| p.history.clone()).unwrap_or_default(),
-                ..Default::default()
+                ..prev.cloned().unwrap_or_default()
             }),
         }
     }
@@ -1818,12 +1843,11 @@ fn status_snapshot(
         ram_pct: tel.mem_pct() * 100.0,
         ram_used_gb: tel.mem_used_mb as f32 / 1024.0,
         ram_total_gb: tel.mem_total_mb as f32 / 1024.0,
-        swap_used_gb: tel.swap_used_mb as f32 / 1024.0,
-        swap_total_gb: tel.swap_total_mb as f32 / 1024.0,
         disk_used_gb: tel.disk_used_gb,
         disk_total_gb: tel.disk_total_gb,
         temp_c: tel.temp_c,
         started: now - s.started.elapsed().as_secs() as i64,
+        now,
     };
     let place = cfg
         .accounts
@@ -2593,6 +2617,24 @@ mod tests {
 
     use super::*;
     use crate::device::ClientState;
+
+    #[test]
+    fn archived_cookie_must_be_recent_and_still_configured() {
+        let mut archive = AccountArchive::default();
+        let entry = ArchiveEntry {
+            username: "AsterXx110".into(),
+            cookie: "c".into(),
+            last_seen: 1000,
+            active: true,
+            ..Default::default()
+        };
+        archive.accounts.insert("1".into(), entry);
+        assert_eq!(recent_cookie(&archive, "asterxx110", 1100).as_deref(), Some("c"));
+        assert_eq!(recent_cookie(&archive, "AsterXx110", 1200), None);
+        assert_eq!(recent_cookie(&archive, "AsterXx120", 1100), None);
+        archive.accounts.get_mut("1").unwrap().active = false;
+        assert_eq!(recent_cookie(&archive, "AsterXx110", 1100), None);
+    }
 
     #[test]
     fn archive_text_has_only_login_fields() {

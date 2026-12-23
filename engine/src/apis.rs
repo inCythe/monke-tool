@@ -109,65 +109,69 @@ pub struct DeviceStats {
     pub ram_pct: f32,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
-    pub swap_used_gb: f32,
-    pub swap_total_gb: f32,
     pub disk_used_gb: f32,
     pub disk_total_gb: f32,
     pub temp_c: f32,
     /// When monitoring began, epoch seconds.
     pub started: i64,
+    /// When this message is made, epoch seconds.
+    pub now: i64,
 }
 
-/// Names can hold characters Discord reads as formatting.
-fn plain(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| {
-            let escape = matches!(c, '_' | '*' | '~' | '`' | '|' | '>');
-            escape.then_some('\\').into_iter().chain(Some(c))
-        })
-        .collect()
+fn code_block(lines: &[String]) -> String {
+    format!("```\n{}\n```", lines.join("\n").replace('`', "'"))
 }
 
-/// One line per account. Discord counts `<t:…:R>` up by itself, so the time
-/// stays right between two updates.
-pub fn accounts_text(rows: &[StatusRow]) -> String {
-    if rows.is_empty() {
-        return "No accounts set up yet.".into();
+fn short_time(secs: i64) -> String {
+    let m = secs.max(0) / 60;
+    if m >= 60 {
+        format!("{}h {:02}m", m / 60, m % 60)
+    } else {
+        format!("{m}m")
     }
-    rows.iter()
-        .map(|row| {
-            let state = match row.since {
-                Some(t) if row.tone == Tone::Good => format!("{}, joined <t:{t}:R>", row.state),
-                _ => row.state.clone(),
-            };
-            format!("{} **{}**\u{2003}{state}", row.tone.dot(), plain(&row.name))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
+/// One line per account: dot, name, state, time in the game.
+pub fn accounts_text(rows: &[StatusRow], now: i64) -> String {
+    if rows.is_empty() {
+        return code_block(&["No accounts set up yet".into()]);
+    }
+    let width = |f: fn(&StatusRow) -> &str| rows.iter().map(|r| f(r).chars().count()).max().unwrap_or(0);
+    let (name_w, state_w) = (width(|r| &r.name), width(|r| &r.state));
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let time = match r.since {
+                Some(t) if r.tone == Tone::Good => short_time(now - t),
+                _ => String::new(),
+            };
+            format!("{} {:name_w$}  {:state_w$}  {time}", r.tone.dot(), r.name, r.state)
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    code_block(&lines)
+}
+
+/// Both glyphs come from the same font on every platform. Block shades
+/// (`█░`) do not: Discord on Windows draws them at different heights.
 fn meter(pct: f32) -> String {
     let full = (pct.clamp(0.0, 100.0) / 12.5).round() as usize;
-    format!("`{}{}` {pct:.0}%", "█".repeat(full), "░".repeat(8 - full))
+    format!("{}{} {pct:>3.0}%", "▰".repeat(full), "▱".repeat(8 - full))
 }
 
-/// Three phone numbers side by side, each with a bar.
-fn device_fields(d: &DeviceStats) -> Vec<(String, String, bool)> {
+/// CPU, memory and storage with a bar each.
+fn device_text(d: &DeviceStats) -> String {
+    if d.ram_total_gb <= 0.0 {
+        return code_block(&["Reading the phone…".into()]);
+    }
     let disk_pct = if d.disk_total_gb > 0.0 { d.disk_used_gb / d.disk_total_gb * 100.0 } else { 0.0 };
-    let temp = if d.temp_c > 0.0 { format!("\n{:.0} °C", d.temp_c) } else { String::new() };
-    vec![
-        ("CPU".into(), format!("{}{temp}", meter(d.cpu_pct)), true),
-        (
-            "RAM".into(),
-            format!("{}\n{:.1} of {:.1} GB", meter(d.ram_pct), d.ram_used_gb, d.ram_total_gb),
-            true,
-        ),
-        (
-            "Storage".into(),
-            format!("{}\n{:.0} of {:.0} GB", meter(disk_pct), d.disk_used_gb, d.disk_total_gb),
-            true,
-        ),
-    ]
+    let temp = if d.temp_c > 0.0 { format!("  {:.0} °C", d.temp_c) } else { String::new() };
+    code_block(&[
+        format!("CPU  {}{temp}", meter(d.cpu_pct)),
+        format!("RAM  {}  {:.1}/{:.1} GB", meter(d.ram_pct), d.ram_used_gb, d.ram_total_gb),
+        format!("Disk {}  {:.0}/{:.0} GB", meter(disk_pct), d.disk_used_gb, d.disk_total_gb),
+    ])
 }
 
 /// The start place as a link. A private server link holds its access code, so
@@ -187,25 +191,16 @@ pub struct Embed {
     pub title: String,
     pub description: String,
     pub color: u32,
-    pub fields: Vec<(String, String, bool)>,
     pub footer: String,
     pub png: bool,
 }
 
 impl Embed {
     pub fn to_json(&self) -> Value {
-        let fields: Vec<Value> = self
-            .fields
-            .iter()
-            .map(|(name, value, inline)| {
-                json!({ "name": name, "value": value, "inline": inline })
-            })
-            .collect();
         let mut embed = json!({
             "title": self.title.chars().take(256).collect::<String>(),
             "description": self.description.chars().take(4000).collect::<String>(),
             "color": self.color,
-            "fields": fields,
             "footer": { "text": self.footer },
             "timestamp": iso_utc_now(),
         });
@@ -299,12 +294,18 @@ pub fn status_embed(
         parts.push(note.to_string());
     }
     if opts.accounts {
-        parts.push(accounts_text(rows));
+        parts.push(format!("**Accounts**\n{}", accounts_text(rows, stats.now)));
+    }
+    if opts.device {
+        parts.push(format!("**Phone**\n{}", device_text(stats)));
     }
     let mut facts: Vec<String> = Vec::new();
     facts.extend(place_text(place));
     if stats.started > 0 {
         facts.push(format!("monitoring since <t:{}:R>", stats.started));
+    }
+    if stats.now > 0 {
+        facts.push(format!("updated <t:{}:R>", stats.now));
     }
     if !facts.is_empty() {
         parts.push(format!("-# {}", facts.join(", ")));
@@ -312,9 +313,8 @@ pub fn status_embed(
     let version = env!("CARGO_PKG_VERSION");
     Embed {
         title,
-        description: parts.join("\n\n"),
+        description: parts.join("\n"),
         color: tone.color(),
-        fields: if opts.device { device_fields(stats) } else { Vec::new() },
         footer: if device.is_empty() {
             format!("Monke {version}")
         } else {
@@ -493,18 +493,38 @@ mod tests {
             disk_total_gb: 56.0,
             temp_c: 41.0,
             started: 1_700_000_000,
+            now: 1_700_003_900,
             ..Default::default()
         };
         status_embed("Astral-5", place, &rows(), &stats, &opts, headline, None, None)
     }
 
     #[test]
-    fn accounts_show_a_dot_the_state_and_a_live_time() {
-        let text = accounts_text(&rows());
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "🟢 **Aster\\_Xx110**\u{2003}In game, joined <t:1700000000:R>");
-        assert_eq!(lines[1], "🟠 **AsterXx120**\u{2003}Teleporting");
-        assert_eq!(accounts_text(&[]), "No accounts set up yet.");
+    fn accounts_line_up_in_a_code_block() {
+        assert_eq!(
+            accounts_text(&rows(), 1_700_003_900),
+            "```\n🟢 Aster_Xx110  In game      1h 05m\n🟠 AsterXx120   Teleporting\n```"
+        );
+        assert!(accounts_text(&[], 0).contains("No accounts set up yet"));
+    }
+
+    #[test]
+    fn phone_block_has_one_bar_per_number_and_never_shows_unread_zeros() {
+        let d = DeviceStats {
+            cpu_pct: 75.0,
+            ram_pct: 92.0,
+            ram_used_gb: 5.0,
+            ram_total_gb: 5.5,
+            disk_used_gb: 27.0,
+            disk_total_gb: 51.0,
+            temp_c: 60.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            device_text(&d),
+            "```\nCPU  ▰▰▰▰▰▰▱▱  75%  60 °C\nRAM  ▰▰▰▰▰▰▰▱  92%  5.0/5.5 GB\nDisk ▰▰▰▰▱▱▱▱  53%  27/51 GB\n```"
+        );
+        assert!(device_text(&DeviceStats::default()).contains("Reading the phone"));
     }
 
     #[test]
@@ -513,10 +533,8 @@ mod tests {
         assert_eq!(e.title, "1 of 2 accounts in game");
         assert_eq!(e.color, AMBER);
         assert!(e.description.contains("[Place 8349889591](https://www.roblox.com/games/8349889591)"));
-        let names: Vec<&str> = e.fields.iter().map(|f| f.0.as_str()).collect();
-        assert_eq!(names, ["CPU", "RAM", "Storage"]);
-        assert_eq!(e.fields[1].1, "`█████░░░` 63%\n3.5 of 5.5 GB");
-        assert_eq!(e.fields[2].1, "`████░░░░` 50%\n28 of 56 GB");
+        assert!(e.description.contains("**Phone**\n```\nCPU  ▰▰"));
+        assert!(e.description.contains("updated <t:1700003900:R>"));
         assert!(e.footer.starts_with("Astral-5, Monke "));
     }
 
@@ -533,7 +551,7 @@ mod tests {
         let opts = EmbedOptions { accounts: false, device: false };
         let e = embed_of("1", opts, Some("Rejoining AsterXx110"));
         assert_eq!(e.title, "Rejoining AsterXx110");
-        assert!(e.fields.is_empty());
+        assert!(!e.description.contains("```"));
         assert!(!e.description.contains("AsterXx120"));
     }
 

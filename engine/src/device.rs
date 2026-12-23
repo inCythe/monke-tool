@@ -1176,6 +1176,9 @@ pub fn cookie_values(
     pad_code: &str,
     packages: &[String],
 ) -> std::collections::HashMap<String, String> {
+    // The monitor and a dashboard request share one temp file per client.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = std::collections::HashMap::new();
     let mut pkgs: Vec<&str> = packages
         .iter()

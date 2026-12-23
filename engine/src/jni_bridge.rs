@@ -1353,16 +1353,17 @@ pub extern "system" fn Java_com_monke_tool_Native_accountCookie<'l>(
 ) -> jstring {
     init_logging();
     let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
-    let cfg = Config::load();
-    let cookie = cfg
-        .accounts
-        .iter()
-        .find(|a| a.username.eq_ignore_ascii_case(&name))
-        .map(|a| a.package_or_default().to_string())
-        .and_then(|pkg| {
-            crate::device::cookie_values(&cfg, &cfg.pad_code, std::slice::from_ref(&pkg)).remove(&pkg)
-        })
-        .unwrap_or_default();
+    let cookie = crate::engine::archived_cookie(&name).unwrap_or_else(|| {
+        let cfg = Config::load();
+        cfg.accounts
+            .iter()
+            .find(|a| a.username.eq_ignore_ascii_case(&name))
+            .map(|a| a.package_or_default().to_string())
+            .and_then(|pkg| {
+                crate::device::cookie_values(&cfg, &cfg.pad_code, std::slice::from_ref(&pkg)).remove(&pkg)
+            })
+            .unwrap_or_default()
+    });
     jstring_out(&mut env, &cookie)
 }
 
