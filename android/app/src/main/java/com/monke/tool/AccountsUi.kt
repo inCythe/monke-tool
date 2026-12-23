@@ -222,7 +222,7 @@ internal fun AccountsPage(model: AppModel) {
                             found = emptyList()
                             model.refreshAccounts()
                             if (err.isNotBlank()) model.toast("Log out all failed: $err", error = true)
-                            else model.toast("All accounts logged out")
+                            else model.toast("All accounts logged out. The clients are on the sign-up page.")
                         }
                     }
                 }
@@ -261,7 +261,7 @@ internal fun AccountsPage(model: AppModel) {
             AccountList(model, accs, manage = true)
             Spacer(Modifier.height(10.dp))
             Text(
-                "Stop closes a client and leaves it closed. Kill closes it, and monitoring starts it again. Log out removes the saved login.",
+                "Stop closes a client and leaves it closed. Kill closes it, and monitoring starts it again. Log out removes the saved login and opens the client on the sign-up page.",
                 color = Fg3, fontSize = META,
             )
         }

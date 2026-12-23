@@ -7,6 +7,7 @@ import android.os.IBinder
 import android.util.Base64
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.Executors
 
 /**
  * Keeps the process alive while monitoring is on. No notification: the
@@ -14,9 +15,10 @@ import java.io.File
  * partial wake lock (deviceidle whitelist is applied when monitoring starts).
  *
  * `want_running` records whether the user left monitoring on. When Android
- * kills the process (memory pressure) and restarts this sticky service, or an
- * APK update replaces the app, monitoring is resumed in place: clients that
- * are still in a game are adopted, not killed and relaunched.
+ * kills the process (memory pressure) and restarts this sticky service,
+ * monitoring is resumed in place: clients that are still in a game are
+ * adopted. Every other start (Start button, boot, APK update) closes all
+ * clients and launches them again; Stop closes them.
  */
 class MonkeService : Service() {
 
@@ -26,10 +28,10 @@ class MonkeService : Service() {
             ACTION_STOP -> {
                 prefs.edit().putBoolean(KEY_WANT_RUNNING, false).apply()
                 // Stopping touches root shells; keep it off the main thread.
-                Thread {
+                engineQueue.execute {
                     runCatching { Native.stopEngine() }
-                    stopSelf()
-                }.apply { isDaemon = true }.start()
+                    stopSelfResult(startId)
+                }
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -59,9 +61,14 @@ class MonkeService : Service() {
     /** Native.startEngine() runs root-shell probes and an account scan, so it
      *  must never block the main thread. */
     private fun startEngine(resume: Boolean) {
-        Thread {
+        engineQueue.execute {
             Native.load()
-            val refusal = runCatching { Native.startEngine(resume) }
+            // After an update Android may restart this service before the
+            // receiver asks for a clean start; that must not adopt clients.
+            val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+            val installed = packageManager.getPackageInfo(packageName, 0).lastUpdateTime
+            val updated = prefs.getLong(KEY_STARTED_BUILD, 0L) != installed
+            val refusal = runCatching { Native.startEngine(resume && !updated) }
                 .getOrElse { it.message ?: "engine failed" }
             if (refusal.isNotEmpty()) {
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -70,11 +77,11 @@ class MonkeService : Service() {
                     .apply()
                 stopSelf()
             } else {
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove(KEY_LAST_ERROR).apply()
+                prefs.edit().remove(KEY_LAST_ERROR).putLong(KEY_STARTED_BUILD, installed).apply()
                 runCatching { Native.ensureDisplay() }
                 runCatching { OrientationOverlay.applyFromConfig(this) }
             }
-        }.apply { isDaemon = true }.start()
+        }
     }
 
     /**
@@ -152,10 +159,15 @@ class MonkeService : Service() {
         const val KEY_WANT_RUNNING = "want_running"
         /** Why the last start was refused (no root, no accounts), for the UI. */
         const val KEY_LAST_ERROR = "last_error"
+        /** Install time of the build that last started monitoring. */
+        private const val KEY_STARTED_BUILD = "started_build"
         const val ACTION_START = "com.monke.tool.START"
         const val ACTION_STOP = "com.monke.tool.STOP"
         const val ACTION_RESUME = "com.monke.tool.RESUME"
         const val ACTION_COMMAND = "com.monke.tool.COMMAND"
+
+        /** Starts and stops run one at a time, in the order they were asked for. */
+        private val engineQueue = Executors.newSingleThreadExecutor()
 
         /** What the dashboard may change; never accounts or how the engine reaches the phone. */
         private val REMOTE_SETTINGS = setOf(
@@ -174,7 +186,7 @@ class MonkeService : Service() {
         fun lastError(ctx: Context): String =
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LAST_ERROR, "") ?: ""
 
-        /** Fresh start from the Start button or boot: resets every client. */
+        /** Clean start (Start button, boot, update): closes every client first. */
         fun start(ctx: Context) = send(ctx, ACTION_START)
 
         fun stop(ctx: Context) = send(ctx, ACTION_STOP)
@@ -183,13 +195,6 @@ class MonkeService : Service() {
          *  Does nothing when monitoring is off or the engine already runs. */
         fun resume(ctx: Context) {
             if (wantRunning(ctx)) send(ctx, ACTION_RESUME)
-        }
-
-        /** Start monitoring even if it was off, adopting running clients. */
-        fun startAdopting(ctx: Context) {
-            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putBoolean(KEY_WANT_RUNNING, true).apply()
-            send(ctx, ACTION_RESUME)
         }
 
         private fun send(ctx: Context, action: String) {

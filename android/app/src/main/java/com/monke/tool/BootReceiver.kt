@@ -5,8 +5,8 @@ import android.content.Context
 import android.content.Intent
 
 /**
- * After a reboot or an app update: reapplies the display settings, opens Monke
- * and starts monitoring.
+ * After a reboot or an app update: reapplies the display settings, starts
+ * monitoring from scratch and opens Monke.
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -17,14 +17,10 @@ class BootReceiver : BroadcastReceiver() {
                 Native.ensureDisplay()
                 OrientationOverlay.applyFromConfig(context)
             }
+            // A clean start: running clients are closed and launched again.
+            // Before opening Monke, whose activity asks to resume.
+            MonkeService.start(context)
             runCatching { Native.openMonke() }
-            if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-                // The Roblox clients are still playing: adopt them, reset nothing.
-                MonkeService.startAdopting(context)
-            } else {
-                // Boot: no client is running yet, so a fresh start is safe.
-                MonkeService.start(context)
-            }
             pending.finish()
         }.apply { isDaemon = true }.start()
     }

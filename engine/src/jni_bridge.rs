@@ -404,14 +404,15 @@ pub extern "system" fn Java_com_monke_tool_Native_stopEngine<'l>(
         .filter(|p| !p.is_empty())
         .collect();
     if !pkgs.is_empty() {
-        // The foreground guard exits the script (code 42) if Monke cannot be
-        // brought to the front, so the kill never hits the focused app.
-        let fg = crate::device::monke_foreground_script();
-        let kill = crate::device::kill_all_script(&pkgs);
-        let script = format!("{fg}; {kill}");
-        let res = crate::device::run_script(&cfg, &cfg.pad_code, &script);
+        let mut res = crate::device::close_clients(&cfg, &cfg.pad_code, &pkgs);
+        // A launch that was already under way opens its client after the close
+        // above: let it finish, then close again.
+        if crate::engine::launch_in_flight() {
+            crate::engine::wait_launches_done(LAUNCH_WAIT_MAX);
+            res = crate::device::close_clients(&cfg, &cfg.pad_code, &pkgs);
+        }
         match res {
-            Ok(_) => crate::state::log(
+            Ok(()) => crate::state::log(
                 &shared,
                 crate::model::Level::Action,
                 format!("monitoring stopped: closed {} client(s)", pkgs.len()),
@@ -419,7 +420,7 @@ pub extern "system" fn Java_com_monke_tool_Native_stopEngine<'l>(
             Err(e) => crate::state::log(
                 &shared,
                 crate::model::Level::Error,
-                format!("monitoring stopped: kill failed: {e}"),
+                format!("monitoring stopped, but not every client closed: {e}"),
             ),
         }
     }
@@ -1053,7 +1054,7 @@ pub extern "system" fn Java_com_monke_tool_Native_launchAccount<'l>(
     let pkg = account.package_or_default().to_string();
     let cmd = crate::device::launch_sequence(&cfg, &pkg, &server);
     crate::state::log(&shared, crate::model::Level::Action, format!("manual launch {name}"));
-    match crate::device::run_on_this_device(&cmd) {
+    match crate::device::run_client_action(&cmd) {
         Ok(_) => {
             let mut s = crate::state::lock(&shared);
             if let Some(rt) = s
@@ -1106,7 +1107,7 @@ pub extern "system" fn Java_com_monke_tool_Native_stopAccount<'l>(
     let pkg = account.package_or_default();
     let cmd = crate::device::kill_script(&cfg, pkg);
     crate::state::log(&shared, crate::model::Level::Action, format!("manual stop {name}"));
-    let res = crate::device::run_on_this_device(&cmd);
+    let res = crate::device::run_client_action(&cmd);
     let gone = crate::device::run_on_this_device(&format!("pidof {pkg} 2>/dev/null"))
         .map(|o| o.trim().is_empty())
         .unwrap_or(false);
@@ -1175,7 +1176,7 @@ pub extern "system" fn Java_com_monke_tool_Native_rejoinAccount<'l>(
     let pkg = account.package_or_default().to_string();
     let cmd = crate::device::join_command(&cfg, &pkg, &cfg.effective_server(&account), true);
     crate::state::log(&shared, crate::model::Level::Action, format!("manual rejoin {name}"));
-    match crate::device::run_on_this_device(&cmd) {
+    match crate::device::run_client_action(&cmd) {
         Ok(_) => jstring_out(&mut env, ""),
         Err(e) => jstring_out(&mut env, &e),
     }
@@ -1207,7 +1208,7 @@ pub extern "system" fn Java_com_monke_tool_Native_killAccount<'l>(
     let cfg = Config::load();
     let cmd = crate::device::kill_script(&cfg, pkg);
     crate::state::log(&shared, crate::model::Level::Action, format!("manual kill {name}"));
-    let res = crate::device::run_on_this_device(&cmd);
+    let res = crate::device::run_client_action(&cmd);
     let gone = crate::device::run_on_this_device(&format!("pidof {pkg} 2>/dev/null"))
         .map(|o| o.trim().is_empty())
         .unwrap_or(false);
@@ -1241,11 +1242,17 @@ pub extern "system" fn Java_com_monke_tool_Native_killAccount<'l>(
     }
 }
 
-/// Pauses engine launches/restarts while a manual logout is in progress.
+/// Longest wait for a launch script that is already running (it polls up to
+/// `launch_wait_s`, 30 s by default).
+const LAUNCH_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Pauses engine launches/restarts while a manual logout is in progress, and
+/// first lets a launch that is already running finish.
 struct LogoutPause;
 impl LogoutPause {
     fn new() -> Self {
         crate::engine::LOGOUT_IN_PROGRESS.store(true, Ordering::SeqCst);
+        crate::engine::wait_launches_done(LAUNCH_WAIT_MAX);
         Self
     }
 }
@@ -1306,8 +1313,8 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAccount<'l>(
         crate::model::Level::Action,
         format!("manual logout {name} ({pkg})"),
     );
-    let cmd = crate::device::logout_script(&cfg, &pkg);
-    if let Err(e) = crate::device::run_on_this_device(&cmd) {
+    let cmd = crate::device::logout_only_script(&cfg, &pkg);
+    if let Err(e) = crate::device::run_client_action(&cmd) {
         // Put the account back if we could not touch the client.
         if let Ok((restored, ())) = Config::update(|c| {
             for a in &removed {
@@ -1330,9 +1337,10 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAccount<'l>(
     crate::state::log(
         &shared,
         crate::model::Level::Action,
-        format!("account logged out: {name} ({pkg}) - client at login page"),
+        format!("account logged out: {name} ({pkg})"),
     );
-    jstring_out(&mut env, "")
+    let err = open_login_page(&shared, &pkg).err().unwrap_or_default();
+    jstring_out(&mut env, &err)
 }
 
 /// Log out every configured account/client, relaunch each to the login page,
@@ -1365,41 +1373,59 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAllAccounts<'l>(
         s.config = next_cfg.clone();
         crate::state::sync_accounts(&mut s, &next_cfg.accounts);
     }
-    // 1) stop + clear auth for every client first
+    // Log every client out first, then open them: one that fails must not
+    // keep the others signed in or closed.
+    let mut errors: Vec<String> = Vec::new();
+    let mut logged_out: Vec<&String> = Vec::new();
     for pkg in &pkgs {
-        crate::state::log(
-            &shared,
-            crate::model::Level::Action,
-            format!("manual logout all: {pkg}"),
-        );
         let cmd = crate::device::logout_only_script(&cfg, pkg);
-        if let Err(e) = crate::device::run_on_this_device(&cmd) {
-            crate::state::log(
-                &shared,
-                crate::model::Level::Error,
-                format!("manual logout all {pkg} failed: {e}"),
-            );
-            return jstring_out(&mut env, &format!("{pkg}: {e}"));
+        match crate::device::run_client_action(&cmd) {
+            Ok(_) => {
+                crate::state::log(
+                    &shared,
+                    crate::model::Level::Action,
+                    format!("logged out: {pkg}"),
+                );
+                logged_out.push(pkg);
+            }
+            Err(e) => {
+                crate::state::log(
+                    &shared,
+                    crate::model::Level::Error,
+                    format!("log out of {pkg} failed: {e}"),
+                );
+                errors.push(e);
+            }
         }
     }
-    // 2) then relaunch every client explicitly to LauncherAliasMain
-    for pkg in &pkgs {
-        let cmd = crate::device::login_launch_script(pkg);
-        if let Err(e) = crate::device::run_on_this_device(&cmd) {
-            crate::state::log(
-                &shared,
-                crate::model::Level::Error,
-                format!("manual logout all relaunch {pkg} failed: {e}"),
-            );
-            return jstring_out(&mut env, &format!("{pkg}: {e}"));
+    for pkg in logged_out {
+        if let Err(e) = open_login_page(&shared, pkg) {
+            errors.push(e);
         }
     }
-    crate::state::log(
-        &shared,
-        crate::model::Level::Action,
-        "all accounts logged out - all clients relaunched to LauncherAliasMain".to_string(),
-    );
-    jstring_out(&mut env, "")
+    jstring_out(&mut env, &errors.join("; "))
+}
+
+/// Open a logged-out client on Roblox's sign-up / log-in page.
+fn open_login_page(shared: &SharedRef, pkg: &str) -> Result<(), String> {
+    match crate::device::run_client_action(&crate::device::login_launch_script(pkg)) {
+        Ok(_) => {
+            crate::state::log(
+                shared,
+                crate::model::Level::Action,
+                format!("{pkg} opened on the sign-up page"),
+            );
+            Ok(())
+        }
+        Err(e) => {
+            crate::state::log(
+                shared,
+                crate::model::Level::Error,
+                format!("opening {pkg} after log out failed: {e}"),
+            );
+            Err(format!("logged out, but {e}"))
+        }
+    }
 }
 
 /// Background account sync, called from the Kotlin polling coroutine (IO).

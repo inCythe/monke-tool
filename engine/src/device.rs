@@ -298,6 +298,63 @@ pub fn run_on_this_device(script: &str) -> Result<String, String> {
     run_local_timeout(script, 120)
 }
 
+/// Like [`run_on_this_device`], but a script that reports it could not do its
+/// job is an error. The plain runner returns any output as a success, so a
+/// blocked close would otherwise be shown as done.
+pub fn run_client_action(script: &str) -> Result<String, String> {
+    let out = run_on_this_device(script)?;
+    match script_failure(&out) {
+        Some(why) => Err(why),
+        None => Ok(out),
+    }
+}
+
+/// The failure a client script printed, in words for the UI.
+fn script_failure(out: &str) -> Option<String> {
+    out.lines().find_map(|line| {
+        let (mark, pkg) = line.trim().split_once(' ')?;
+        match mark {
+            "BLOCKED_FOREGROUND" => Some(format!("{pkg} stayed on screen, so nothing was closed")),
+            "ALIVE" => Some(format!("{pkg} is still running")),
+            "LOGIN_KEPT" => Some(format!("the saved login of {pkg} could not be removed")),
+            "OPEN_FAILED" => Some(format!("{pkg} did not open")),
+            "BAD_TARGET" => Some(format!("{pkg} has no valid place or link")),
+            _ => None,
+        }
+    })
+}
+
+/// Close every given client and make sure none is left. Monke is brought to
+/// the front first, so the focused app is never the one being closed.
+pub fn close_clients(cfg: &Config, pad_code: &str, packages: &[String]) -> Result<(), String> {
+    let script = close_clients_script(packages);
+    let mut last = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        match run_script(cfg, pad_code, &script) {
+            Ok(out) => match script_failure(&out) {
+                None if out.lines().any(|l| l.trim() == "CLOSED") => return Ok(()),
+                None => last = "the phone did not confirm the close".into(),
+                Some(why) => last = why,
+            },
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn close_clients_script(packages: &[String]) -> String {
+    format!(
+        r#"{}; {}; {}; for p in {}; do [ -n "$(pidof $p)" ] && echo "ALIVE $p"; done; echo CLOSED"#,
+        monke_foreground_script(),
+        kill_all_script(packages),
+        wait_pids_gone_script(packages),
+        packages.join(" ")
+    )
+}
+
 pub fn run_on_this_device_timeout(script: &str, timeout_secs: u64) -> Result<String, String> {
     run_local_timeout(script, timeout_secs)
 }
@@ -1504,26 +1561,21 @@ pub fn logout_only_script(cfg: &Config, package: &str) -> String {
     let stop = kill_script(cfg, pkg);
     let wait = wait_dead_task_script(pkg);
     format!(
-        r#"{stop}; {wait}; rm -f /data/data/{pkg}/app_webview/Default/Cookies /data/data/{pkg}/app_webview/Default/Cookies-journal /data/data/{pkg}/files/appData/LocalStorage/appStorage.json; am force-stop {pkg} >/dev/null 2>&1; true"#
+        r#"{stop}; {wait}; rm -f /data/data/{pkg}/app_webview/Default/Cookies /data/data/{pkg}/app_webview/Default/Cookies-journal /data/data/{pkg}/files/appData/LocalStorage/appStorage.json; am force-stop {pkg} >/dev/null 2>&1; [ -e /data/data/{pkg}/app_webview/Default/Cookies ] && echo "LOGIN_KEPT {pkg}"; true"#
     )
 }
 
-/// Explicitly relaunch a logged-out client to its LauncherAliasMain activity
-/// (Roblox's login/startup launcher) instead of the place deep link.
+/// Open a logged-out client the way its launcher icon does, so it lands on
+/// Roblox's sign-up / log-in page (the place deep link would not). The clones
+/// use `LauncherAliasMain`, the plain Roblox app another activity, so the
+/// phone is asked which one it is.
 pub fn login_launch_script(package: &str) -> String {
     let pkg = package.trim();
     format!(
-        "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n {pkg}/com.roblox.client.startup.LauncherAliasMain >/dev/null 2>&1; true"
+        r#"A=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {pkg} 2>/dev/null | tail -1); case "$A" in {pkg}/*) ;; *) A={pkg}/com.roblox.client.startup.LauncherAliasMain ;; esac; am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$A" >/dev/null 2>&1; i=0; while [ $i -lt 50 ]; do [ -n "$(pidof {pkg})" ] && break; sleep 0.2; i=$((i+1)); done; [ -z "$(pidof {pkg})" ] && echo "OPEN_FAILED {pkg}"; true"#
     )
 }
 
-pub fn logout_script(cfg: &Config, package: &str) -> String {
-    format!(
-        "{}; {}",
-        logout_only_script(cfg, package),
-        login_launch_script(package)
-    )
-}
 
 /// Raw kill-all command for a list of packages.
 pub fn kill_all_script(packages: &[String]) -> String {
@@ -2009,7 +2061,9 @@ mod tests {
             ("monke_fg", super::monke_foreground_script()),
             ("restart", super::join_command(&cfg, "free.nokaB", "8304191830", true)),
             ("launch", super::launch_sequence(&cfg, "free.nokaB", "8304191830")),
-            ("logout", super::logout_script(&cfg, "free.nokaB")),
+            ("logout", super::logout_only_script(&cfg, "free.nokaB")),
+            ("open_login", super::login_launch_script("free.nokaB")),
+            ("close", super::close_clients_script(&["free.nokaA".into(), "free.nokaB".into()])),
             ("probe", super::probe_script(&["free.nokaA", "free.nokaB"], &["free.nokaA"], true)),
             ("probe_tail", super::probe_script(&["free.nokaA"], &[], false)),
         ];
@@ -2024,6 +2078,29 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn blocked_or_incomplete_client_scripts_are_failures() {
+        for (out, word) in [
+            ("BLOCKED_FOREGROUND free.nokaA\n", "free.nokaA stayed on screen"),
+            ("ALIVE free.nokaB\nCLOSED\n", "free.nokaB is still running"),
+            ("LOGIN_KEPT free.nokaA", "could not be removed"),
+            ("OPEN_FAILED free.nokaA", "did not open"),
+        ] {
+            assert!(super::script_failure(out).expect(out).contains(word));
+        }
+        assert_eq!(super::script_failure("CLOSED\n"), None);
+        assert_eq!(super::script_failure("12345\n"), None);
+    }
+
+    #[test]
+    fn close_foregrounds_monke_before_any_force_stop() {
+        let s = super::close_clients_script(&["free.nokaA".into(), "free.nokaB".into()]);
+        let fg = s.find("BLOCKED_FOREGROUND monke").unwrap();
+        assert!(fg < s.find("am force-stop free.nokaA").unwrap());
+        assert!(s.contains("am force-stop free.nokaB"));
+        assert!(s.len() < 4096);
     }
 
     #[test]

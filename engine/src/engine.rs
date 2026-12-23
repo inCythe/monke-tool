@@ -14,7 +14,7 @@ use crate::apis;
 use crate::device::{join_command, run_script, truncate};
 use crate::model::{fmt_duration, Account, Config, Level, Status};
 use crate::state::{self, lock, log, set_status, SharedRef};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,6 +30,51 @@ const EXEC_STALE_SECS: i64 = 12;
 /// login page. Engine actions and spawned restart threads must stay out of the
 /// way so a stale deep link cannot overwrite the login page.
 pub static LOGOUT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Engine launch scripts running right now. A script that already started
+/// cannot be called back, so Stop and Log out wait for it; otherwise the
+/// client it opens would appear after everything was closed.
+static LAUNCHES: AtomicUsize = AtomicUsize::new(0);
+
+struct LaunchGuard;
+impl LaunchGuard {
+    /// `None` once monitoring is stopping or a logout is running. Counted
+    /// before the flags are read, so whoever sets a flag sees this launch.
+    fn begin(stop: &AtomicBool) -> Option<Self> {
+        LAUNCHES.fetch_add(1, Ordering::SeqCst);
+        let guard = Self;
+        let blocked = stop.load(Ordering::SeqCst) || LOGOUT_IN_PROGRESS.load(Ordering::SeqCst);
+        (!blocked).then_some(guard)
+    }
+}
+impl Drop for LaunchGuard {
+    fn drop(&mut self) {
+        LAUNCHES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub fn launch_in_flight() -> bool {
+    LAUNCHES.load(Ordering::SeqCst) > 0
+}
+
+/// Wait until no launch script is running. False if one still is at the limit.
+pub fn wait_launches_done(limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while launch_in_flight() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
+fn still_configured(shared: &SharedRef, account: &Account) -> Option<usize> {
+    lock(shared).accounts.iter().position(|rt| {
+        rt.account.username.eq_ignore_ascii_case(&account.username)
+            && rt.account.package_or_default() == account.package_or_default()
+    })
+}
 
 /// Clients the resume pass adopted, `(pad, package, probed state)`, waiting to
 /// be seeded into the monitor loop's session views. logd prunes a spamming
@@ -174,7 +219,7 @@ impl Engine {
 
     /// Ask the worker to finish. It exits within one 500 ms tick.
     pub fn signal_stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::SeqCst);
     }
 
     /// Non-blocking shutdown: the join happens off the UI thread.
@@ -756,14 +801,9 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     pkgs.len()
                 ),
             );
-            let kill = crate::device::kill_all_script(&pkgs);
-            let fg_script = crate::device::monke_foreground_script();
-            let gone = crate::device::wait_pids_gone_script(&pkgs);
-            let _ = crate::device::run_script(
-                &cfg,
-                &cfg.pad_code,
-                &format!("{fg_script}; {kill}; {gone}"),
-            );
+            if let Err(e) = crate::device::close_clients(&cfg, &cfg.pad_code, &pkgs) {
+                log(&shared, Level::Error, format!("could not close every client: {e}"));
+            }
             guard = Guard::new(snapshot(&shared).len());
             exec_watch.clear();
             prev_session.clear();
@@ -2108,10 +2148,15 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                 .collect();
             pkg_names.sort_unstable();
             pkg_names.dedup();
-            let kill = crate::device::kill_all_script(&pkg_names);
-            let away = crate::device::monke_foreground_script();
-            let gone = crate::device::wait_pids_gone_script(&pkg_names);
-            let _ = run_script(cfg, &pad, &format!("{away}; {kill}; {gone}"));
+            match crate::device::close_clients(cfg, &pad, &pkg_names) {
+                Ok(()) => log(
+                    shared,
+                    Level::Action,
+                    format!("closed {} client(s) for a clean start", pkg_names.len()),
+                ),
+                // Each launch below closes its own client again.
+                Err(e) => log(shared, Level::Error, format!("could not close every client: {e}")),
+            }
         }
 
         log(
@@ -2132,18 +2177,24 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
         }
 
         let launch_wait = cfg.launch_wait_s.clamp(1, 120);
-        for (idx, acc, server) in queue.iter() {
+        for (_, acc, server) in queue.iter() {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            while LOGOUT_IN_PROGRESS.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+            let launch = loop {
+                if let Some(guard) = LaunchGuard::begin(stop) {
+                    break guard;
+                }
                 if !sleep_interruptible(stop, 0.5) {
                     return;
                 }
-            }
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
+            };
+            // Logged out or removed while it waited in the queue: opening the
+            // place would cover the sign-up page. Rows shift when one goes.
+            let Some(row) = still_configured(shared, acc) else {
+                continue;
+            };
+            let idx = &row;
             let pkg = acc.package_or_default();
             set_status(shared, *idx, Status::Launching, "starting client");
 
@@ -2162,7 +2213,9 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                 "{}; i=0; while [ $i -lt {ticks} ]; do P=$(pidof {pkg}); [ -n \"$P\" ] && break; sleep 0.2; i=$((i+1)); done; pidof {pkg}",
                 crate::device::launch_sequence(cfg, pkg, server)
             );
-            match run_script(cfg, &pad, &script) {
+            let launched = run_script(cfg, &pad, &script);
+            drop(launch);
+            match launched {
                 Ok(out) if !out.trim().is_empty() => {
                     set_status(shared, *idx, Status::Launching, "waiting to join");
                     log(
@@ -2214,6 +2267,9 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                     }
                     continue;
                 }
+                if still_configured(shared, acc).is_none() {
+                    break;
+                }
                 let st = crate::device::client_states(cfg, &pad, &[pkg.to_string()])
                     .ok()
                     .and_then(|m| m.get(pkg).copied())
@@ -2246,6 +2302,10 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                     return;
                 }
             }
+            let Some(row) = still_configured(shared, acc) else {
+                continue;
+            };
+            let idx = &row;
             if !joined {
                 set_status(
                     shared,
@@ -2366,7 +2426,12 @@ fn restart(
         return;
     }
     crate::device::apply_window_layout(cfg, &pad);
-    match run_script(cfg, &pad, &join_command(cfg, &package, server, true)) {
+    let Some(launch) = LaunchGuard::begin(stop) else {
+        return;
+    };
+    let launched = run_script(cfg, &pad, &join_command(cfg, &package, server, true));
+    drop(launch);
+    match launched {
         Ok(_) => {
             if LOGOUT_IN_PROGRESS.load(Ordering::Relaxed) {
                 return;
@@ -2521,6 +2586,19 @@ pub fn rejoin_now(cfg: Config, shared: SharedRef, idx: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_launch_starts_once_stopping_and_stop_sees_running_ones() {
+        use super::*;
+        let stop = AtomicBool::new(false);
+        let running = LaunchGuard::begin(&stop).expect("launch allowed");
+        assert!(launch_in_flight());
+        assert!(!wait_launches_done(Duration::from_millis(50)));
+        stop.store(true, Ordering::SeqCst);
+        assert!(LaunchGuard::begin(&stop).is_none());
+        drop(running);
+        assert!(wait_launches_done(Duration::from_millis(50)));
+    }
+
     use super::*;
     use crate::device::ClientState;
 

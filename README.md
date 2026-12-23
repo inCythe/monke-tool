@@ -22,9 +22,9 @@ executor, using a native Rust engine and a Kotlin/Compose UI.
   automatically (account `Username` / `UserId` from `appStorage.json`).
 - **Background service** — keeps monitoring alive while Roblox owns the screen
   (deviceidle whitelist + partial wake lock, no notification). If Android kills
-  the process, monitoring resumes on its own. After an APK update Monke opens
-  and starts monitoring. Both adopt the clients that are still in a game
-  instead of restarting them.
+  the process, monitoring resumes on its own and keeps the clients that are
+  still in a game. Start, a reboot and an APK update close every client and
+  launch it again; Stop closes them all.
 - **Live dashboard** — responsive Compose UI (bottom bar on portrait phones,
   icon rail or sidebar on wider screens): state, uptime, timers,
   executor state, per-account actions with progress, and a filterable log.
