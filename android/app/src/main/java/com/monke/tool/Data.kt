@@ -23,6 +23,8 @@ internal data class Acc(
     val userId: String = "",
     /** The client's app is running, whatever the account's status says. */
     val open: Boolean = false,
+    /** See [Client.outside]. */
+    val outside: Boolean = false,
 )
 
 internal data class LogLine(val at: String, val level: String, val msg: String)
@@ -48,7 +50,7 @@ internal fun readAccounts(): List<Acc> =
         .split(RS).filter { it.isNotBlank() }.mapNotNull { rec ->
             val f = rec.split(US)
             if (f.size >= 4) {
-                Acc(f[0], f[1], f[2], f[3], f.getOrNull(4)?.trim().orEmpty(), f.getOrNull(5)?.trim().orEmpty(), open = f.getOrNull(6)?.trim() == "1")
+                Acc(f[0], f[1], f[2], f[3], f.getOrNull(4)?.trim().orEmpty(), f.getOrNull(5)?.trim().orEmpty(), open = f.getOrNull(6)?.trim() == "1", outside = f.getOrNull(7)?.trim() == "1")
             } else {
                 null
             }
@@ -59,7 +61,7 @@ internal fun readOthers(): List<Client> =
     runCatching { Native.otherClients() }.getOrDefault("")
         .split(RS).filter { it.isNotBlank() }.mapNotNull { rec ->
             val f = rec.split(US)
-            if (f.size >= 2) Client(f[0], null, f[1], open = f[1] != "Closed") else null
+            if (f.size >= 2) Client(f[0], null, f[1], open = f[1] != "Closed", outside = f.getOrNull(2)?.trim() == "1") else null
         }
 
 internal fun readFound(): List<Acc> =
@@ -127,3 +129,17 @@ internal fun nextTimerBases(prev: Map<String, TimerBase>, accs: List<Acc>, now: 
     }
     return out
 }
+
+/** A published version of Monke. */
+internal data class Version(val code: Int, val name: String, val mb: Long, val notes: String)
+
+/** From 0.6.2 on Monke can update itself. */
+internal const val FIRST_WITH_UPDATE = 15
+
+internal fun readVersions(json: String): List<Version> = runCatching {
+    val all = org.json.JSONArray(json)
+    List(all.length()) { i ->
+        val o = all.getJSONObject(i)
+        Version(o.getInt("code"), o.getString("name"), o.optLong("size") / 1_000_000, o.optString("notes"))
+    }
+}.getOrDefault(emptyList())

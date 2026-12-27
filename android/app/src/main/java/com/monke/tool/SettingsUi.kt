@@ -75,8 +75,7 @@ private class SettingsForm {
     var lowMem by mutableStateOf("0")
     var checkBan by mutableStateOf(false)
     var checkLocked by mutableStateOf(true)
-    var panel by mutableStateOf(true)
-    var autoLayout by mutableStateOf(true)
+    var clientHeight by mutableStateOf(720)
     var webhook by mutableStateOf("")
     var webhookInterval by mutableStateOf("300")
     var webhookPing by mutableStateOf("")
@@ -106,8 +105,7 @@ private class SettingsForm {
         lowMem = o.optInt("low_mem_pct", 0).toString()
         checkBan = o.optBoolean("check_ban", false)
         checkLocked = o.optBoolean("check_locked", true)
-        panel = o.optBoolean("panel", true)
-        autoLayout = o.optBoolean("auto_layout", true)
+        clientHeight = o.optInt("client_height", 720)
         webhook = o.optString("webhook_url", "")
         webhookInterval = o.optLong("webhook_interval_s", 300).toString()
         webhookPing = o.optString("webhook_ping", "")
@@ -142,8 +140,7 @@ private class SettingsForm {
             .put("low_mem_pct", i(lowMem, 0))
             .put("check_ban", checkBan)
             .put("check_locked", checkLocked)
-            .put("panel", panel)
-            .put("auto_layout", autoLayout)
+            .put("client_height", clientHeight)
             .put("webhook_url", webhook.trim())
             .put("webhook_interval_s", l(webhookInterval, 300))
             .put("webhook_ping", webhookPing.trim())
@@ -169,7 +166,6 @@ private enum class Group(val title: String, val icon: Ico) {
     Monitor("Monitoring", Ico.Activity),
     Discord("Discord", Ico.Bell),
     Display("Display", Ico.Phone),
-    Inside("Inside Monke", Ico.Scan),
     Update("Update", Ico.Download),
 }
 
@@ -277,8 +273,22 @@ internal fun SettingsPage(model: AppModel) {
                 { SwitchRow("Close clients before the first launch", "Gives monitoring a clean start", f.kills) { v -> edit { f.kills = v } } },
             )
             Group.Clients -> Rows(
-                { SwitchRow("Side panel", "Buttons for every client, at the right edge, while monitoring is on", f.panel) { v -> edit { f.panel = v } } },
-                { SwitchRow("Arrange clients by itself", "Every client opens in its own place, also when monitoring starts", f.autoLayout) { v -> edit { f.autoLayout = v } } },
+                {
+                    SettingRow("Picture size", "Of each client. Smaller is lighter for the phone. Used from the next start of monitoring.", stack = compact) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(720 to "1280 × 720", 540 to "960 × 540", 360 to "640 × 360").forEach { (h, text) ->
+                                val on = f.clientHeight == h
+                                Text(
+                                    text, color = if (on) Fg else Fg2, fontSize = META, maxLines = 1,
+                                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                                    modifier = Modifier.clip(RoundedCornerShape(RADIUS_SM)).background(if (on) Surface4 else Color.Transparent)
+                                        .selectable(on, role = Role.RadioButton) { edit { f.clientHeight = h } }
+                                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                                )
+                            }
+                        }
+                    }
+                },
             )
             Group.Launch -> Rows(
                 { NumberRow("Launch timeout", "Restart a client that is not in game by then", f.timeout, "180", "s") { v -> edit { f.timeout = v } } },
@@ -354,30 +364,7 @@ internal fun SettingsPage(model: AppModel) {
                     }
                 },
             )
-            Group.Inside -> InsideSettings(model)
-            Group.Update -> {
-                LaunchedEffect(Unit) { if (model.newVersion.isEmpty()) model.checkUpdate() }
-                val new = model.newVersion
-                Rows(
-                    {
-                        SettingRow("Monke ${model.versionName}", model.updateText, stack = compact) {
-                            if (new.isEmpty()) {
-                                GhostButton("Check for updates", Ico.Refresh, busy = model.updateBusy) { model.checkUpdate() }
-                            } else {
-                                PrimaryButton("Update to $new", Ico.Download, danger = false, busy = model.updateBusy) { model.installUpdate() }
-                            }
-                        }
-                    },
-                )
-                if (new.isNotEmpty()) {
-                    Spacer(Modifier.height(10.dp))
-                    if (model.newNotes.isNotEmpty()) {
-                        Text(model.newNotes, color = Fg2, fontSize = META)
-                        Spacer(Modifier.height(6.dp))
-                    }
-                    Text("Updating closes your Roblox clients. Monke then opens again and starts monitoring.", color = Fg3, fontSize = MICRO)
-                }
-            }
+            Group.Update -> VersionList(model)
         }
     }
     val defaults: @Composable () -> Unit = {
@@ -446,4 +433,43 @@ internal fun SettingsPage(model: AppModel) {
             }
         }
     }
+}
+
+/** Every version on GitHub; any of them can be installed, also an older one. */
+@Composable
+private fun VersionList(model: AppModel) {
+    LaunchedEffect(Unit) { if (model.versions.isEmpty()) model.checkVersions() }
+    val (armed, confirm) = rememberConfirm()
+    val newest = model.versions.firstOrNull()
+    ListCard {
+        SettingRow("Monke ${model.versionName}", model.updateText) {
+            if (newest != null && newest.code > model.versionCode) {
+                PrimaryButton("Update to ${newest.name}", Ico.Download, danger = false, busy = model.updateBusy) { model.install(newest) }
+            } else {
+                GhostButton("Check for updates", Ico.Refresh, busy = model.updateBusy) { model.checkVersions() }
+            }
+        }
+    }
+    if (model.versions.isEmpty()) return
+    Spacer(Modifier.height(16.dp))
+    Section("All versions", "Your accounts and settings stay")
+    Spacer(Modifier.height(8.dp))
+    ListCard {
+        model.versions.forEachIndexed { i, v ->
+            val note = if (v.code < FIRST_WITH_UPDATE) "${v.notes} It can’t update itself: come back from the GitHub page.".trim() else v.notes
+            SettingRow(v.name, note) {
+                if (v.code == model.versionCode) {
+                    StateLabel("Installed", Ok)
+                } else {
+                    val sure = armed == v.name
+                    GhostButton(if (sure) "Sure?" else "Install", Ico.Download, color = if (sure) Err else Fg, enabled = !model.updateBusy) {
+                        if (confirm(v.name)) model.install(v)
+                    }
+                }
+            }
+            if (i < model.versions.lastIndex) Divider()
+        }
+    }
+    Spacer(Modifier.height(10.dp))
+    Text("Installing closes your Roblox clients. Monke then opens again and starts monitoring.", color = Fg3, fontSize = MICRO)
 }

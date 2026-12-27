@@ -31,7 +31,7 @@
   "exec_check": true,
   "exec_wait_s": 180,
   "low_mem_pct": 0,
-  "focus_guard": true,
+  "client_height": 720,
   "check_ban": false,
   "webhook_url": "",
   "webhook_interval_s": 300,

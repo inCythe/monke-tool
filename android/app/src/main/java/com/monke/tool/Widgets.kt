@@ -2,6 +2,7 @@ package com.monke.tool
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,15 +21,21 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
@@ -46,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 
 /** The yellow tile that stands for Monke. */
 @Composable
@@ -140,20 +148,6 @@ internal fun StateLabel(text: String, dot: Color, textColor: Color = Fg, modifie
     }
 }
 
-/** One segment per state, sized by how many accounts are in it. */
-@Composable
-internal fun StateBar(accounts: List<Acc>, running: Boolean) {
-    val groups = accounts.groupBy { it.status }.map { (status, list) -> Triple(status, list.size, toneOf(status, running)) }
-        .sortedWith(compareBy({ it.third.ordinal }, { -it.second }))
-    Row(
-        Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
-            .semantics { contentDescription = groups.joinToString { "${it.second} ${it.first}" } },
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        groups.forEach { (_, n, tone) -> Box(Modifier.weight(n.toFloat()).fillMaxHeight().background(tone.color)) }
-    }
-}
-
 @Composable
 internal fun Spinner(color: Color, size: Dp = 14.dp) {
     CircularProgressIndicator(modifier = Modifier.size(size), color = color, strokeWidth = 2.dp, trackColor = Color.Transparent)
@@ -219,29 +213,77 @@ internal fun GhostButton(
     }
 }
 
-/** Compact per-account action: icon + label, spinner while its call runs. */
+/** A square button with only an icon; [label] is read out. */
 @Composable
-internal fun ActionChip(
-    text: String,
-    icon: Ico,
-    color: Color = Fg2,
-    busy: Boolean = false,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-) {
-    Row(
-        Modifier
-            .heightIn(min = 30.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(Surface3)
-            .clickable(enabled = enabled && !busy, role = Role.Button) { onClick() }
-            .alpha(if (enabled || busy) 1f else 0.4f)
-            .padding(horizontal = 7.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (busy) Spinner(color, 12.dp) else Icon(icon, color, 12.dp)
-        Spacer(Modifier.width(4.dp))
-        Text(text, color = color, fontSize = MICRO, letterSpacing = 0.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
+internal fun IconAction(icon: Ico, label: String, color: Color = Fg, enabled: Boolean = true, plain: Boolean = false, onClick: () -> Unit) {
+    Box(
+        Modifier.size(32.dp).clip(RoundedCornerShape(RADIUS_SM))
+            .background(if (plain) Color.Transparent else Surface3)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label }
+            .alpha(if (enabled) 1f else 0.4f),
+        contentAlignment = Alignment.Center,
+    ) { Icon(icon, color, 15.dp) }
+}
+
+/** Two-tap confirmation: the first tap arms the button for 3 s. */
+@Composable
+internal fun rememberConfirm(): Pair<String?, (String) -> Boolean> {
+    var armed by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(armed) {
+        if (armed != null) {
+            delay(3_000)
+            armed = null
+        }
+    }
+    return armed to { key: String ->
+        if (armed == key) {
+            armed = null
+            true
+        } else {
+            armed = key
+            false
+        }
+    }
+}
+
+/** `ask`: the first tap turns the line into "Sure?". */
+internal class MenuItem(
+    val label: String, val icon: Ico, val ask: Boolean = false, val danger: Boolean = false, val enabled: Boolean = true, val onClick: () -> Unit,
+)
+
+/** Three dots that open a short list of actions. */
+@Composable
+internal fun DotsMenu(label: String, items: List<MenuItem>, busy: Boolean = false) {
+    var open by remember { mutableStateOf(false) }
+    val (armed, confirm) = rememberConfirm()
+    Box {
+        if (busy) Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) { Spinner(Fg2) }
+        else IconAction(Ico.More, label, Fg2, plain = true) { open = true }
+        DropdownMenu(
+            open, { open = false }, containerColor = Surface3, shape = RoundedCornerShape(RADIUS),
+            border = BorderStroke(1.dp, LineStrong), tonalElevation = 0.dp, shadowElevation = 0.dp,
+        ) {
+            items.forEach { i ->
+                val sure = armed == i.label
+                val color = if (sure || i.danger) Err else Fg
+                Row(
+                    Modifier.widthIn(min = 150.dp).heightIn(min = 38.dp)
+                        .clickable(enabled = i.enabled, role = Role.Button) {
+                            if (!i.ask || confirm(i.label)) {
+                                open = false
+                                i.onClick()
+                            }
+                        }
+                        .alpha(if (i.enabled) 1f else 0.4f).padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(i.icon, color, 15.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text(if (sure) "Sure?" else i.label, color = color, fontSize = BODY, maxLines = 1)
+                }
+            }
+        }
     }
 }
 
@@ -264,11 +306,12 @@ internal fun Banner(
     title: String,
     body: String,
     action: String? = null,
+    modifier: Modifier = Modifier,
     onAction: () -> Unit = {},
 ) {
     val compact = LocalWidthClass.current == WidthClass.Compact
     Row(
-        Modifier
+        modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(RADIUS))
             .background(color.copy(alpha = 0.08f))
@@ -294,39 +337,6 @@ internal fun Banner(
     }
 }
 
-/** Metric tile; `fraction` (0..1) draws a thin meter under the value. */
-@Composable
-internal fun Kpi(
-    name: String,
-    value: String,
-    note: String,
-    icon: Ico,
-    modifier: Modifier = Modifier,
-    fraction: Float? = null,
-    meterColor: Color = Accent,
-) {
-    Card(modifier, padding = 12.dp) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(icon, Fg3, 13.dp)
-            Spacer(Modifier.width(6.dp))
-            Text(name, color = Fg3, fontSize = MICRO, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-        }
-        Spacer(Modifier.height(4.dp))
-        Row(verticalAlignment = Alignment.Bottom) {
-            Text(value, color = Fg, fontSize = METRIC, fontFamily = Display, fontWeight = FontWeight.Bold, maxLines = 1)
-            Spacer(Modifier.width(8.dp))
-            Text(note, color = Fg3, fontSize = MICRO, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(bottom = 3.dp))
-        }
-        if (fraction != null) {
-            val f by animateFloatAsState(fraction.coerceIn(0f, 1f), label = "meter")
-            Spacer(Modifier.height(8.dp))
-            Box(Modifier.fillMaxWidth().height(3.dp).background(Surface4, RoundedCornerShape(2.dp))) {
-                Box(Modifier.fillMaxWidth(f).fillMaxHeight().background(meterColor, RoundedCornerShape(2.dp)))
-            }
-        }
-    }
-}
-
 /**
  * Lays children out in `columns` equal-width columns, row by row. Used for
  * KPI tiles, settings cards and field groups so they reflow with the width.
@@ -345,20 +355,6 @@ internal fun Grid(
                 repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
-    }
-}
-
-/** Grid whose column count follows the available width (`minItem` each). */
-@Composable
-internal fun AutoGrid(
-    minItem: Dp,
-    maxColumns: Int,
-    items: List<@Composable (Modifier) -> Unit>,
-    spacing: Dp = 12.dp,
-) {
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val fit = ((maxWidth + spacing) / (minItem + spacing)).toInt()
-        Grid(fit.coerceIn(1, maxColumns), items, spacing)
     }
 }
 

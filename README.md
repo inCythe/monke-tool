@@ -13,21 +13,22 @@ executor, using a native Rust engine and a Kotlin/Compose UI.
 ## Features
 
 - **Auto-rejoin** — per-client state from the Roblox client's own logcat
-  output (in game / teleporting / disconnected / banned / dead), safe switch
-  away → kill → deep-link launch. No presence API needed.
+  output (in game / teleporting / disconnected / banned / dead), close →
+  deep-link launch. No presence API needed.
 - **Executor check** — a Lua heartbeat runs inside the executor; a missing or
   silent heartbeat marks the account *Not loaded* and restarts the client after
   `exec_wait_s` (debounced, so a single missed poll does not flip the state).
 - **Multi-account** — every logged-in client on the phone is detected
   automatically (account `Username` / `UserId` from `appStorage.json`).
-- **Background service** — keeps monitoring alive while Roblox owns the screen
+- **Clients inside Monke** — every client runs on a screen of its own (a virtual
+  display) and shows up as a live card. Tap one to play in it.
+- **Background service** — keeps monitoring alive
   (deviceidle whitelist + partial wake lock, no notification). If Android kills
   the process, monitoring resumes on its own and keeps the clients that are
   still in a game. Start, a reboot and an APK update close every client and
   launch it again; Stop closes them all.
-- **Live dashboard** — responsive Compose UI (bottom bar on portrait phones,
-  icon rail or sidebar on wider screens): state, uptime, timers,
-  executor state, per-account actions with progress, and a filterable log.
+- **Any version, any time** — Settings → Update lists every published version;
+  each has its own GitHub release, and older ones can be installed again.
 - **No accessibility hacks** — a 1x1 transparent overlay only forces landscape.
 - **Discord webhooks** (optional) and per-account place overrides.
 
@@ -67,9 +68,10 @@ executor, using a native Rust engine and a Kotlin/Compose UI.
   ready/teleport/disconnect markers. The engine keeps a single writer for
   every resolved state (`Online` / `Teleporting` / `Backgrounded` /
   `Restarting` / `Disconnected` / `Offline`) with monotonic timers.
-- **Foreground switching** resumes existing tasks with
-  `am start -f 0x10020000`; launching uses a direct VIEW deep link to
-  `<pkg>/com.roblox.client.ActivityProtocolLaunch`.
+- **Screens**: `ScreenHelper` is a small process started from the root shell. It
+  owns one virtual display per client, so clients keep running while Android
+  restarts Monke. Launching is a VIEW deep link to
+  `<pkg>/com.roblox.client.ActivityProtocolLaunch` with `--display <n>`.
 - **Executor heartbeat**: `engine::HEARTBEAT_LUA` is installed into every
   autoexec folder and writes `monke_exec_<user>.json` every 0.5 s once the game
   is loaded and `LocalPlayer` exists.
@@ -131,7 +133,6 @@ Post-install on a phone:
 
 ```bash
 cmd appops set com.monke.tool SYSTEM_ALERT_WINDOW allow
-cmd appops set com.monke.tool GET_USAGE_STATS allow
 ```
 
 Then open Monke and press **Start monitoring** (or reboot: the boot receiver
@@ -151,6 +152,7 @@ Saved on the phone at
 | `exec_wait_s` | seconds to wait for the heartbeat after joining |
 | `launch_timeout` | max seconds to wait for a client launch |
 | `poll_secs` | state poll interval |
+| `client_height` | height in pixels of each client's screen, 240 to 1080 |
 | `kill_all_before_launch` | stop every client before the queue starts |
 | `kill_all_after_min` | scheduled full restart period (0 = off) |
 | `webhook_url` | optional Discord webhook |
@@ -161,13 +163,13 @@ Saved on the phone at
 cd engine && cargo test --lib
 ```
 
-Unit tests cover the state resolver, foreground scripts (`sh -n` parse check),
+Unit tests cover the state resolver, client scripts (run with stand-in commands),
 teleport/disconnect handling, icon rendering and executor-heartbeat debouncing.
 
 ## Notes
 
 - Root is required (`su`, or a vendor wrapper such as `/system/bin/vu` on cloud
-  phones). Without root the dashboard shows a blocking warning and Start refuses.
+  phones). Without root the app shows a blocking warning and Start refuses.
 - Cloud phones that expose `/system/bin/vu` work the same way as Magisk `su`.
 - Logs: `logcat -d | grep monke_app`.
 

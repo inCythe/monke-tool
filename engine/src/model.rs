@@ -251,11 +251,9 @@ pub struct Config {
     /// Ask Roblox now and then whether an account is locked or signed out, and
     /// stop restarting it then.
     pub check_locked: bool,
-    /// Put every client in its place when it opens.
-    pub auto_layout: bool,
-    /// Show Monke's panel at the right edge; `panel_narrow` = folded.
-    pub panel: bool,
-    pub panel_narrow: bool,
+    /// Height in pixels of each client's screen inside Monke (always 16:9).
+    /// Smaller is lighter for the phone.
+    pub client_height: u32,
     /// Which changed defaults this file already has, see [`Config::parse`].
     /// Missing means none.
     #[serde(default)]
@@ -303,9 +301,7 @@ impl Default for Config {
             low_mem_pct: 0,
             check_ban: false,
             check_locked: true,
-            auto_layout: true,
-            panel: true,
-            panel_narrow: false,
+            client_height: 720,
             defaults_rev: DEFAULTS_REV,
             launch_in_game_delay_s: 10,
             landscape: true,
@@ -634,7 +630,7 @@ mod tests {
 
     #[test]
     fn a_changed_default_reaches_an_old_config_once() {
-        let old = r#"{"check_ban":true,"low_mem_pct":8,"launch_timeout":99,"keep_front":true}"#;
+        let old = r#"{"check_ban":true,"low_mem_pct":8,"launch_timeout":99,"keep_front":true,"panel":true,"auto_layout":false}"#;
         let mut cfg = Config::parse(old).unwrap();
         assert_eq!((cfg.check_ban, cfg.low_mem_pct, cfg.launch_timeout), (false, 0, 99));
         // Turned on again by hand: stays.

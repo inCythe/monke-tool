@@ -20,15 +20,19 @@ object Native {
 
     external fun version(): String
 
-    // A client on a screen of its own (test). All answer "OK …" or "ERR reason".
-    external fun insideHelper(apk: String, secret: String, uid: Int): String
-    /** "OK screens|what Android said" */
-    external fun insideOpen(pkg: String, display: Int): String
-    external fun insideJoin(pkg: String, display: Int): String
-    /** "OK others open before|after" */
-    external fun insideClose(pkg: String, display: Int): String
-    /** "OK screens|last words of the helper" */
-    external fun insideLook(pkg: String): String
+    // The clients' own screens, see [Screens] and `screens.rs`.
+    /** Starts the helper that owns them; "" or why it can't. */
+    external fun screenHelper(apk: String, secret: String, uid: Int, build: Int): String
+    /** What the helper wrote last. */
+    external fun screenHelperWords(): String
+    /** "package=number:WxH,…"; "" = being made, "off" = there are none. */
+    external fun setScreens(spec: String)
+    /** "width|height|density" from the settings. */
+    external fun screenSize(): String
+    /** Packages, separated by commas. */
+    external fun installedClients(): String
+    /** Adds a line to Activity. */
+    external fun note(text: String, bad: Boolean)
 
     /**
      * Starts the engine; returns "" on success or a reason it refused.
@@ -48,25 +52,17 @@ object Native {
     /** Probe root again after the user grants it; returns the new summary. */
     external fun reprobeRoot(): String
 
-    /** Records joined by U+001E, fields by U+001F: user, status, uptime, package, exec, timer. */
+    /** Records joined by U+001E, fields by U+001F: user, status, uptime, package, exec, timer, open, outside. */
     external fun accounts(): String
 
-    /** Clients nobody is signed in to: package U+001F "Signed out" or "Closed", joined by U+001E. */
+    /** Clients nobody is signed in to: package, "Signed out" or "Closed", outside; U+001F and U+001E. */
     external fun otherClients(): String
     /** Open or restart, and close, such a client. "" on success. */
     external fun openClient(pkg: String): String
     external fun closeClient(pkg: String): String
-    /** Bring an open client, or all of them, in front of everything else. */
-    external fun frontClient(pkg: String): String
-    external fun frontAllClients(): String
-
-    /** Whether a client covers the place of the panel. */
-    external fun panelCovered(): Boolean
-
     /** Every client, signed in or not. Closed ones stay closed until someone opens them. */
     external fun openAllClients(signedOut: Boolean): String
     external fun closeAllClients(): String
-    /** Keep Monke in front although "keep clients in front" is on, until a client is used. */
     /** Asks Roblox whether the account can play; "" when it answered. */
     external fun checkAccount(user: String): String
 
@@ -120,10 +116,10 @@ object Native {
     /** BootReceiver: open Monke via `am start com.monke.tool/.MainActivity`. */
     external fun openMonke(): String
 
-    /** Newer release as JSON (code, name, size, notes), "" when up to date, "ERR reason" otherwise. */
-    external fun checkUpdate(currentCode: Int): String
-    /** Downloads and installs it; Android ends the app on success, else the reason comes back. */
-    external fun installUpdate(currentCode: Int, dir: String): String
+    /** Every published version, newest first: JSON array of code, name, size, notes; else "ERR reason". */
+    external fun versions(): String
+    /** Downloads and installs one, newer or older; Android ends the app on success, else the reason comes back. */
+    external fun installVersion(code: Int, dir: String): String
     /** Percent downloaded, 100 while installing. */
     external fun updateProgress(): Int
 }

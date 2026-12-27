@@ -47,14 +47,12 @@ class MonkeService : Service() {
             ACTION_START -> {
                 // An old refusal would read as this start's.
                 prefs.edit().putBoolean(KEY_WANT_RUNNING, true).remove(KEY_LAST_ERROR).apply()
-                PanelOverlay.start(this)
                 startEngine(resume = false)
             }
             ACTION_COMMAND -> {
                 // The process may have been restarted just for this command:
                 // pick monitoring back up if it was left on (no-op if running).
                 if (prefs.getBoolean(KEY_WANT_RUNNING, false)) {
-                    PanelOverlay.start(this)
                     startEngine(resume = true)
                 }
                 runCommand(intent, startId)
@@ -67,7 +65,6 @@ class MonkeService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                PanelOverlay.start(this)
                 startEngine(resume = true)
             }
         }
@@ -84,7 +81,10 @@ class MonkeService : Service() {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             val installed = packageManager.getPackageInfo(packageName, 0).lastUpdateTime
             val updated = prefs.getLong(KEY_STARTED_BUILD, 0L) != installed
-            val refusal = runCatching { Native.startEngine(resume && !updated) }
+            val again = resume && !updated
+            // Before the first launch. A clean start closes the clients anyway.
+            runCatching { Screens.ensure(this, resize = !again) }
+            val refusal = runCatching { Native.startEngine(again) }
                 .getOrElse { it.message ?: "engine failed" }
             if (refusal.isNotEmpty()) {
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -105,8 +105,7 @@ class MonkeService : Service() {
      * over a root shell): `am startservice -n com.monke.tool/.MonkeService
      * -a com.monke.tool.COMMAND --es op <op> [--es user <name>] --es id <id>`.
      * The engine code that the app's own buttons use does the work, so every
-     * kill goes through the foreground guard and every config write through
-     * the config lock. The result lands in `files/cmd/<id>` as `OK <msg>` or
+     * config write goes through the config lock. The result lands in `files/cmd/<id>` as `OK <msg>` or
      * `ERR <msg>`; the caller reads and deletes it. Op `settings` takes
      * `--es data <base64 JSON>` with only the keys to change; op `cookie` takes
      * a public key there and answers encrypted for it (see [sealFor]).
@@ -118,6 +117,7 @@ class MonkeService : Service() {
         Thread {
             Native.load()
             var reply = "$op ${user.ifEmpty { "all" }}"
+            if (op in OPENS) runCatching { Screens.ensure(this) }
             val err = runCatching {
                 when (op) {
                     "launch" -> Native.launchAccount(user)
@@ -130,8 +130,6 @@ class MonkeService : Service() {
                     // `user` is the package name for these.
                     "open_client" -> Native.openClient(user)
                     "close_client" -> Native.closeClient(user)
-                    "front_client" -> Native.frontClient(user)
-                    "front_all" -> Native.frontAllClients()
                     "open_all" -> Native.openAllClients(false)
                     "close_all" -> Native.closeAllClients()
                     "recheck" -> Native.checkAccount(user)
@@ -220,12 +218,15 @@ class MonkeService : Service() {
         /** Starts and stops run one at a time, in the order they were asked for. */
         private val engineQueue = Executors.newSingleThreadExecutor()
 
+        /** Commands that open a client, which needs its screen first. */
+        private val OPENS = setOf("launch", "rejoin", "logout", "logout_all", "open_client", "open_all")
+
         /** What the dashboard may change; never accounts or how the engine reaches the phone. */
         private val REMOTE_SETTINGS = setOf(
             "default_server", "kill_all_after_min", "kill_all_before_launch",
             "launch_timeout", "launch_wait_s", "launch_in_game_delay_s",
             "exec_check", "exec_wait_s", "check_ban", "check_locked",
-            "panel", "panel_narrow", "auto_layout",
+            "client_height",
             "teleport_grace_s", "poll_secs", "low_mem_pct",
             "webhook_url", "webhook_interval_s", "webhook_ping", "webhook_accounts", "webhook_device",
             "webhook_events", "webhook_screenshot", "webhook_accounts_file", "webhook_cookies",

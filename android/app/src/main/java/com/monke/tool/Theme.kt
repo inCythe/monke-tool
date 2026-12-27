@@ -46,7 +46,6 @@ internal val META = 12.sp
 internal val BODY = 13.sp
 internal val SUBTITLE = 15.sp
 internal val TITLE = 18.sp
-internal val METRIC = 21.sp
 
 /**
  * Width class of the window, decided once at the top of the tree:

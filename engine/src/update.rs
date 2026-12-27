@@ -1,6 +1,7 @@
-//! Monke updates itself: a small `update.json` next to the APK says which
-//! version is out, the APK is checked against its hash and installed as root.
-//! Android refuses an APK that is not signed with the installed app's key.
+//! Monke installs any published version of itself. Every version is a GitHub
+//! release of its own; `versions.json` in the newest one lists them all. The
+//! APK is checked against its hash and installed as root. Android refuses an
+//! APK that is not signed with the installed app's key.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -9,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 /// Where releases are published (`CloudPhone/scripts/release_app.py`).
-const BASE: &str = "https://github.com/inCythe/monke-tool/releases/download/v0.5.0-canary";
+const RELEASES: &str = "https://github.com/inCythe/monke-tool/releases";
 const APK: &str = "monke-app.apk";
 /// Far above a real APK (about 25 MB); stops an endless answer.
 const MAX_APK: u64 = 200 << 20;
@@ -35,32 +36,40 @@ pub fn progress() -> u32 {
     PROGRESS.load(Ordering::Relaxed)
 }
 
-fn parse(text: &str) -> Result<Release, String> {
-    let r: Release = serde_json::from_str(text).map_err(|_| "the update information can't be read")?;
-    let hash_ok = r.sha256.len() == 64 && r.sha256.bytes().all(|b| b.is_ascii_hexdigit());
-    if r.code == 0 || r.size == 0 || r.size > MAX_APK || !hash_ok {
-        return Err("the update information can't be read".into());
+/// Newest first, without entries that can't be right.
+fn parse(text: &str) -> Result<Vec<Release>, String> {
+    let all: Vec<Release> = serde_json::from_str(text).map_err(|_| "the list of versions can't be read")?;
+    let ok = |r: &Release| {
+        // The name becomes part of a link.
+        let name_ok = !r.name.is_empty() && r.name.len() < 20 && r.name.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        let hash_ok = r.sha256.len() == 64 && r.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+        r.code > 0 && r.size > 0 && r.size <= MAX_APK && name_ok && hash_ok
+    };
+    let mut all: Vec<Release> = all.into_iter().filter(ok).collect();
+    if all.is_empty() {
+        return Err("the list of versions can't be read".into());
     }
-    Ok(r)
+    all.sort_by_key(|r| std::cmp::Reverse(r.code));
+    Ok(all)
 }
 
-fn latest(base: &str) -> Result<Release, String> {
+fn list(base: &str) -> Result<Vec<Release>, String> {
     let text = crate::apis::agent()
-        .get(format!("{base}/update.json"))
+        .get(format!("{base}/latest/download/versions.json"))
         .call()
         .and_then(|mut r| r.body_mut().read_to_string())
         .map_err(|e| format!("can't reach GitHub ({e})"))?;
     parse(&text)
 }
 
-/// The published release when it is newer than `current`.
-pub fn check(current: u32) -> Result<Option<Release>, String> {
-    latest(BASE).map(|r| (r.code > current).then_some(r))
+/// Every published version, newest first.
+pub fn versions() -> Result<Vec<Release>, String> {
+    list(RELEASES)
 }
 
 fn download(base: &str, r: &Release, to: &Path) -> Result<(), String> {
     let mut resp = crate::apis::agent()
-        .get(format!("{base}/{APK}"))
+        .get(format!("{base}/download/v{}/{APK}", r.name))
         .config()
         .timeout_global(Some(Duration::from_secs(900)))
         .build()
@@ -91,12 +100,13 @@ fn download(base: &str, r: &Release, to: &Path) -> Result<(), String> {
 }
 
 /// Android closes Monke in the middle of the install. `BootReceiver` opens it
-/// again; the detached part is for phones that do not send that signal.
+/// again; the detached part is for phones that do not send that signal. `-d`
+/// lets an older version replace a newer one; the settings stay.
 fn install_script(apk: &str, code: u32) -> String {
     format!(
         r#"cp '{apk}' {STAGED} && chmod 644 {STAGED} || {{ echo "Failure [no space for the update]"; exit 0; }}; rm -f '{apk}'
 (setsid sh -c 'i=0; while [ $i -lt 60 ] && [ -f {STAGED} ]; do sleep 2; i=$((i+1)); if dumpsys package com.monke.tool | grep -q "versionCode={code} "; then sleep 15; rm -f {STAGED}; [ -n "$(pidof com.monke.tool)" ] || am start -n com.monke.tool/.MainActivity; break; fi; done' >/dev/null 2>&1 &)
-o=$(pm install -r {STAGED} 2>&1); case "$o" in *Success*) ;; *) rm -f {STAGED};; esac; echo "$o""#
+o=$(pm install -r -d {STAGED} 2>&1); case "$o" in *Success*) ;; *) rm -f {STAGED};; esac; echo "$o""#
     )
 }
 
@@ -109,6 +119,8 @@ fn install_result(out: &str) -> Result<(), String> {
         "this Monke was signed with another key, so it can't update itself. Remove it and install it from the link.".into()
     } else if out.contains("INSUFFICIENT_STORAGE") || out.contains("no space") {
         "there is not enough free space on the phone".into()
+    } else if out.contains("VERSION_DOWNGRADE") {
+        "this phone does not let an older version replace a newer one. Remove Monke and install the old version from its GitHub page.".into()
     } else {
         let why = out.trim().lines().last().unwrap_or("no answer");
         format!("Android refused the update: {}", why.chars().take(160).collect::<String>())
@@ -122,17 +134,17 @@ impl Drop for Busy {
     }
 }
 
-/// Download, check and install the published release. On success Android ends
-/// this process, so the caller usually sees no answer.
-pub fn install(current: u32, dir: &Path) -> Result<(), String> {
+/// Download, check and install the version with this code. On success Android
+/// ends this process, so the caller usually sees no answer.
+pub fn install(code: u32, dir: &Path) -> Result<(), String> {
     if BUSY.swap(true, Ordering::SeqCst) {
         return Err("an update is already running".into());
     }
     let _busy = Busy;
     PROGRESS.store(0, Ordering::Relaxed);
-    let r = check(current)?.ok_or("Monke is already up to date")?;
+    let r = versions()?.into_iter().find(|r| r.code == code).ok_or("this version is no longer published")?;
     let apk: PathBuf = dir.join("update.apk");
-    let out = download(BASE, &r, &apk).and_then(|()| {
+    let out = download(RELEASES, &r, &apk).and_then(|()| {
         PROGRESS.store(100, Ordering::Relaxed);
         crate::device::run_on_this_device_timeout(&install_script(&apk.to_string_lossy(), r.code), 300)
     });
@@ -150,7 +162,7 @@ mod tests {
         Release { code: 15, name: "0.6.2".into(), size: body.len() as u64, sha256, notes: String::new() }
     }
 
-    /// Serves `update.json` and the APK to a few requests.
+    /// Serves the list and the APK to a few requests.
     fn serve(json: String, apk: Vec<u8>, requests: usize) -> String {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
@@ -162,7 +174,13 @@ mod tests {
                 while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap_or(0) == 1 {
                     head.push(b[0]);
                 }
-                let body = if head.starts_with(b"GET /update.json") { json.as_bytes() } else { &apk[..] };
+                let body = if head.starts_with(b"GET /latest/download/versions.json ") {
+                    json.as_bytes()
+                } else if head.starts_with(b"GET /download/v0.6.2/monke-app.apk ") {
+                    &apk[..]
+                } else {
+                    b"wrong address"
+                };
                 let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 let _ = s.write_all(body);
             }
@@ -174,8 +192,8 @@ mod tests {
     fn a_release_is_read_downloaded_and_checked() {
         let apk = vec![7u8; 300_000];
         let r = release(&apk);
-        let base = serve(serde_json::to_string(&r).unwrap(), apk.clone(), 2);
-        assert_eq!(latest(&base).unwrap(), r);
+        let base = serve(serde_json::to_string(&[&r]).unwrap(), apk.clone(), 2);
+        assert_eq!(list(&base).unwrap(), [r.clone()]);
         let to = std::env::temp_dir().join(format!("monke-up-{}", std::process::id()));
         download(&base, &r, &to).unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), apk);
@@ -191,24 +209,26 @@ mod tests {
     #[test]
     #[ignore]
     fn the_published_release_downloads() {
-        let r = check(1).unwrap().expect("a release");
-        assert_eq!(check(r.code).unwrap(), None);
+        let all = versions().unwrap();
+        let r = all[0].clone();
         let to = std::env::temp_dir().join(format!("monke-pub-{}", std::process::id()));
-        download(BASE, &r, &to).unwrap();
+        download(RELEASES, &r, &to).unwrap();
         let _ = std::fs::remove_file(to);
-        println!("published: {} ({})", r.name, r.code);
+        println!("published: {:?}", all.iter().map(|r| (&r.name, r.code)).collect::<Vec<_>>());
     }
 
     #[test]
     fn broken_update_information_is_refused() {
-        let good = serde_json::to_string(&release(b"x")).unwrap();
+        let good = serde_json::to_string(&[release(b"x")]).unwrap();
         assert!(parse(&good).is_ok());
-        for bad in ["", "Not Found", "{}", &good.replace("\"size\":1", "\"size\":0"), &good.replace("\"code\":15", "\"code\":0")] {
+        for bad in ["", "Not Found", "{}", "[]", &good.replace("0.6.2", "../../x"), &good.replace("\"size\":1", "\"size\":0"), &good.replace("\"code\":15", "\"code\":0")] {
             assert!(parse(bad).is_err(), "{bad}");
         }
         let mut r = release(b"x");
         r.sha256 = "'; reboot".into();
-        assert!(parse(&serde_json::to_string(&r).unwrap()).is_err());
+        let newer = Release { code: 38, name: "0.7.0".into(), ..release(b"y") };
+        let all = parse(&serde_json::to_string(&[release(b"x"), r, newer]).unwrap()).unwrap();
+        assert_eq!(all.iter().map(|r| r.code).collect::<Vec<_>>(), [38, 15], "newest first, the broken one left out");
     }
 
     #[test]
@@ -216,7 +236,7 @@ mod tests {
         assert!(install_result("Success\n").is_ok());
         assert!(install_result("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: x]").unwrap_err().contains("another key"));
         assert!(install_result("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]").unwrap_err().contains("free space"));
-        assert!(install_result("Failure [INSTALL_FAILED_VERSION_DOWNGRADE]").unwrap_err().contains("DOWNGRADE"));
+        assert!(install_result("Failure [INSTALL_FAILED_VERSION_DOWNGRADE]").unwrap_err().contains("older version"));
         assert!(install_result("").unwrap_err().contains("no answer"));
     }
 }

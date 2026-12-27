@@ -11,7 +11,6 @@ import android.content.Intent
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val pending = goAsync()
-        PanelOverlay.start(context)
         Thread {
             runCatching {
                 Native.load()

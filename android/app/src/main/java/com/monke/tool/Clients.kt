@@ -4,7 +4,14 @@ package com.monke.tool
 internal enum class ClientMode { InUse, Closed, Blocked, SignedOut, SignedOutClosed }
 
 /** One Roblox client on this phone, with or without an account. */
-internal data class Client(val pkg: String, val user: String?, val status: String, val open: Boolean) {
+internal data class Client(
+    val pkg: String,
+    val user: String?,
+    val status: String,
+    val open: Boolean,
+    /** On the phone's own screen, although it has one inside Monke. */
+    val outside: Boolean = false,
+) {
     val name: String get() = user ?: "No account"
 
     /** A, B, … for the clones `free.nokaA`, `free.nokaB`, …; else the first letter of the last part. */
@@ -33,9 +40,9 @@ internal data class Client(val pkg: String, val user: String?, val status: Strin
     }
 }
 
-/** Everything on the phone, in the order of the windows. */
+/** Everything on the phone, in the order of their letters. */
 internal fun clientsOf(accounts: List<Acc>, others: List<Client>): List<Client> =
-    (accounts.map { Client(it.pkg, it.user, it.status, it.open) } + others).sortedBy { it.pkg }
+    (accounts.map { Client(it.pkg, it.user, it.status, it.open, it.outside) } + others).sortedBy { it.pkg }
 
 internal fun toneOf(c: Client, running: Boolean): Tone = when (c.mode) {
     ClientMode.SignedOut, ClientMode.SignedOutClosed -> Tone.Idle

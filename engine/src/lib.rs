@@ -15,7 +15,7 @@ pub mod dash;
 pub mod device;
 pub mod engine;
 pub mod icons;
-pub mod inside;
+pub mod screens;
 #[cfg(target_os = "android")]
 pub mod jni_bridge;
 pub mod locks;

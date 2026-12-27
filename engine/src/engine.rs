@@ -11,7 +11,7 @@
 //! - Every sleep and probe must honour the stop flag.
 
 use crate::apis;
-use crate::device::{join_command, truncate};
+use crate::device::{launch_sequence, truncate};
 use crate::model::{fmt_duration, Account, Config, Level, Status};
 use crate::state::{self, lock, log, set_status, SharedRef};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -954,7 +954,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
             pads.sort();
             pads.dedup();
             let fg_map: std::sync::Mutex<
-                std::collections::HashMap<String, (String, Vec<String>)>,
+                std::collections::HashMap<String, Vec<String>>,
             > = std::sync::Mutex::new(std::collections::HashMap::new());
             let pad_map: std::sync::Mutex<
                 std::collections::HashMap<
@@ -984,7 +984,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     pkgs.sort();
                     pkgs.dedup();
                     scope.spawn(move || {
-                        let fg = crate::device::foreground_state(&cfg_c, &pad_c);
+                        let fg = crate::device::visible_packages(&cfg_c, &pad_c);
                         fg_ref
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -1040,7 +1040,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                         .map(|(_, a)| a.username.clone())
                 })
                 .collect();
-            let (beats, prompts) = if cfg.exec_check {
+            let beats = if cfg.exec_check {
                 crate::device::read_heartbeats(&cfg, &cfg.pad_code, &watched_users)
             } else {
                 Default::default()
@@ -1052,8 +1052,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                 .clone();
 
             for (pad, items) in by_pad {
-                let (_fg_activity, visible_clients) =
-                    fg_by_pad.get(&pad).cloned().unwrap_or_default();
+                let visible_clients = fg_by_pad.get(&pad).cloned().unwrap_or_default();
                 for (id, pkg) in items {
                     let visible = visible_clients.iter().any(|v| v == &pkg);
                     let probe = match probes.get(&id) {
@@ -1081,27 +1080,13 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                         .map(|(_, a)| a.clone())
                         .unwrap();
                     let username = account.username.clone();
-                    let mut st = match probe.state {
+                    let st = match probe.state {
                         // A kick like any other while the ban check is off.
                         crate::device::ClientState::Banned if !cfg.check_ban => {
                             crate::device::ClientState::Disconnected
                         }
                         s => s,
                     };
-                    // The log can name an error of the old server, or of
-                    // something else. The client's own word counts more.
-                    let says_online = beats.get(&username).filter(|b| b.online && now_secs - b.t <= 4);
-                    let log_view = probe_views.get_mut(&pad).and_then(|v| v.get_mut(&pkg));
-                    if let (Some(beat), Some(v)) = (says_online, log_view) {
-                        if v.alive(beat.t as f64) {
-                            let what = v.last_disconnect.as_ref().map_or("connection closed", |d| d.text.as_str());
-                            log(&shared, Level::Info, format!("{username}: still in game, ignored in the log: {what}"));
-                        }
-                        // Else this word is older than the error: ask again.
-                        if st == crate::device::ClientState::Disconnected {
-                            st = crate::device::ClientState::InGame;
-                        }
-                    }
                     let in_game_probe = st == crate::device::ClientState::InGame;
 
                     // Executor state only belongs to a loaded game session:
@@ -1286,9 +1271,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     if st == crate::device::ClientState::Dead && old_status == Status::Online {
                         force_reason = Some("app closed".into());
                     }
-                    if h.not_responding
-                        && (h.focus_line.contains(&pkg) || h.focus.is_empty())
-                    {
+                    if h.is_stuck(&pkg) {
                         force_reason = Some("not responding".into());
                     }
                     if in_game_probe && cfg.low_mem_pct > 0 && h.mem_total_kb > 0 {
@@ -1301,17 +1284,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                             }
                         } else {
                             low_mem.remove(&id);
-                        }
-                    }
-                    let prompt = prompts.get(&username).filter(|p| p.is_open(now_secs));
-                    if let Some(p) = prompt.filter(|_| force_reason.is_none()) {
-                        force_reason = Some("disconnected".into());
-                        if !restarting && old_status == Status::Online {
-                            log(
-                                &shared,
-                                Level::Warn,
-                                format!("{username}: Roblox shows an error: {}", p.text),
-                            );
                         }
                     }
                     let launch_limit = cfg.launch_timeout + launch_extra;
@@ -2150,13 +2122,6 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
     let stop = &stop;
     let accounts = snapshot(shared);
 
-    for e in crate::clients::arrange_others(cfg, !resume, stop) {
-        log(shared, Level::Error, format!("could not arrange a client: {e}"));
-    }
-    if stop.load(Ordering::Relaxed) {
-        return;
-    }
-
     // group by target device, preserving order
     let mut groups: Vec<(String, Vec<(usize, Account)>)> = Vec::new();
     for (idx, acc) in accounts {
@@ -2271,8 +2236,8 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
             continue;
         }
 
-        // Start-monitoring flow: foreground Monke, wait 2 s, kill every
-        // configured Roblox client, wait 2 s, then launch them one at a time.
+        // Start-monitoring flow: close every configured Roblox client, then
+        // launch them one at a time.
         if cfg.kill_all_before_launch && !resume {
             let mut pkg_names: Vec<String> = queue
                 .iter()
@@ -2315,6 +2280,7 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            crate::screens::wait_for(acc.package_or_default(), stop);
             let launch = loop {
                 if let Some(guard) = LaunchGuard::begin(stop) {
                     break guard;
@@ -2350,7 +2316,7 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
             let ticks = launch_wait * 5;
             let script = format!(
                 "{}; i=0; while [ $i -lt {ticks} ]; do P=$(pidof {pkg}); [ -n \"$P\" ] && break; sleep 0.2; i=$((i+1)); done; pidof {pkg}",
-                crate::device::launch_sequence(cfg, pkg, server)
+                launch_sequence(pkg, server)
             );
             let launched = crate::device::run_client_script(cfg, &pad, &script);
             drop(turn);
@@ -2507,7 +2473,7 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
 
 fn warn_not_placed(shared: &SharedRef, launched: &Result<String, String>) {
     if let Some(pkg) = launched.as_ref().ok().and_then(|out| crate::device::not_placed(out)) {
-        log(shared, Level::Warn, format!("{pkg} was not arranged: it did not close in time"));
+        log(shared, Level::Warn, format!("{pkg} may not fill its screen: it did not close in time"));
     }
 }
 
@@ -2570,6 +2536,7 @@ fn restart(
     if stop.load(Ordering::Relaxed) || LOGOUT_IN_PROGRESS.load(Ordering::Relaxed) {
         return;
     }
+    crate::screens::wait_for(&package, stop);
     let Some(launch) = LaunchGuard::begin(stop) else {
         return;
     };
@@ -2578,7 +2545,7 @@ fn restart(
     if stop.load(Ordering::Relaxed) || LOGOUT_IN_PROGRESS.load(Ordering::Relaxed) || wanted_row(shared, account).is_none() {
         return;
     }
-    let launched = crate::device::run_client_script(cfg, &pad, &join_command(cfg, &package, server, true));
+    let launched = crate::device::run_client_script(cfg, &pad, &launch_sequence(&package, server));
     drop(turn);
     drop(launch);
     warn_not_placed(shared, &launched);
@@ -2628,7 +2595,6 @@ fn wait_online(
     let pkg = account.package_or_default().to_string();
     let pad = cfg.effective_pad(account);
     let deadline = Instant::now() + Duration::from_secs(cfg.launch_timeout);
-    let mut down_since: Option<Instant> = None;
     loop {
         if !sleep_interruptible(stop, step) {
             return;
@@ -2651,15 +2617,6 @@ fn wait_online(
                 format!("{} is online", display_name(account)),
             );
             return;
-        }
-        if st == crate::device::ClientState::Disconnected {
-            // The join failed: back to the monitor, which tries again.
-            if down_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(8) {
-                log(shared, Level::Warn, format!("{} got disconnected while joining", display_name(account)));
-                return;
-            }
-        } else {
-            down_since = None;
         }
         if Instant::now() >= deadline {
             break;
@@ -2956,21 +2913,6 @@ mod tests {
         assert_eq!(v.status, Status::Offline);
         assert_eq!(v.detail, "disconnected");
         assert!(v.trigger_rejoin && v.teleport_since.is_none());
-    }
-
-    #[test]
-    fn an_error_window_ends_a_teleport() {
-        let now = Instant::now();
-        let mut i = base(ClientState::Teleporting, now);
-        i.teleport_since = Some(now);
-        assert_eq!(decide(&i).detail, "teleporting");
-        i.force_reason = Some("disconnected".into());
-        let v = decide(&i);
-        assert_eq!((v.status, v.detail.as_str()), (Status::Offline, "disconnected"));
-        assert_eq!(crate::state::account_label(v.status, &v.detail), "Disconnected");
-        assert!(v.trigger_rejoin && v.teleport_since.is_none());
-        i.restarting = true;
-        assert!(!decide(&i).trigger_rejoin, "one restart at a time");
     }
 
     #[test]

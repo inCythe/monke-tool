@@ -5,7 +5,7 @@ How the Monke app looks, written so another project can copy it. Sizes are in
 Text sizes are `sp`, read the same way.
 
 Source: `android/app/src/main/java/com/monke/tool/Theme.kt` (values),
-`Widgets.kt` (parts), `Panel.kt` (overlay). The web dashboard's `style.css`
+`Widgets.kt` (parts), `ClientsUi.kt` (cards). The web dashboard's `style.css`
 uses the same colours. If this file and the code differ, the code is right.
 
 ## 1. The look in short
@@ -17,14 +17,15 @@ uses the same colours. If this file and the code differ, the code is right.
   state.
 - State is a small coloured dot plus a plain word. No filled pills.
 - Only problems get coloured text. When all is well, the screen is grey.
-- One line per thing in a list: name left, buttons and state at the right edge.
+- The thing itself comes first: a live picture of each client, with one or two
+  lines about it below.
 
 ## 2. Colours
 
 | Name | Hex | Use |
 | --- | --- | --- |
 | `Ground` | `#14161A` | page background, inside of text fields |
-| `Surface1` | `#181B20` | sidebar, top and bottom bar, overlay panel |
+| `Surface1` | `#181B20` | sidebar, top and bottom bar, labels on a picture |
 | `Surface2` | `#1B1E24` | cards and lists |
 | `Surface3` | `#242830` | buttons, selected menu item, toast |
 | `Surface4` | `#2C313B` | selected tab or filter, meter and switch track, hover (web) |
@@ -56,13 +57,13 @@ Sort every state of your app into one of four, and colour only by that:
 | Idle | `Idle` | `Fg` | Closed or opened by hand; Offline while monitoring is off |
 
 An unknown state counts as Bad. `Warn` is for a detail inside a working item,
-such as "Executor not loaded". Meters: `Ok`, from 75 % `Warn`, from 90 % `Err`.
+such as "No executor, 80s". Meters: `Ok`, from 75 % `Warn`, from 90 % `Err`.
 
 ## 3. Type
 
 | Name | Size | Use |
 | --- | --- | --- |
-| `METRIC` | 21 | big number in a tile (display face, bold) |
+| `METRIC` | 21 | big number in a tile, web only (display face, bold) |
 | `TITLE` | 18 | page title (display face, bold) |
 | `SUBTITLE` | 15 | section title, client letter (display face, bold) |
 | `BODY` | 13 | names, setting labels, buttons |
@@ -73,16 +74,15 @@ such as "Executor not loaded". Meters: `Ok`, from 75 % `Warn`, from 90 % `Err`.
   `Bahnschrift, "DIN Alternate", …`. Only for titles, numbers and the logo.
 - **Text face:** the system font. Android Roboto; web `Segoe UI Variable Text`.
 - Weights: names and the main button 600, other buttons 500, the rest 400.
-- Small buttons and the overlay use letter spacing 0, so labels fit.
 - The web dashboard is one step larger (14 px base), as it is read on a monitor.
 - Sentence case everywhere. No all-caps labels.
 
 ## 4. Shape and spacing
 
-- **Radius:** cards 10, buttons and fields 8, overlay buttons 6, logo tile 30 %
-  of its size. Overlay panel: square corners, so no gap shows beside it.
+- **Radius:** cards 10, buttons and fields 8, labels on a picture 6, logo tile
+  30 % of its size.
 - **Lines:** always 1.
-- **Card padding:** 14; tiles 12; lists 0, the rows have their own.
+- **Card padding:** 14; lists and picture cards 0, their parts have their own.
 - **List row:** 16 at the sides, 7 above and below.
 - **Setting row:** 14 at the sides, 10 above and below.
 - **Gaps:** 4 between small buttons, 8 between large ones, 10–14 between
@@ -92,8 +92,8 @@ such as "Executor not loaded". Meters: `Ok`, from 75 % `Warn`, from 90 % `Err`.
 ## 5. Parts
 
 **Logo.** Yellow tile with a bold dark letter: radius 0.3 × size, letter 0.58 ×
-size. 26 in the sidebar with the name (18, bold) after a gap of 10; 22 in the
-overlay. Another project keeps the tile and changes the letter.
+size. 26 in the sidebar with the name (18, bold) after a gap of 10. Another
+project keeps the tile and changes the letter.
 
 **Buttons**
 
@@ -102,11 +102,13 @@ overlay. Another project keeps the tile and changes the letter.
 | Main | 40 | `Accent` | `OnAccent`, 13 / 600 | 16 | one per page |
 | Main, to stop | 40 | `Surface3` | `Err`, 13 / 600 | 16 | same button while running |
 | Normal | 36 | `Surface3` | `Fg`, 13 / 500 | 15 | page actions |
-| Small | 30 | `Surface3` | `Fg`, 11 / 500 | 12 | actions in a row |
-| Overlay | 28 | `Surface3` | `Fg`, 11 / 500 | 11 | two per row |
+| Icon | 32 × 32 | `Surface3`, or none for the three dots | none, read out | 15 | actions on a card |
 
 - No border in the app. The web adds a 1 px `LineStrong` border and uses radius 7.
-- Always icon + short verb: Open, Close, Front, Rejoin, Recheck, Log out.
+- Icon + short verb: Open, Close, Rejoin, Recheck, Log out. Only an icon where
+  space is short, with the verb for screen readers and as a label elsewhere.
+- At most two actions on a card. The rest is behind three dots: `Surface3`, 1 px
+  `LineStrong`, radius 10, lines 38 high.
 - Destructive: same fill, text and icon in `Err`.
 - Busy: a spinner replaces the icon; the label stays, or says "Starting…".
 - Disabled: 40–45 % opacity.
@@ -117,31 +119,32 @@ overlay. Another project keeps the tile and changes the letter.
 **Card.** `Surface2`, 1 px `Line`, radius 10. A list is one card with rows and
 1 px dividers, not a card per item.
 
-**List row**
+**Picture card**
 
 ```
-▌ PlayerFour                  [Front] [Close] [Recheck]  ● Locked
-▌ free.nokaD
-  PlayerOne                    [Front] [Close] [Rejoin]  ● In game  1h 01m
-  free.nokaA                                               Executor loaded
+┌──────────────────────────┐
+│                          │
+│      live picture 16:9   │
+│                  [24 fps]│
+│ A  PlayerOne          ...│
+│ (o) In game      [r] [x] │
+│     1h 01m               │
+└──────────────────────────┘
 ```
 
-- Name 13 / 600 with an 11 caption in `Fg3`; it takes the free space and is cut
-  with "…".
-- Buttons, then the state, end at the right edge. The state is only as wide as
-  its text, so no empty column is left.
-- A 4 wide edge at the left marks a row that needs a look: `Err`, or `Warn` for
-  a detail. Other rows have none.
-- Too narrow for one line: the buttons go under the name.
+- The picture is the button: a tap opens it large.
+- Letter 15 in `Fg3`, name 13 / 600, cut with "…"; then state and one 11 line.
+- Nothing to show: `Ground` with an icon and one word in the middle.
+- The card's border is `Err`, or `Warn` for a detail, when it needs a look.
+- While an action runs, a spinner and its name stand on the picture.
+
+**List row.** For settings, versions and the log: text left, control right.
 
 **State label.** 8 dot, gap 7, text 12. Extra line under it: 11, indented 15 so
 it starts under the text.
 
-**State bar.** 8 high, rounded ends, one segment per state, 2 apart, sized by
-count, in the order Ok, Moving, Bad, Idle.
-
-**Tile.** Icon 13 and name in `Fg3`, number 21, note 11 in `Fg3`, and a meter 3
-high on `Surface4`.
+**Meters.** One line for all: name 12 in `Fg3`, number 12 / 600, bar 4 high on
+`Surface4`.
 
 **Switch.** 40 × 22, knob 16. On: `Accent` with an `OnAccent` knob. Off:
 `Surface4` with an `Fg2` knob. The whole row can be tapped.
@@ -162,59 +165,34 @@ colour. No emoji and no filled icons.
 
 ## 6. Layout
 
-| Width | Navigation | Lists |
+| Width | Navigation | Cards |
 | --- | --- | --- |
-| under 600 | top bar + bottom bar (56) | buttons under the name |
-| 600–899 | icon rail (64) | one line if it fits |
-| 900 and up | sidebar (200), can shrink to 64 | one line |
+| under 600 | top bar + bottom bar (56) | as many as fit, 200 wide or more |
+| 600–899 | icon rail (64) | up to three in a row |
+| 900 and up | sidebar (200), can shrink to 64 | three in a row, six on one screen |
 
 The web dashboard changes at 1240 (icon rail) and 720 (bottom bar).
 
 ```
-┌──────────────────────┬────────────────────────────────────────────────────┐
-│ [M] Monke            │ 3 of 4 accounts in game          [Stop monitoring] │
-│                      │ Monitoring for 1h 1m                               │
-│ Home                 │ [============ state bar ============|====|====]    │
-│ Accounts             │                                                    │
-│ Settings             │ RAM 62% ----------       CPU 48% ----------        │
-│ Activity             │                                                    │
-│                      │ name                        [buttons]  (o) state   │
-│                      │ name                        [buttons]  (o) state   │
-│                      │ name                        [buttons]  (o) state   │
-│ (o) Monitoring 1h 1m │                                                    │
-└──────────────────────┴────────────────────────────────────────────────────┘
+┌──────────────┬──────────────────────────────────────────────────────┐
+│ [M] Monke    │ 5 of 6 in game      [Stop monitoring] [Open all] ... │
+│              │ Monitoring for 1h 1m                                 │
+│ Clients      │ RAM 62% -------   CPU 48% -------   Disk 41% ------- │
+│ Activity     │ ┌──────────────┐ ┌──────────────┐ ┌──────────────┐   │
+│ Settings     │ │   picture    │ │   picture    │ │   picture    │   │
+│              │ │ A PlayerOne  │ │ B PlayerTwo  │ │ C PlayerThree│   │
+│              │ └──────────────┘ └──────────────┘ └──────────────┘   │
+│ (o) On 1h 1m │ ┌──────────────┐ ┌──────────────┐ ┌──────────────┐   │
+└──────────────┴──────────────────────────────────────────────────────┘
 ```
 
-- The page title is the answer ("3 of 4 accounts in game"), not the page's name.
-- Order: answer, state bar, warnings, numbers, list.
+- The page title is the answer ("5 of 6 in game"), not the page's name.
+- Order: answer, warnings, meters, cards.
+- One client large: its picture takes the page, a 176 wide strip at the right has
+  its state and actions and the other clients as small live cards to switch to.
 - Selected menu item: `Surface3` fill, `Accent` icon, `Fg` 600 text.
 - Settings: groups at one side, one group at a time; label and short
   description left, control right. Saves by itself 0.6 s after the last edit.
-
-### Overlay panel
-
-150 wide (36 when narrow), as tall as the screen allows, `Surface1` with a 1 px
-`LineStrong` border.
-
-```
-┌──────────────────────┐
-│ [M] Monke    home  >|│  logo 22, name 13, "On, 1h 1m" 11
-│ [  Stop monitoring  ]│
-│ RAM    CPU    Disk   │  name and value 11, meter 3 (green, orange from 75 %,
-│ 62%    91%    41%    │  red from 90 %)
-├──────────────────────┤
-│ A  PlayerOne         │  letter 15, name 12, state 11
-│    (o) In game 1h 01m│
-│ D  PlayerFour        │  selected: Surface3, letter in Accent
-│    (o) Locked        │
-│ [ Open  ] [ Recheck ]│  for the selected one, two per row
-│ [      Log out      ]│  an odd last one takes the whole row
-├──────────────────────┤
-│ All clients          │
-│ [ Front ] [ Open    ]│  always visible at the bottom
-│ [ Close ] [ Log out ]│
-└──────────────────────┘
-```
 
 ## 7. Motion
 
@@ -291,8 +269,8 @@ system font, so pick a plain sans for text and a condensed bold one for titles.
 
 ### Compose
 
-Copy `Theme.kt`, `Widgets.kt` and `Icons.kt`. In `Widgets.kt`, `StateBar` takes
-Monke's `Acc`; in `Theme.kt`, `toneOf` holds Monke's state names. Change those.
+Copy `Theme.kt`, `Widgets.kt` and `Icons.kt`. In `Theme.kt`, `toneOf` holds
+Monke's state names. Change those.
 
 ## 10. Porting checklist
 
@@ -300,7 +278,7 @@ Monke's `Acc`; in `Theme.kt`, `toneOf` holds Monke's state names. Change those.
 2. Sort your states into Ok, Moving, Bad and Idle.
 3. Pick the one main action per page. Only that button is yellow.
 4. Turn the page title into the answer people open the page for.
-5. Put lists in one card, one line per item, buttons and state at the right.
+5. Things with a picture get a card each; plain lists share one card.
 6. Show only the buttons that work right now.
 7. Give destructive buttons `Err` text and a second tap.
 8. Look at it at 360, 720 and 1280 wide, and with the longest name.
