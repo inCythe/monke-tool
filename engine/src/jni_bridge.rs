@@ -1657,6 +1657,30 @@ pub extern "system" fn Java_com_monke_tool_Native_note<'l>(mut env: JNIEnv<'l>, 
     crate::state::log(&shared_ref(), level, text);
 }
 
+/// Send one status message to the Discord webhook right now. Empty string on
+/// success, otherwise the reason.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_testWebhook<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
+    init_logging();
+    let cfg = Config::load();
+    if cfg.webhook_url.trim().is_empty() {
+        return env.new_string("Add a webhook URL first").unwrap().into_raw();
+    }
+    let shared = shared_ref();
+    let embed = crate::engine::status_snapshot(&shared, Some("Test message"), Some("Monke Tool is connected."), None);
+    let answer = match crate::apis::send(&crate::apis::agent(), &cfg.webhook_url, &embed, &[], None, None) {
+        Ok(_) => {
+            crate::state::log(&shared, crate::model::Level::Ok, "test webhook sent");
+            String::new()
+        }
+        Err(e) => {
+            crate::state::log(&shared, crate::model::Level::Error, format!("test webhook failed: {e}"));
+            e
+        }
+    };
+    env.new_string(answer).unwrap().into_raw()
+}
+
 /// Close every client. Accounts count as stopped by hand, so monitoring leaves
 /// them closed.
 #[unsafe(no_mangle)]
