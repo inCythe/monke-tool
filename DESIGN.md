@@ -172,9 +172,14 @@ gap of 10.
   right, and while a countdown runs a 3 high line at the bottom that drains —
   the bar drawn inside the picture box so it matches its width.
 - Nothing to show: black with a picture icon, or a spinner while it opens.
-  Since 0.8.2 `Picture()` in `ClientsUi.kt` draws the client's picture only when
-  `model.lookOf(c).tone == Tone.Ok`, so a starting client (its display shows the
-  phone's home screen) leaves the card blank with the spinner.
+  Card picture = running client only (0.8.6): `Picture()` in `ClientsUi.kt` draws
+  the client's screen whenever the client is RUNNING (`c.open && !c.outside`);
+  the dark placeholder with the spinner is only for a client that is not
+  running. The 0.8.2 tone gate and the 0.8.5 in-game gate are gone.
+- Live frames are capped in `Screens.view` (`Screens.kt`, 0.8.7): `ImageView` +
+  `android.media.ImageReader` (`RGBA_8888`, `maxImages` 2), frames arriving
+  sooner than `1000 / live_fps` dropped, the rest converted to an ARGB `Bitmap`
+  and posted to the main handler. No `Surface.setFrameRate` hint.
 - The picture is refreshed at the rate of `card_refresh_ms` (default 1000, 0
   turns it off) and is a button: a tap opens the client large. The picture and
   the countdown bar can each be turned off in Settings (`show_card_pictures`,
@@ -201,6 +206,12 @@ it starts under the text.
 **Meters.** Small `Surface2` tiles, 94 wide, radius 9, padding 9 and 6: name 11
 in `Fg3` left, value 11 / 600 right, a 4 high bar on `Surface4` under them,
 filled in the meter's colour (`Ok`, from 75 % `Warn`, from 90 % `Err`).
+On the Clients header (0.8.3, tuned 0.8.4) the meters are flat: 78 dp wide, a
+3 dp bar, no chip background.
+
+**Clients header.** One compact row (0.8.3, tuned 0.8.4): the answer 13 sp bold,
+a 1 px divider, the since time in MICRO, then the flat RAM/CPU/Disk meters. It
+is one row in every width class.
 
 **Switch.** 40 × 22, knob 16. On: `Accent` with an `OnAccent` knob. Off:
 `Surface4` with an `Fg2` knob. The whole row can be tapped.
@@ -211,7 +222,9 @@ into rows on the compact width class. Used for short fixed lists such as the
 card refresh rate, the launch order and the display orientation.
 
 **Text field.** `Ground` fill, 1 px `LineStrong`, radius 8, 34 high, yellow
-cursor, unit at the right in `Fg3`. The hint shows the default value.
+cursor, unit at the right in `Fg3`. The hint shows the default value. "Live
+update speed" (0.8.3) is entered in SECONDS and stored as `card_refresh_ms =
+seconds * 1000`, 0 stops the pictures.
 
 **Banner.** Fill 8 % and border 35 % of `Warn` or `Err`, alert icon 18, coloured
 title, `Fg2` text that says what to do, button at the right.

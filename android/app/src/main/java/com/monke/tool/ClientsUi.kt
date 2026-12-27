@@ -230,10 +230,12 @@ private fun Head(model: AppModel) {
         Spacer(Modifier.width(9.dp))
         Box(Modifier.width(1.dp).height(13.dp).background(Line))
         Spacer(Modifier.width(9.dp))
-        FitText(sub, Fg3, MICRO, Modifier.weight(1f, fill = false))
-        Spacer(Modifier.weight(1f))
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.width(78.dp)) }
+        FitText(sub, Fg3, MICRO, Modifier.weight(1f))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.width(84.dp)) }
         }
     }
 }
@@ -326,7 +328,7 @@ private fun Meter(name: String, pct: Int, modifier: Modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(name, color = Fg3, fontSize = MICRO)
             Spacer(Modifier.weight(1f))
-            Text("$pct%", color = Fg, fontSize = MICRO, fontWeight = FontWeight.SemiBold)
+            Text("$pct%", color = Fg, fontSize = MICRO, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.End)
         }
         Spacer(Modifier.height(3.dp))
         Box(Modifier.fillMaxWidth().height(3.dp).background(Surface4, RoundedCornerShape(2.dp))) {
