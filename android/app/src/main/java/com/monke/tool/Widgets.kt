@@ -1,5 +1,11 @@
 package com.monke.tool
 
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
@@ -59,6 +65,30 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
+
+private val PanelFill = Brush.linearGradient(listOf(Color(0xFF181B21), Color(0xFF101216)))
+private val RaisedFill = Brush.verticalGradient(listOf(Color(0xFF252932), Color(0xFF1B1E25)))
+private val AccentFill = Brush.verticalGradient(listOf(Color(0xFFFFDA5C), Color(0xFFEFB92F)))
+
+/** The surface of a card. A coloured [edge] glows. */
+internal fun Modifier.panel(edge: Color? = null): Modifier {
+    val shape = RoundedCornerShape(RADIUS)
+    val glow = if (edge == null) this else drawBehind {
+        // A few soft rings: far cheaper than a real blur on six cards.
+        for (i in 1..4) {
+            val d = i * 1.5.dp.toPx()
+            drawRoundRect(
+                edge.copy(alpha = 0.16f / i), Offset(-d, -d), Size(size.width + 2 * d, size.height + 2 * d),
+                CornerRadius(RADIUS.toPx() + d), Stroke(1.5.dp.toPx()),
+            )
+        }
+    }
+    return glow.clip(shape).background(PanelFill).border(1.dp, edge ?: Line, shape)
+}
+
+/** The surface of a button: lit from above. */
+private fun Modifier.raised(fill: Brush = RaisedFill): Modifier =
+    clip(RoundedCornerShape(RADIUS_SM)).background(fill).border(1.dp, Color.White.copy(alpha = 0.05f), RoundedCornerShape(RADIUS_SM))
 
 /** Makes what is too wide smaller instead of cutting it off. */
 private fun Modifier.shrinkToFit() = layout { child, room ->
@@ -126,9 +156,7 @@ internal fun PageHeader(title: String, subtitle: String = "", trailing: @Composa
 internal fun Card(modifier: Modifier = Modifier, padding: Dp = 14.dp, content: @Composable () -> Unit) {
     Box(
         modifier
-            .clip(RoundedCornerShape(RADIUS))
-            .background(Surface2)
-            .border(1.dp, Line, RoundedCornerShape(RADIUS))
+            .panel()
             .padding(padding),
     ) {
         Column { content() }
@@ -187,13 +215,11 @@ internal fun PrimaryButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    val bg by animateColorAsState(if (danger) Surface3 else Accent, label = "primaryBg")
     val fg = if (danger) Err else OnAccent
     Row(
         modifier
-            .heightIn(min = 40.dp)
-            .clip(RoundedCornerShape(RADIUS_SM))
-            .background(bg)
+            .heightIn(min = 38.dp)
+            .raised(if (danger) SolidColor(Err.copy(alpha = 0.15f)) else AccentFill)
             .clickable(enabled = !busy, role = Role.Button) { onClick() }
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -218,8 +244,7 @@ internal fun GhostButton(
     Row(
         modifier
             .heightIn(min = 36.dp)
-            .clip(RoundedCornerShape(RADIUS_SM))
-            .background(Surface3)
+            .raised()
             .clickable(enabled = enabled && !busy, role = Role.Button) { onClick() }
             .alpha(if (enabled) 1f else 0.45f)
             .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -237,20 +262,21 @@ internal fun GhostButton(
     }
 }
 
-/** One of several buttons that share a row; the word always shows. */
+/** One of a group of buttons; the word always shows. [start]: icons and words line up at the left. */
 @Composable
-internal fun RowButton(text: String, height: Dp, fontSize: TextUnit, modifier: Modifier, color: Color = Fg, enabled: Boolean = true, icon: Ico? = null, onClick: () -> Unit) {
+internal fun GroupButton(
+    text: String, icon: Ico, fontSize: TextUnit, modifier: Modifier,
+    color: Color = Fg, enabled: Boolean = true, busy: Boolean = false, start: Boolean = false, onClick: () -> Unit,
+) {
     Row(
-        modifier.height(height).clip(RoundedCornerShape(RADIUS_SM)).background(Surface3)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .alpha(if (enabled) 1f else 0.38f).padding(horizontal = 4.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
+        modifier.raised().clickable(enabled = enabled && !busy, role = Role.Button, onClick = onClick)
+            .alpha(if (enabled) 1f else 0.38f).padding(horizontal = if (start) 10.dp else 5.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = if (start) Arrangement.Start else Arrangement.Center,
     ) {
-        if (icon != null) {
-            Icon(icon, color, 15.dp)
-            Spacer(Modifier.width(7.dp))
-        }
-        FitText(text, color, fontSize, fontWeight = FontWeight.Medium)
+        val size = if (fontSize == MICRO) 13.dp else 15.dp
+        if (busy) Spinner(color, size) else Icon(icon, color, size)
+        Spacer(Modifier.width(if (start) 9.dp else 6.dp))
+        FitText(text, color, fontSize, fontWeight = FontWeight.SemiBold)
     }
 }
 

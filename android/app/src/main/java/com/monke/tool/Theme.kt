@@ -11,25 +11,25 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-// ---- Design tokens (same values as the web dashboard's style.css) ---------
-internal val Ground = Color(0xFF14161A)
-internal val Surface1 = Color(0xFF181B20)
-internal val Surface2 = Color(0xFF1B1E24)
-internal val Surface3 = Color(0xFF242830)
-internal val Surface4 = Color(0xFF2C313B)
-internal val Line = Color(0xFF2B3038)
-internal val LineStrong = Color(0xFF3D4450)
+// ---- Design tokens (described in DESIGN.md) --------------------------------
+internal val Ground = Color(0xFF08090B)
+internal val Surface1 = Color(0xFF0E1014)
+internal val Surface2 = Color(0xFF14171C)
+internal val Surface3 = Color(0xFF1F232B)
+internal val Surface4 = Color(0xFF2A2F39)
+internal val Line = Color(0xFF262A33)
+internal val LineStrong = Color(0xFF3A404C)
 internal val Fg = Color(0xFFECEEF2)
-internal val Fg2 = Color(0xFFB9C0CC)
-internal val Fg3 = Color(0xFF97A0AF)
+internal val Fg2 = Color(0xFFB4BBC8)
+internal val Fg3 = Color(0xFF8E97A7)
 
-/** Banana: brand, the main action and "you are here". Never a status. */
+/** Banana: brand, the main action, "you are here" and the edge of a client that is in the game. */
 internal val Accent = Color(0xFFF2C744)
 internal val OnAccent = Color(0xFF1D1804)
-internal val Ok = Color(0xFF35C27E)
-internal val Warn = Color(0xFFF08C2E)
-internal val Err = Color(0xFFFF6B6B)
-internal val Info = Color(0xFF5B9DF5)
+internal val Ok = Color(0xFF22D37F)
+internal val Warn = Color(0xFFFF9430)
+internal val Err = Color(0xFFFF5C5C)
+internal val Info = Color(0xFF4DA3FF)
 internal val Idle = Color(0xFF6D7686)
 
 /** Condensed system face for headings, the app's counterpart to the web one. */
@@ -37,8 +37,8 @@ internal val Display = FontFamily(
     Typeface(android.graphics.Typeface.create("sans-serif-condensed", android.graphics.Typeface.BOLD)),
 )
 
-internal val RADIUS = 10.dp
-internal val RADIUS_SM = 8.dp
+internal val RADIUS = 14.dp
+internal val RADIUS_SM = 9.dp
 internal val RADIUS_PILL = 6.dp
 
 internal val MICRO = 11.sp
@@ -63,6 +63,9 @@ internal fun widthClassOf(width: Dp): WidthClass = when {
 }
 
 internal val LocalWidthClass = compositionLocalOf { WidthClass.Expanded }
+
+/** The sidebar shows the overview and the buttons for all clients, so the page need not. */
+internal val LocalSide = compositionLocalOf { false }
 
 /** Short windows (landscape phones are ~540 dp tall) get tighter spacing. */
 internal val LocalShort = compositionLocalOf { false }

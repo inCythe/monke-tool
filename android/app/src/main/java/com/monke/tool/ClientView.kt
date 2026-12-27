@@ -71,7 +71,7 @@ internal fun ClientPreview(model: AppModel, c: Client, pageWidth: Dp, pageHeight
         contentAlignment = Alignment.Center,
     ) {
         Column(
-            Modifier.width(width).clip(RoundedCornerShape(RADIUS)).background(Surface2)
+            Modifier.width(width).panel()
                 // Only a tap beside the panel closes it.
                 .pointerInput(Unit) { detectTapGestures { } },
         ) {
@@ -85,7 +85,13 @@ internal fun ClientPreview(model: AppModel, c: Client, pageWidth: Dp, pageHeight
                     Row(Modifier.weight(1f).padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(c.name, color = Fg, fontSize = BODY, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                         Spacer(Modifier.width(12.dp))
-                        Text(listOf(look.word, look.time).filter { it.isNotEmpty() }.joinToString(", "), color = look.wordColor, fontSize = META, maxLines = 1, softWrap = false)
+                        State(look)
+                        if (look.time.isNotEmpty()) {
+                            Spacer(Modifier.width(12.dp))
+                            Icon(Ico.Clock, Fg3, 13.dp)
+                            Spacer(Modifier.width(5.dp))
+                            Text(look.time, color = Fg2, fontSize = META, maxLines = 1, softWrap = false)
+                        }
                         Spacer(Modifier.width(12.dp))
                         FitText(look.more, look.moreColor, META, Modifier.weight(1f))
                     }
@@ -96,7 +102,7 @@ internal fun ClientPreview(model: AppModel, c: Client, pageWidth: Dp, pageHeight
             }
             StateBar(look)
             key(c.pkg) { Picture(model, c, Modifier.fillMaxWidth(), live = true) }
-            ActionRow(model, c, large = !compact, Modifier.padding(6.dp))
+            ActionRow(model, c, if (compact) MICRO else BODY, Modifier.padding(6.dp))
             if (compact) Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 6.dp)) { Others(model, c, open) }
         }
     }

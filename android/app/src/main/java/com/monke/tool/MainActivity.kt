@@ -1,5 +1,6 @@
 package com.monke.tool
 
+import androidx.compose.ui.graphics.Brush
 import android.content.Context
 import android.os.Bundle
 import android.os.SystemClock
@@ -376,6 +377,8 @@ private fun App() {
     BoxWithConstraints(Modifier.fillMaxSize().background(Ground)) {
         val wc = widthClassOf(maxWidth)
         val short = maxHeight < 600.dp
+        // The full sidebar needs about 450 dp.
+        val low = maxHeight < 480.dp
         CompositionLocalProvider(LocalWidthClass provides wc, LocalShort provides short) {
             val page: @Composable () -> Unit = {
                 when (tab) {
@@ -395,8 +398,8 @@ private fun App() {
                     PageFrame(Modifier.weight(1f), page)
                 }
                 WidthClass.Expanded -> Row(Modifier.fillMaxSize()) {
-                    Sidebar(model, tab, collapsed = navCollapsed, canCollapse = true, onToggle = { navCollapsed = it }) { tab = it }
-                    PageFrame(Modifier.weight(1f), page)
+                    Sidebar(model, tab, collapsed = navCollapsed || low, canCollapse = !low, onToggle = { navCollapsed = it }) { tab = it }
+                    CompositionLocalProvider(LocalSide provides !(navCollapsed || low)) { PageFrame(Modifier.weight(1f), page) }
                 }
             }
             model.clients.find { it.pkg == opened }?.let { ClientPreview(model, it, maxWidth, maxHeight, { p -> opened = p }) { opened = null } }
@@ -410,7 +413,7 @@ private fun App() {
 private fun PageFrame(modifier: Modifier, content: @Composable () -> Unit) {
     val wc = LocalWidthClass.current
     val short = LocalShort.current
-    val h = if (wc == WidthClass.Compact) 12.dp else 18.dp
+    val h = 12.dp
     val v = if (short) 10.dp else 16.dp
     Box(modifier.fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
         Box(Modifier.widthIn(max = 1180.dp).fillMaxSize().padding(start = h, end = h, top = v)) {
@@ -483,60 +486,48 @@ private fun Sidebar(
     onToggle: (Boolean) -> Unit,
     onSelect: (Tab) -> Unit,
 ) {
-    val width = if (collapsed) 64.dp else 200.dp
-    Row(Modifier.fillMaxHeight()) {
-        Column(
-            Modifier.width(width).fillMaxHeight().background(Surface1).animateContentSize()
-                .padding(horizontal = if (collapsed) 10.dp else 12.dp, vertical = 14.dp),
-        ) {
-            if (collapsed) {
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Mark(30.dp)
-                }
-            } else {
-                Box(Modifier.padding(horizontal = 6.dp, vertical = 2.dp)) { Brand() }
-            }
-            Spacer(Modifier.height(18.dp))
-            Tab.entries.forEach { t ->
-                val on = t == selected
-                Row(
-                    Modifier.fillMaxWidth().height(38.dp).clip(RoundedCornerShape(RADIUS_SM))
-                        .background(if (on) Surface3 else Surface1)
-                        .clickable(role = Role.Tab) { onSelect(t) }
-                        .semantics { if (collapsed) contentDescription = t.label }
-                        .padding(horizontal = if (collapsed) 0.dp else 10.dp),
-                    horizontalArrangement = if (collapsed) Arrangement.Center else Arrangement.Start,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(t.icon, if (on) Accent else Fg3, 18.dp)
-                    if (!collapsed) {
-                        Spacer(Modifier.width(11.dp))
-                        FitText(t.label, if (on) Fg else Fg2, BODY, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
-            }
+    val toggle: @Composable () -> Unit = {
+        if (canCollapse) IconAction(Ico.Panel, if (collapsed) "Show the sidebar" else "Hide the sidebar", Fg3) { onToggle(!collapsed) }
+    }
+    Column(
+        Modifier.width(if (collapsed) 58.dp else 206.dp).fillMaxHeight().animateContentSize().padding(start = 10.dp, top = 10.dp, bottom = 10.dp),
+        horizontalAlignment = if (collapsed) Alignment.CenterHorizontally else Alignment.Start,
+    ) {
+        if (collapsed) Mark(32.dp) else Row(Modifier.fillMaxWidth().padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Brand()
             Spacer(Modifier.weight(1f))
-            if (collapsed) {
-                Box(Modifier.fillMaxWidth().padding(bottom = 10.dp), contentAlignment = Alignment.Center) {
-                    Dot(if (model.transition != null) Info else if (model.running) Ok else Fg3, 9.dp)
-                }
-            } else {
-                Box(Modifier.padding(horizontal = 10.dp)) { StatusLine(model) }
-                Spacer(Modifier.height(10.dp))
-            }
-            if (canCollapse) {
-                Box(
-                    Modifier.fillMaxWidth().height(34.dp).clip(RoundedCornerShape(RADIUS_SM)).background(Surface2)
-                        .clickable(role = Role.Button) { onToggle(!collapsed) }
-                        .semantics { contentDescription = if (collapsed) "Show menu labels" else "Hide menu labels" },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Ico.Panel, Fg2, 17.dp)
-                }
-            }
+            toggle()
         }
-        Box(Modifier.width(1.dp).fillMaxHeight().background(Line))
+        Spacer(Modifier.height(if (collapsed) 14.dp else 8.dp))
+        if (!collapsed) {
+            SideOverview(model)
+            Spacer(Modifier.height(8.dp))
+        }
+        Tab.entries.forEach { t ->
+            val on = t == selected
+            Row(
+                Modifier.fillMaxWidth().height(if (collapsed) 40.dp else 34.dp).clip(RoundedCornerShape(RADIUS_SM))
+                    .background(Brush.horizontalGradient(listOf(Accent.copy(alpha = if (on) 0.18f else 0f), Accent.copy(alpha = if (on) 0.03f else 0f))))
+                    .clickable(role = Role.Tab) { onSelect(t) }
+                    .semantics { if (collapsed) contentDescription = t.label }
+                    .padding(horizontal = if (collapsed) 0.dp else 11.dp),
+                horizontalArrangement = if (collapsed) Arrangement.Center else Arrangement.Start,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(t.icon, if (on) Accent else Fg3, 17.dp)
+                if (!collapsed) {
+                    Spacer(Modifier.width(11.dp))
+                    FitText(t.label, if (on) Fg else Fg2, BODY, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Spacer(Modifier.height(2.dp))
+        }
+        Spacer(Modifier.weight(1f))
+        if (collapsed) {
+            Dot(if (model.transition != null) Info else if (model.running) Ok else Fg3, 9.dp)
+            Spacer(Modifier.height(8.dp))
+            toggle()
+        } else SideControls(model)
     }
 }
 

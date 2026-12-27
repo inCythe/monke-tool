@@ -1,5 +1,9 @@
 package com.monke.tool
 
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.sp
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -29,7 +33,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -76,10 +79,24 @@ internal class Look(
     val more: String = "", val moreColor: Color = Fg3,
     /** See [Timing.left]. */
     val left: Float = 1f,
+    /** [word] holds a countdown. */
+    val waiting: Boolean = false,
 ) {
     val bad: Boolean get() = tone == Tone.Bad
     val line: Color get() = if (!bad && moreColor == Warn) Warn else tone.color
-    val wordColor: Color get() = if (bad) Err else Fg
+    val wordColor: Color get() = if (tone == Tone.Idle) Fg3 else tone.color
+    val icon: Ico get() = when (tone) {
+        Tone.Ok -> Ico.Gamepad
+        Tone.Move -> Ico.Rocket
+        Tone.Bad -> Ico.Alert
+        Tone.Idle -> Ico.Power
+    }
+    /** The glowing edge of a card: in the game, or a problem. */
+    val edge: Color? get() = when (tone) {
+        Tone.Ok -> Accent
+        Tone.Bad -> Err
+        else -> null
+    }
 }
 
 internal fun AppModel.lookOf(c: Client): Look {
@@ -104,7 +121,7 @@ internal fun AppModel.lookOf(c: Client): Look {
         execCheck && a.exec == "loaded" -> "Executor loaded" to Fg3
         else -> "" to Fg3
     }
-    return Look(word, tone, shortTime(a.uptime), more, color, if (waiting || t.execMissing) t.left else 1f)
+    return Look(word, tone, shortTime(a.uptime), more, color, if (waiting || t.execMissing) t.left else 1f, waiting)
 }
 
 // ---- actions ---------------------------------------------------------------
@@ -119,30 +136,47 @@ private fun actionsOf(c: Client): List<Action> {
     val user = c.user ?: return listOf(
         Action("Open", Ico.Play, enabled = !c.isOpen) { Native.openClient(c.pkg) },
         Action("Restart", Ico.Rotate, enabled = c.isOpen) { Native.openClient(c.pkg) },
-        Action("Close", Ico.Power, enabled = c.isOpen) { Native.closeClient(c.pkg) },
+        Action("Close", Ico.X, enabled = c.isOpen) { Native.closeClient(c.pkg) },
     )
     return listOf(
         Action(if (c.isOpen) c.joinLabel else "Join", Ico.Rotate, enabled = c.mode != ClientMode.Blocked) { Native.rejoinAccount(user) },
-        if (c.isOpen) Action("Close", Ico.Power) { Native.stopAccount(user) } else Action("Open", Ico.Play) { Native.openAccount(user) },
-        Action("Kill", Ico.X, ask = true, enabled = c.isOpen) { Native.killAccount(user) },
+        if (c.isOpen) Action("Close", Ico.X) { Native.stopAccount(user) } else Action("Open", Ico.Play) { Native.openAccount(user) },
+        Action("Kill", Ico.Skull, ask = true, danger = true, enabled = c.isOpen) { Native.killAccount(user) },
         Action("Recheck", Ico.Refresh) { Native.checkAccount(user) },
         Action("Log out", Ico.LogOut, ask = true, danger = true) { Native.logoutAccount(user) },
         Action("Delete", Ico.Trash, ask = true, danger = true) { Native.deleteAccount(user) },
     )
 }
 
-/** All buttons of a client in one row; [large] ones have icons, too. */
 @Composable
-internal fun ActionRow(model: AppModel, c: Client, large: Boolean, modifier: Modifier) {
-    val (armed, confirm) = rememberConfirm()
-    val free = model.pending[c.pkg] == null
-    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (large) 6.dp else 4.dp)) {
-        actionsOf(c).forEach { a ->
-            RowButton(
-                if (armed == a.label) "Sure?" else a.label, if (large) 34.dp else 30.dp, if (large) BODY else MICRO, Modifier.weight(1f),
-                if (a.danger || armed == a.label) Err else Fg, free && a.enabled, a.icon.takeIf { large },
-            ) { if (!a.ask || confirm(a.label)) model.act(c.pkg, c.name, a.label, a.call) }
-        }
+private fun ActionButton(model: AppModel, c: Client, a: Action, confirm: Pair<String?, (String) -> Boolean>, fontSize: TextUnit, start: Boolean, modifier: Modifier) {
+    val armed = confirm.first == a.label
+    GroupButton(
+        if (armed) "Sure?" else a.label, a.icon, fontSize, modifier,
+        if (a.danger || armed) Err else Fg, model.pending[c.pkg] == null && a.enabled, start = start,
+    ) { if (!a.ask || confirm.second(a.label)) model.act(c.pkg, c.name, a.label, a.call) }
+}
+
+/** All buttons of a client side by side, under the opened client. */
+@Composable
+internal fun ActionRow(model: AppModel, c: Client, fontSize: TextUnit, modifier: Modifier) {
+    val confirm = rememberConfirm()
+    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        actionsOf(c).forEach { ActionButton(model, c, it, confirm, fontSize, false, Modifier.weight(1f).height(34.dp)) }
+    }
+}
+
+private const val MOST_ACTIONS = 6
+
+/** All buttons of a client below each other, on its card. */
+@Composable
+private fun ActionColumn(model: AppModel, c: Client, modifier: Modifier) {
+    val confirm = rememberConfirm()
+    val actions = actionsOf(c)
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        actions.forEach { ActionButton(model, c, it, confirm, MICRO, true, Modifier.fillMaxWidth().weight(1f)) }
+        // Fewer buttons are not bigger ones.
+        repeat(MOST_ACTIONS - actions.size) { Spacer(Modifier.weight(1f)) }
     }
 }
 
@@ -151,10 +185,12 @@ internal fun ActionRow(model: AppModel, c: Client, large: Boolean, modifier: Mod
 @Composable
 internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        Head(model)
-        Spacer(Modifier.height(8.dp))
-        PageActions(model)
-        Spacer(Modifier.height(8.dp))
+        if (!LocalSide.current) {
+            Head(model)
+            Spacer(Modifier.height(8.dp))
+            PageActions(model)
+            Spacer(Modifier.height(10.dp))
+        }
         Problems(model)
         Found(model)
         val clients = model.clients
@@ -166,81 +202,109 @@ internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
             }
         } else {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
-                // Narrower than this the six buttons have no room for their words.
-                val columns = ((maxWidth + 8.dp) / (320.dp + 8.dp)).toInt().coerceIn(1, 3)
+                // Narrower than this the words beside the buttons have no room.
+                val columns = ((maxWidth + 8.dp) / (330.dp + 8.dp)).toInt().coerceIn(1, 3)
                 val cards = clients.map<Client, @Composable (Modifier) -> Unit> { c ->
                     { m -> key(c.pkg) { ClientCard(model, c, m) { open(c.pkg) } } }
                 }
                 Grid(columns, cards, 8.dp)
             }
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+/** How many are in the game, and since when Monke looks after them. */
+private fun AppModel.headline(): Pair<String, String> {
+    val total = accounts.size
+    val inGame = accounts.count { toneOf(it.status, running) == Tone.Ok }
+    val since = "Monitoring for ${fmtSession(stat.uptimeSecs)}"
+    return (if (total == 0) "No accounts yet" else "$inGame of $total in game") to when {
+        total == 0 -> "Sign in to Roblox inside a client and Monke adds the account by itself"
+        !running -> "Monitoring is off"
+        stat.rejoins == 0 -> since
+        else -> "$since, ${stat.rejoins} ${if (stat.rejoins == 1) "rejoin" else "rejoins"}"
     }
 }
 
 @Composable
 private fun Head(model: AppModel) {
-    val st = model.stat
+    val (title, sub) = model.headline()
+    PageHeader(title, sub) {
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) { model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.width(100.dp)) } }
+    }
+}
+
+@Composable
+private fun StartButton(model: AppModel, modifier: Modifier) {
     val running = model.running
-    val total = model.accounts.size
-    val inGame = model.accounts.count { toneOf(it.status, running) == Tone.Ok }
-    PageHeader(
-        if (total == 0) "No accounts yet" else "$inGame of $total in game",
-        when {
-            total == 0 -> "Sign in to Roblox inside a client and Monke adds the account by itself"
-            !running -> "Monitoring is off"
-            st.rejoins == 0 -> "Monitoring for ${fmtSession(st.uptimeSecs)}"
-            else -> "Monitoring for ${fmtSession(st.uptimeSecs)}, ${st.rejoins} ${if (st.rejoins == 1) "rejoin" else "rejoins"}"
+    PrimaryButton(
+        text = when (model.transition) {
+            true -> "Starting…"
+            false -> "Stopping…"
+            null -> if (running) "Stop monitoring" else "Start monitoring"
         },
-    ) { Load(model) }
+        icon = if (running) Ico.Square else Ico.Play,
+        danger = running,
+        busy = model.transition != null,
+        modifier = modifier,
+    ) { model.toggleMonitoring() }
+}
+
+/** The buttons for all clients, for the caller to arrange. */
+@Composable
+private fun allActions(model: AppModel, fontSize: TextUnit): List<@Composable (Modifier) -> Unit> {
+    val doing = model.pending[AppModel.ALL]
+    val (armed, confirm) = rememberConfirm()
+    fun button(label: String, icon: Ico, on: Boolean, color: Color = Fg, ask: Boolean = false, call: () -> String): @Composable (Modifier) -> Unit = { m ->
+        GroupButton(if (armed == label) "Sure?" else label, icon, fontSize, m, if (armed == label) Err else color, doing == null && on, doing == label) {
+            if (!ask || confirm(label)) model.actAll(label, call)
+        }
+    }
+    return listOf(
+        button("Open all", Ico.Play, model.canOpenAny) { Native.openAllClients(false) },
+        button("Close all", Ico.X, model.clients.any { it.isOpen }, ask = true) { Native.closeAllClients() },
+        { m -> GroupButton("Scan phone", Ico.Scan, fontSize, m, busy = model.scanning) { model.scan() } },
+        button("Log out all", Ico.LogOut, model.accounts.isNotEmpty(), Err, ask = true) { Native.logoutAllAccounts() },
+    )
 }
 
 @Composable
 private fun PageActions(model: AppModel) {
-    val running = model.running
-    val doing = model.pending[AppModel.ALL]
-    val (armed, confirm) = rememberConfirm()
-    fun word(label: String) = if (armed == label) "Sure?" else label
-    val start: @Composable (Modifier) -> Unit = { m ->
-        PrimaryButton(
-            text = when (model.transition) {
-                true -> "Starting…"
-                false -> "Stopping…"
-                null -> if (running) "Stop monitoring" else "Start monitoring"
-            },
-            icon = if (running) Ico.Square else Ico.Play,
-            danger = running,
-            busy = model.transition != null,
-            modifier = m,
-        ) { model.toggleMonitoring() }
-    }
-    val rest = listOf<@Composable (Modifier) -> Unit>(
-        { m ->
-            GhostButton("Open all", Ico.Play, busy = doing == "Open all", enabled = doing == null && model.canOpenAny, modifier = m) {
-                model.actAll("Open all") { Native.openAllClients(false) }
-            }
-        },
-        { m ->
-            GhostButton(word("Close all"), Ico.Power, busy = doing == "Close all", enabled = doing == null && model.clients.any { it.isOpen }, modifier = m) {
-                if (confirm("Close all")) model.actAll("Close all") { Native.closeAllClients() }
-            }
-        },
-        { m -> GhostButton("Scan phone", Ico.Scan, busy = model.scanning, modifier = m) { model.scan() } },
-        { m ->
-            GhostButton(word("Log out all"), Ico.LogOut, Err, busy = doing == "Log out all", enabled = doing == null && model.accounts.isNotEmpty(), modifier = m) {
-                if (confirm("Log out all")) model.actAll("Log out all") { Native.logoutAllAccounts() }
-            }
-        },
-    )
+    val all = allActions(model, BODY)
     if (LocalWidthClass.current == WidthClass.Compact) {
-        start(Modifier.fillMaxWidth())
+        StartButton(model, Modifier.fillMaxWidth())
         Spacer(Modifier.height(8.dp))
-        Grid(2, rest, 8.dp)
+        Grid(2, all.map { b -> { m -> b(m.height(36.dp)) } }, 8.dp)
     } else {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            start(Modifier.weight(1.25f).height(36.dp))
-            rest.forEach { it(Modifier.weight(1f).height(36.dp)) }
+            StartButton(model, Modifier.weight(1.35f).height(38.dp))
+            all.forEach { it(Modifier.weight(1f).height(38.dp)) }
         }
+    }
+}
+
+/** Top of the sidebar: the answer to "is everything running?" and the main switch. */
+@Composable
+internal fun SideOverview(model: AppModel) {
+    val (title, sub) = model.headline()
+    Card(Modifier.fillMaxWidth(), 11.dp) {
+        FitText(title, Fg, TITLE, fontWeight = FontWeight.Bold, fontFamily = Display)
+        Text(sub, color = Fg3, fontSize = MICRO, lineHeight = 14.sp, modifier = Modifier.padding(top = 1.dp, bottom = 9.dp))
+        StartButton(model, Modifier.fillMaxWidth())
+    }
+}
+
+/** Bottom of the sidebar: the phone, and the buttons for all clients. */
+@Composable
+internal fun SideControls(model: AppModel) {
+    Card(Modifier.fillMaxWidth(), 11.dp) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) { model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.fillMaxWidth()) } }
+    }
+    Spacer(Modifier.height(8.dp))
+    allActions(model, MICRO).chunked(2).forEachIndexed { i, pair ->
+        if (i > 0) Spacer(Modifier.height(5.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) { pair.forEach { it(Modifier.weight(1f).height(32.dp)) } }
     }
 }
 
@@ -275,21 +339,17 @@ private fun Problems(model: AppModel) {
     }
 }
 
-/** The phone: a name, a number and a thin bar each. */
+private fun AppModel.loads() = listOf("RAM" to (live.ramPct10 + 5) / 10, "CPU" to live.cpuPct, "Disk" to live.diskPct)
+
 @Composable
-private fun Load(model: AppModel) {
-    val l = model.live
-    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        listOf("RAM" to (l.ramPct10 + 5) / 10, "CPU" to l.cpuPct, "Disk" to l.diskPct).forEach { (name, pct) ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(name, color = Fg3, fontSize = META)
-                Spacer(Modifier.width(6.dp))
-                FitText("$pct%", Fg, META, Modifier.width(32.dp), FontWeight.SemiBold)
-                Box(Modifier.width(36.dp).height(4.dp).background(Surface4, RoundedCornerShape(2.dp))) {
-                    Box(Modifier.fillMaxWidth((pct / 100f).coerceIn(0f, 1f)).fillMaxHeight().background(loadColor(pct), RoundedCornerShape(2.dp)))
-                }
-            }
+private fun Meter(name: String, pct: Int, modifier: Modifier) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        FitText(name, Fg3, MICRO, Modifier.width(29.dp))
+        Box(Modifier.weight(1f).height(5.dp).background(Surface4, RoundedCornerShape(3.dp))) {
+            Box(Modifier.fillMaxWidth((pct / 100f).coerceIn(0f, 1f)).fillMaxHeight().background(loadColor(pct), RoundedCornerShape(3.dp)))
         }
+        Spacer(Modifier.width(7.dp))
+        FitText("$pct%", Fg, MICRO, Modifier.width(27.dp), FontWeight.SemiBold)
     }
 }
 
@@ -330,18 +390,13 @@ internal fun Picture(model: AppModel, c: Client, modifier: Modifier, live: Boole
     val doing = model.pending[c.pkg]
     val still = Screens.pictures[c.pkg]
     val inside = c.open && !c.outside
-    Box(modifier.aspectRatio(16f / 9f).clipToBounds().background(Ground), contentAlignment = Alignment.Center) {
+    Box(modifier.aspectRatio(16f / 9f).clipToBounds().background(Color.Black), contentAlignment = Alignment.Center) {
         if (inside && still != null) Image(still, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
         if (inside && live && screen != null) LiveView(c.pkg, screen, Modifier.fillMaxSize())
-        if (!inside || still == null && !live) {
-            Text(
-                when {
-                    c.outside -> "On the phone’s own screen"
-                    c.isOpen -> "Opening…"
-                    else -> "Closed"
-                },
-                color = Fg3, fontSize = META, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 12.dp),
-            )
+        if (doing == null && (!inside || still == null && !live)) when {
+            c.outside -> Text("On the phone’s own screen", color = Fg3, fontSize = META, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 12.dp))
+            c.isOpen -> Spinner(Fg3, 26.dp)
+            else -> Icon(Ico.Picture, LineStrong, 28.dp)
         }
         if (doing != null) {
             Row(
@@ -367,34 +422,69 @@ internal fun StateBar(look: Look) {
     })
 }
 
-@Composable
-internal fun Letter(c: Client) = Text(c.letter, color = Fg3, fontSize = SUBTITLE, fontFamily = Display, fontWeight = FontWeight.Bold)
+private val CARD = 168.dp
+private val CARD_PICTURE = 108.dp
 
-/** Picture left, words right, every button underneath. */
+/** Picture and words left, every button at the right. */
 @Composable
 private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () -> Unit) {
     val look = model.lookOf(c)
-    val back = if (look.bad) Err.copy(alpha = 0.1f).compositeOver(Surface2) else Surface2
-    Column(modifier.clip(RoundedCornerShape(RADIUS)).background(back)) {
-        Row(Modifier.fillMaxWidth().height(if (LocalShort.current) 96.dp else 112.dp)) {
-            Picture(
-                model, c,
-                Modifier.fillMaxHeight().clickable(enabled = c.open && !c.outside, role = Role.Button, onClick = open)
-                    .semantics { contentDescription = "Open client ${c.letter} large" },
-            )
-            Column(Modifier.weight(1f).fillMaxHeight().padding(start = 12.dp, end = 10.dp), verticalArrangement = Arrangement.Center) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Letter(c)
-                    Spacer(Modifier.width(7.dp))
-                    FitText(c.name, if (c.user == null) Fg2 else Fg, BODY, Modifier.weight(1f), FontWeight.SemiBold)
+    Row(modifier.height(CARD).panel(look.edge).padding(9.dp)) {
+        Column(Modifier.weight(1f).fillMaxHeight()) {
+            Box(Modifier.heightIn(max = CARD_PICTURE).clip(RoundedCornerShape(RADIUS_SM))) {
+                Picture(
+                    model, c,
+                    Modifier.clickable(enabled = c.open && !c.outside, role = Role.Button, onClick = open)
+                        .semantics { contentDescription = "Open client ${c.letter} large" },
+                )
+                Box(
+                    Modifier.padding(5.dp).size(19.dp).background(Ground.copy(alpha = 0.8f), RoundedCornerShape(6.dp)),
+                    contentAlignment = Alignment.Center,
+                ) { Text(c.letter, color = Fg, fontSize = META, lineHeight = 14.sp, fontFamily = Display, fontWeight = FontWeight.Bold) }
+                if (look.edge != null) Box(Modifier.align(Alignment.TopEnd).padding(7.dp)) { Dot(look.edge ?: Fg3, 8.dp) }
+                if (look.left < 1f) Box(Modifier.align(Alignment.BottomStart).matchParentSize(), contentAlignment = Alignment.BottomStart) { StateBar(look) }
+            }
+            Spacer(Modifier.height(5.dp))
+            // A countdown, or a state with nothing else to say, gets the second line.
+            val below = look.waiting || look.time.isEmpty() && look.more.isEmpty()
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Ico.User, Fg2, 13.dp)
+                Spacer(Modifier.width(6.dp))
+                FitText(c.name, if (c.user == null) Fg2 else Fg, BODY, Modifier.weight(1f, fill = false), FontWeight.Bold)
+                if (!below) {
+                    Spacer(Modifier.width(9.dp))
+                    State(look)
                 }
-                Spacer(Modifier.height(3.dp))
-                FitText(look.word, look.wordColor, META)
-                if (look.more.isNotEmpty()) FitText(look.more, look.moreColor, MICRO)
-                if (look.time.isNotEmpty()) FitText("${look.time} in game", Fg2, MICRO)
+            }
+            Spacer(Modifier.height(2.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val warn = look.moreColor == Warn || look.moreColor == Err
+                if (below) State(look) else if (look.time.isNotEmpty()) {
+                    Icon(Ico.Clock, Fg3, 12.dp)
+                    Spacer(Modifier.width(5.dp))
+                    FitText(if (warn) look.time else "${look.time} in game", Fg2, MICRO)
+                }
+                if (look.more.isNotEmpty() && (!below || warn)) {
+                    if (below || look.time.isNotEmpty()) Spacer(Modifier.width(9.dp))
+                    if (warn) {
+                        Icon(Ico.Alert, look.moreColor, 12.dp)
+                        Spacer(Modifier.width(5.dp))
+                    }
+                    FitText(look.more, look.moreColor, MICRO, Modifier.weight(1f, fill = false), FontWeight.Medium)
+                }
             }
         }
-        StateBar(look)
-        ActionRow(model, c, large = false, Modifier.padding(4.dp))
+        Spacer(Modifier.width(8.dp))
+        ActionColumn(model, c, Modifier.width(98.dp).fillMaxHeight())
+    }
+}
+
+/** The state's icon and word in its colour. */
+@Composable
+internal fun State(look: Look) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(look.icon, look.wordColor, 14.dp)
+        Spacer(Modifier.width(5.dp))
+        FitText(look.word, look.wordColor, META, fontWeight = FontWeight.SemiBold)
     }
 }
