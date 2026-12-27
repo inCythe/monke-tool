@@ -20,6 +20,16 @@ object Native {
 
     external fun version(): String
 
+    // A client on a screen of its own (test). All answer "OK …" or "ERR reason".
+    external fun insideHelper(apk: String, secret: String, uid: Int): String
+    /** "OK screens|what Android said" */
+    external fun insideOpen(pkg: String, display: Int): String
+    external fun insideJoin(pkg: String, display: Int): String
+    /** "OK others open before|after" */
+    external fun insideClose(pkg: String, display: Int): String
+    /** "OK screens|last words of the helper" */
+    external fun insideLook(pkg: String): String
+
     /**
      * Starts the engine; returns "" on success or a reason it refused.
      * `resume = true` adopts clients that are still running instead of
@@ -40,6 +50,25 @@ object Native {
 
     /** Records joined by U+001E, fields by U+001F: user, status, uptime, package, exec, timer. */
     external fun accounts(): String
+
+    /** Clients nobody is signed in to: package U+001F "Signed out" or "Closed", joined by U+001E. */
+    external fun otherClients(): String
+    /** Open or restart, and close, such a client. "" on success. */
+    external fun openClient(pkg: String): String
+    external fun closeClient(pkg: String): String
+    /** Bring an open client, or all of them, in front of everything else. */
+    external fun frontClient(pkg: String): String
+    external fun frontAllClients(): String
+
+    /** Whether a client covers the place of the panel. */
+    external fun panelCovered(): Boolean
+
+    /** Every client, signed in or not. Closed ones stay closed until someone opens them. */
+    external fun openAllClients(signedOut: Boolean): String
+    external fun closeAllClients(): String
+    /** Keep Monke in front although "keep clients in front" is on, until a client is used. */
+    /** Asks Roblox whether the account can play; "" when it answered. */
+    external fun checkAccount(user: String): String
 
     /** Fast live metrics: "ramUsedMb|ramTotalMb|ramPct10|cpuPct". */
     external fun liveTelemetry(): String
@@ -71,6 +100,9 @@ object Native {
 
     /** Manual per-account controls; "" on success, error text otherwise. */
     external fun launchAccount(user: String): String
+
+    /** Opens Roblox itself, without joining the game. */
+    external fun openAccount(user: String): String
     external fun stopAccount(user: String): String
     external fun rejoinAccount(user: String): String
     external fun killAccount(user: String): String
@@ -87,4 +119,11 @@ object Native {
     external fun resetDisplay(): String
     /** BootReceiver: open Monke via `am start com.monke.tool/.MainActivity`. */
     external fun openMonke(): String
+
+    /** Newer release as JSON (code, name, size, notes), "" when up to date, "ERR reason" otherwise. */
+    external fun checkUpdate(currentCode: Int): String
+    /** Downloads and installs it; Android ends the app on success, else the reason comes back. */
+    external fun installUpdate(currentCode: Int, dir: String): String
+    /** Percent downloaded, 100 while installing. */
+    external fun updateProgress(): Int
 }

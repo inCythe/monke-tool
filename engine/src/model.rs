@@ -191,6 +191,9 @@ fn d_max_failures() -> u32 {
     DEFAULT_MAX_FAILURES
 }
 
+/// 1: ban check and memory limit off (2026-12-27).
+const DEFAULTS_REV: u32 = 1;
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Config {
@@ -234,20 +237,29 @@ pub struct Config {
     pub webhook_accounts: bool,
     /// Include cookie lines in the accounts text file.
     pub webhook_cookies: bool,
-    /// Send the accounts text file (`accounts.txt`) when an account is
-    /// detected or its cookie changes.
+    /// Send the accounts text file (`accounts.txt`) when an account is on the
+    /// list that was not sent before.
     pub webhook_accounts_file: bool,
     /// Include the phone stats block (CPU/RAM/Swap/Disk/Temp/Uptime).
     pub webhook_device: bool,
     /// Send a full status webhook when an account drops / rejoins / is banned.
     pub webhook_events: bool,
-    /// Restart a client when free memory stays under this percent.
+    /// Restart a client when free memory stays under this percent; 0 = off.
     pub low_mem_pct: u32,
-    /// Bring a backgrounded client back to the front when no Roblox client
-    /// or Monke is focused.
-    pub focus_guard: bool,
     /// Stop restarting an account that logs an experience ban.
     pub check_ban: bool,
+    /// Ask Roblox now and then whether an account is locked or signed out, and
+    /// stop restarting it then.
+    pub check_locked: bool,
+    /// Put every client in its place when it opens.
+    pub auto_layout: bool,
+    /// Show Monke's panel at the right edge; `panel_narrow` = folded.
+    pub panel: bool,
+    pub panel_narrow: bool,
+    /// Which changed defaults this file already has, see [`Config::parse`].
+    /// Missing means none.
+    #[serde(default)]
+    pub defaults_rev: u32,
     /// Delay before the next client is launched once the previous one is
     /// actually in a game (initial launch sequence).
     pub launch_in_game_delay_s: u64,
@@ -288,9 +300,13 @@ impl Default for Config {
             webhook_accounts_file: true,
             webhook_device: true,
             webhook_events: true,
-            low_mem_pct: 8,
-            focus_guard: true,
-            check_ban: true,
+            low_mem_pct: 0,
+            check_ban: false,
+            check_locked: true,
+            auto_layout: true,
+            panel: true,
+            panel_narrow: false,
+            defaults_rev: DEFAULTS_REV,
             launch_in_game_delay_s: 10,
             landscape: true,
             // 1600x900 landscape at 540dp smallest width -> base 900x1600,
@@ -329,6 +345,11 @@ impl Config {
         Self::config_dir().join("monke_shot.png")
     }
 
+    /// The app's private folder.
+    pub fn data_dir() -> PathBuf {
+        Self::config_dir()
+    }
+
     fn config_dir() -> PathBuf {
         #[cfg(target_os = "android")]
         {
@@ -346,10 +367,37 @@ impl Config {
         }
     }
 
+    /// Read a saved config. One from before a default changed gets the new
+    /// value once; what is chosen after that stays.
+    fn parse(text: &str) -> serde_json::Result<Self> {
+        let mut cfg: Self = serde_json::from_str(text)?;
+        if cfg.defaults_rev < 1 {
+            cfg.check_ban = false;
+            cfg.low_mem_pct = 0;
+        }
+        cfg.defaults_rev = DEFAULTS_REV;
+        Ok(cfg)
+    }
+
+    /// Save what [`Config::parse`] changed, so the dashboard, which reads the
+    /// file itself, shows it too. Once per app start.
+    pub fn save_new_defaults() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let old = std::fs::read_to_string(Self::config_path())
+                .ok()
+                .and_then(|t| serde_json::from_str::<Self>(&t).ok())
+                .is_some_and(|c| c.defaults_rev < DEFAULTS_REV);
+            if old {
+                let _ = Self::update(|_| ());
+            }
+        });
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
         match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str(&text) {
+            Ok(text) => match Self::parse(&text) {
                 Ok(cfg) => cfg,
                 Err(_) => {
                     // Keep the broken file instead of letting the next save
@@ -373,6 +421,11 @@ impl Config {
         let out = f(&mut cfg);
         cfg.save()?;
         Ok((cfg, out))
+    }
+
+    /// Accounts in the order of their clients, which is also the launch order.
+    pub fn sort_accounts(&mut self) {
+        self.accounts.sort_by(|a, b| a.package_or_default().cmp(b.package_or_default()));
     }
 
     /// Overlay every key of a settings JSON object onto this config, except
@@ -550,6 +603,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accounts_sort_by_client() {
+        let mut cfg = Config::default();
+        for (user, pkg) in [("1", "free.nokaE"), ("2", "free.nokaA"), ("3", "free.nokaD")] {
+            cfg.accounts.push(Account { username: user.into(), package: pkg.into(), ..Default::default() });
+        }
+        cfg.sort_accounts();
+        assert_eq!(cfg.accounts.iter().map(|a| a.username.as_str()).collect::<Vec<_>>(), ["2", "3", "1"]);
+    }
+
+    #[test]
     fn merge_settings_keeps_accounts_and_applies_keys() {
         let mut cfg = Config::default();
         cfg.accounts.push(Account {
@@ -567,6 +630,17 @@ mod tests {
         assert_eq!(cfg.exec_wait_s, 99);
         assert_eq!(cfg.webhook_url, "https://example.invalid/hook");
         assert_eq!(cfg.accounts.len(), 1, "settings must never replace accounts");
+    }
+
+    #[test]
+    fn a_changed_default_reaches_an_old_config_once() {
+        let old = r#"{"check_ban":true,"low_mem_pct":8,"launch_timeout":99,"keep_front":true}"#;
+        let mut cfg = Config::parse(old).unwrap();
+        assert_eq!((cfg.check_ban, cfg.low_mem_pct, cfg.launch_timeout), (false, 0, 99));
+        // Turned on again by hand: stays.
+        cfg.merge_settings(serde_json::json!({"check_ban": true, "low_mem_pct": 5}).as_object().unwrap()).unwrap();
+        let again = Config::parse(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!((again.check_ban, again.low_mem_pct), (true, 5));
     }
 
     #[test]

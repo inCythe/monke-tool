@@ -10,18 +10,22 @@
 //! - this lib       -> `cdylib` for Android (`cargo apk build`), entered via
 //!   `android_main` below.
 
+pub mod clients;
 pub mod dash;
 pub mod device;
 pub mod engine;
 pub mod icons;
+pub mod inside;
 #[cfg(target_os = "android")]
 pub mod jni_bridge;
+pub mod locks;
 pub mod logscan;
 pub mod model;
 pub mod apis;
 pub mod state;
 pub mod theme;
 pub mod ui;
+pub mod update;
 
 use eframe::egui;
 use model::{Config, Level, Status};

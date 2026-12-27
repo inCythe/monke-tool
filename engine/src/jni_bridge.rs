@@ -131,6 +131,11 @@ pub(crate) fn sync_accounts(shared: &SharedRef) {
         *last = Some(Instant::now());
     }
 
+    // A log out takes the account off the list first and deletes the login
+    // seconds later. A scan in between would put the account back for good.
+    let Some(mark) = crate::engine::logout_mark() else { return };
+    let current = || crate::engine::logout_mark() == Some(mark);
+
     let snap = Config::load();
     let pad = if snap.pad_code.trim().is_empty() {
         "local".to_string()
@@ -224,8 +229,9 @@ pub(crate) fn sync_accounts(shared: &SharedRef) {
     let mut dry = snap.clone();
     let would_change = apply_sync(&mut dry, detected.as_deref(), &gone, place.as_deref(), &pad);
     let cfg = if would_change {
-        match Config::update(|c| apply_sync(c, detected.as_deref(), &gone, place.as_deref(), &pad)) {
-            Ok((c, _)) => {
+        match Config::update(|c| current() && apply_sync(c, detected.as_deref(), &gone, place.as_deref(), &pad)) {
+            Ok((_, false)) => return,
+            Ok((c, true)) => {
                 log::info!(
                     "accounts synced: {} account(s), place {}",
                     c.accounts.len(),
@@ -243,12 +249,10 @@ pub(crate) fn sync_accounts(shared: &SharedRef) {
     };
 
     let mut guard = crate::state::lock(shared);
-    // While running, the engine's runtime rows must always mirror the config
-    // (including when the list was empty after an earlier removal). When
-    // stopped, keep runtime empty so the UI reads live client states instead.
-    if guard.running || !guard.accounts.is_empty() {
-        crate::state::sync_accounts(&mut guard, &cfg.accounts);
+    if !current() {
+        return;
     }
+    crate::state::mirror_accounts(&mut guard, &cfg.accounts);
     guard.config = cfg;
 }
 
@@ -274,9 +278,12 @@ fn stopped_states(
     if pkgs.is_empty() {
         return std::collections::HashMap::new();
     }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = crate::device::client_changes();
+    let same = SEEN.swap(now, Ordering::SeqCst) == now;
     if let Some((at, key, states)) = cache.as_ref() {
-        if at.elapsed() < Duration::from_millis(1500) && *key == pkgs {
+        if same && at.elapsed() < Duration::from_millis(1500) && *key == pkgs {
             return states.clone();
         }
     }
@@ -336,6 +343,7 @@ pub extern "system" fn Java_com_monke_tool_Native_startEngine<'l>(
         }
     }
     let _starting = StartingFlag;
+    cancel_open_all();
     let resume = resume != 0;
     let shared = shared_ref();
 
@@ -348,7 +356,10 @@ pub extern "system" fn Java_com_monke_tool_Native_startEngine<'l>(
         let info = crate::device::probe_root().summary();
         return jstring_out(&mut env, &format!("root required: {info}"));
     }
-    let cfg = Config::load();
+    // Sorted here and not while monitoring runs: the engine finds its rows by
+    // position. The pause keeps out a scan that still has the old order.
+    let pause = crate::engine::LogoutPause::begin();
+    let cfg = Config::update(Config::sort_accounts).map_or_else(|_| Config::load(), |(c, ())| c);
     if cfg.accounts.is_empty() {
         return jstring_out(&mut env, "no accounts configured");
     }
@@ -368,6 +379,7 @@ pub extern "system" fn Java_com_monke_tool_Native_startEngine<'l>(
         s.running = true;
         s.started = std::time::Instant::now();
     }
+    drop(pause);
     let engine = Engine::start(cfg, shared.clone(), resume);
     runtime().engine = Some(engine);
     log::info!("engine started from kotlin (resume={resume})");
@@ -379,6 +391,7 @@ pub extern "system" fn Java_com_monke_tool_Native_stopEngine<'l>(
     mut env: JNIEnv<'l>,
     _class: JClass<'l>,
 ) -> jstring {
+    cancel_open_all();
     let engine = runtime().engine.take();
     if let Some(engine) = engine {
         engine.signal_stop();
@@ -463,7 +476,7 @@ fn apply_display_now(width: i32, height: i32, smallest_width_dp: i32) -> Result<
     Ok(format!("{script}{note}"))
 }
 
-/// True when the phone already has the configured override size and density.
+/// True when the phone already has the configured size and density.
 fn display_matches(width: i32, height: i32, smallest_width_dp: i32) -> bool {
     if width <= 0 || height <= 0 {
         return true;
@@ -473,29 +486,14 @@ fn display_matches(width: i32, height: i32, smallest_width_dp: i32) -> bool {
     } else {
         (height, width)
     };
-    let want_density = if smallest_width_dp > 0 {
-        Some(((base_w as f64) * 160.0 / (smallest_width_dp as f64)).round() as i32)
-    } else {
-        None
-    };
-    let Ok(out) = crate::device::run_on_this_device("wm size; wm density") else {
-        return false;
-    };
-    let want_size = format!("Override size: {base_w}x{base_h}");
-    let mut size_ok = false;
-    let mut density_ok = want_density.is_none();
-    for line in out.lines() {
-        let l = line.trim();
-        if l == want_size {
-            size_ok = true;
-        }
-        if let Some(d) = want_density {
-            if l == format!("Override density: {d}") {
-                density_ok = true;
-            }
-        }
-    }
-    size_ok && density_ok
+    let want_dpi = (smallest_width_dp > 0)
+        .then(|| ((base_w as f64) * 160.0 / (smallest_width_dp as f64)).round() as i32);
+    // Not every phone prints an override (it may have this size anyway), and a
+    // failed read is no reason to set the screen again.
+    crate::device::run_on_this_device("wm size; wm density")
+        .ok()
+        .and_then(|out| crate::clients::Screen::parse(&out, false))
+        .is_none_or(|s| (s.w, s.h) == (base_w, base_h) && want_dpi.is_none_or(|d| d == s.dpi))
 }
 
 /// Apply a display resolution override from the settings screen.
@@ -671,6 +669,13 @@ pub extern "system" fn Java_com_monke_tool_Native_accounts<'l>(
 ) -> jstring {
     init_logging();
     let shared = shared_ref();
+    Config::save_new_defaults();
+    crate::locks::watch(shared.clone());
+    // Whether each client is really open: a locked or stopped account can be
+    // either. A shell call at times, so before the lock.
+    let open: std::collections::HashMap<String, bool> = crate::clients::overview(&Config::load()).into_iter().collect();
+    let is_open = |a: &crate::model::Account| open.get(a.package_or_default()) == Some(&true);
+    let open_flag = |a: &crate::model::Account| if is_open(a) { "\u{1f}1" } else { "\u{1f}0" };
     let mut s = crate::state::lock(&shared);
     if s.config.accounts.is_empty() {
         s.config = Config::load();
@@ -700,6 +705,11 @@ pub extern "system" fn Java_com_monke_tool_Native_accounts<'l>(
                     crate::device::ClientState::Banned => "Banned",
                 })
                 .unwrap_or("Offline");
+            let label = match crate::locks::block(&a.username) {
+                Some(b) if label != "In game" => crate::state::account_label(crate::model::Status::Failed, b.detail()),
+                _ => label,
+            };
+            let label = crate::state::shown_label(&a.username, label, is_open(a), false);
             if !out.is_empty() {
                 out.push('\u{1e}');
             }
@@ -712,6 +722,7 @@ pub extern "system" fn Java_com_monke_tool_Native_accounts<'l>(
             out.push('\u{1f}');
             out.push_str(exec_flag);
             out.push('\u{1f}');
+            out.push_str(open_flag(a));
         }
         return jstring_out(&mut env, &out);
     }
@@ -724,6 +735,7 @@ pub extern "system" fn Java_com_monke_tool_Native_accounts<'l>(
         out.push('\u{1f}');
         let detail = a.detail.to_ascii_lowercase();
         let label = crate::state::account_label(a.status, &a.detail);
+        let label = crate::state::shown_label(&a.account.username, label, is_open(&a.account), true);
         let online_like = matches!(
             detail.as_str(),
             "in game" | "teleporting" | "backgrounded" | "starting"
@@ -747,6 +759,7 @@ pub extern "system" fn Java_com_monke_tool_Native_accounts<'l>(
         });
         out.push('\u{1f}');
         out.push_str(&a.timer);
+        out.push_str(open_flag(&a.account));
     }
     drop(s);
     jstring_out(&mut env, &out)
@@ -762,8 +775,10 @@ static RAM_SAMPLER: std::sync::Once = std::sync::Once::new();
 fn ensure_ram_sampler() {
     RAM_SAMPLER.call_once(|| {
         std::thread::spawn(|| loop {
-            let out = std::process::Command::new(crate::device::root_shell_name())
-                .args(["-c", "dumpsys meminfo | grep 'Used RAM:' | head -1"])
+            let out = crate::device::shell_command(
+                crate::device::root_shell_name(),
+                "dumpsys meminfo | grep 'Used RAM:' | head -1",
+            )
                 .output();
             if let Ok(o) = out {
                 let text = String::from_utf8_lossy(&o.stdout);
@@ -848,8 +863,7 @@ pub extern "system" fn Java_com_monke_tool_Native_liveTelemetry<'l>(
     // /proc/stat is not readable by apps on Android 10; fall back to the root
     // shell (vu/su) to read the first line.
     let stat_text = std::fs::read_to_string("/proc/stat").ok().or_else(|| {
-        std::process::Command::new(crate::device::root_shell_name())
-            .args(["-c", "head -1 /proc/stat"])
+        crate::device::shell_command(crate::device::root_shell_name(), "head -1 /proc/stat")
             .output()
             .ok()
             .filter(|o| o.status.success())
@@ -988,9 +1002,7 @@ pub extern "system" fn Java_com_monke_tool_Native_addAccount<'l>(
             let shared = shared_ref();
             {
                 let mut s = crate::state::lock(&shared);
-                if s.running || !s.accounts.is_empty() {
-                    crate::state::sync_accounts(&mut s, &cfg.accounts);
-                }
+                crate::state::mirror_accounts(&mut s, &cfg.accounts);
                 s.config = cfg;
             }
             if added {
@@ -1037,18 +1049,99 @@ pub extern "system" fn Java_com_monke_tool_Native_launchAccount<'l>(
 ) -> jstring {
     init_logging();
     let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
-    let shared = shared_ref();
-    let cfg = Config::load();
-    let account = {
-        let s = crate::state::lock(&shared);
+    let out = launch_account(&name);
+    jstring_out(&mut env, &out)
+}
+
+/// The Open button: Roblox itself, without joining the game. Monitoring leaves
+/// the account alone until it is asked to join, or it would restart the client
+/// into the game.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_openAccount<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    user: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
+    let out = open_account(&name);
+    jstring_out(&mut env, &out)
+}
+
+/// In a process that was only just started, only the saved config knows them.
+fn find_account(shared: &SharedRef, name: &str) -> Option<crate::model::Account> {
+    let known = {
+        let s = crate::state::lock(shared);
         s.accounts
             .iter()
-            .map(|a| a.account.clone())
-            .chain(s.config.accounts.iter().cloned())
-            .find(|a| a.username.eq_ignore_ascii_case(&name))
+            .map(|a| &a.account)
+            .chain(&s.config.accounts)
+            .find(|a| a.username.eq_ignore_ascii_case(name))
+            .cloned()
     };
+    known.or_else(|| Config::load().accounts.into_iter().find(|a| a.username.eq_ignore_ascii_case(name)))
+}
+
+/// The row of an account whose client is closed or opened by hand.
+fn set_row(shared: &SharedRef, name: &str, status: crate::model::Status, detail: &str) {
+    let mut s = crate::state::lock(shared);
+    if let Some(rt) = s.accounts.iter_mut().find(|r| r.account.username.eq_ignore_ascii_case(name)) {
+        rt.status = status;
+        rt.detail = detail.into();
+        rt.restarting = false;
+        rt.disconnect_since = None;
+        rt.backgrounded_since = None;
+        rt.starting_since = None;
+        rt.launching_since = None;
+        rt.exec = None;
+        rt.timer.clear();
+    }
+}
+
+fn open_account(name: &str) -> String {
+    let shared = shared_ref();
+    let pkg = {
+        let mut s = crate::state::lock(&shared);
+        if let Some(rt) = s.accounts.iter_mut().find(|r| r.account.username.eq_ignore_ascii_case(name)) {
+            if rt.restarting || rt.status == crate::model::Status::Launching {
+                return "this client is being started, try again in a moment".into();
+            }
+            // Locked and banned accounts are left alone anyway, and keep saying so.
+            if rt.status != crate::model::Status::Failed {
+                rt.status = crate::model::Status::Idle;
+                rt.detail = "opened by hand".into();
+                rt.disconnect_since = None;
+                rt.backgrounded_since = None;
+                rt.starting_since = None;
+                rt.launching_since = None;
+                rt.exec = None;
+                rt.timer.clear();
+            }
+            Some(rt.account.package_or_default().to_string())
+        } else {
+            None
+        }
+    };
+    let pkg = pkg.or_else(|| {
+        let cfg = Config::load();
+        cfg.accounts.iter().find(|a| a.username.eq_ignore_ascii_case(name)).map(|a| a.package_or_default().to_string())
+    });
+    let Some(pkg) = pkg else {
+        return "unknown account".into();
+    };
+    crate::state::set_opened(name, true);
+    let script = crate::device::open_signed_out_script(&Config::load(), &pkg);
+    done(crate::device::run_client_action(&script), &format!("open {name} without joining"))
+}
+
+/// Start the client and join the game.
+fn launch_account(name: &str) -> String {
+    crate::state::set_opened(name, false);
+    let shared = shared_ref();
+    let cfg = Config::load();
+    let account = find_account(&shared, &name);
     let Some(account) = account else {
-        return jstring_out(&mut env, "unknown account");
+        return "unknown account".into();
     };
     let server = cfg.effective_server(&account);
     let pkg = account.package_or_default().to_string();
@@ -1074,11 +1167,11 @@ pub extern "system" fn Java_com_monke_tool_Native_launchAccount<'l>(
                 rt.timer.clear();
             }
             drop(s);
-            jstring_out(&mut env, "")
+            String::new()
         }
         Err(e) => {
             crate::state::log(&shared, crate::model::Level::Error, format!("manual launch {name} failed: {e}"));
-            jstring_out(&mut env, &e)
+            e
         }
     }
 }
@@ -1091,51 +1184,36 @@ pub extern "system" fn Java_com_monke_tool_Native_stopAccount<'l>(
 ) -> jstring {
     init_logging();
     let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
+    let out = stop_account(&name);
+    jstring_out(&mut env, &out)
+}
+
+fn stop_account(name: &str) -> String {
     let shared = shared_ref();
     let cfg = Config::load();
-    let account = {
-        let s = crate::state::lock(&shared);
-        s.accounts
-            .iter()
-            .map(|a| a.account.clone())
-            .chain(s.config.accounts.iter().cloned())
-            .find(|a| a.username.eq_ignore_ascii_case(&name))
-    };
+    let account = find_account(&shared, &name);
     let Some(account) = account else {
-        return jstring_out(&mut env, "unknown account");
+        return "unknown account".into();
     };
     let pkg = account.package_or_default();
     let cmd = crate::device::kill_script(&cfg, pkg);
     crate::state::log(&shared, crate::model::Level::Action, format!("manual stop {name}"));
+    // Marked before the close, or monitoring sees a client that died and starts
+    // it again. A start that is already running opens it, so that ends first.
+    set_row(&shared, name, crate::model::Status::Idle, "stopped manually");
+    crate::engine::wait_launches_done(LAUNCH_WAIT_MAX);
     let res = crate::device::run_client_action(&cmd);
     let gone = crate::device::run_on_this_device(&format!("pidof {pkg} 2>/dev/null"))
         .map(|o| o.trim().is_empty())
         .unwrap_or(false);
     let res = if res.is_err() && gone { Ok(String::new()) } else { res };
     match res {
-        Ok(_) => {
-            let mut s = crate::state::lock(&shared);
-            if let Some(rt) = s
-                .accounts
-                .iter_mut()
-                .find(|r| r.account.username.eq_ignore_ascii_case(&name))
-            {
-                rt.status = crate::model::Status::Idle;
-                rt.detail = "stopped manually".into();
-                rt.restarting = false;
-                rt.disconnect_since = None;
-                rt.backgrounded_since = None;
-                rt.starting_since = None;
-                rt.launching_since = None;
-                rt.exec = None;
-                rt.timer.clear();
-            }
-            drop(s);
-            jstring_out(&mut env, "")
-        }
+        Ok(_) => String::new(),
         Err(e) => {
+            // Still open: back to monitoring, which finds out how it is.
+            set_row(&shared, name, crate::model::Status::Offline, "could not be closed");
             crate::state::log(&shared, crate::model::Level::Error, format!("manual stop {name} failed: {e}"));
-            jstring_out(&mut env, &e)
+            e
         }
     }
 }
@@ -1148,6 +1226,7 @@ pub extern "system" fn Java_com_monke_tool_Native_rejoinAccount<'l>(
 ) -> jstring {
     init_logging();
     let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
+    crate::state::set_opened(&name, false);
     let shared = shared_ref();
     let cfg = Config::load();
     // Engine running: use the real rejoin flow (bookkeeping, webhook, wait).
@@ -1162,14 +1241,7 @@ pub extern "system" fn Java_com_monke_tool_Native_rejoinAccount<'l>(
         return jstring_out(&mut env, "");
     }
     // No engine: plain stop + launch.
-    let account = {
-        let s = crate::state::lock(&shared);
-        s.config
-            .accounts
-            .iter()
-            .find(|a| a.username.eq_ignore_ascii_case(&name))
-            .cloned()
-    };
+    let account = find_account(&shared, &name);
     let Some(account) = account else {
         return jstring_out(&mut env, "unknown account");
     };
@@ -1193,14 +1265,7 @@ pub extern "system" fn Java_com_monke_tool_Native_killAccount<'l>(
     init_logging();
     let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
     let shared = shared_ref();
-    let account = {
-        let s = crate::state::lock(&shared);
-        s.accounts
-            .iter()
-            .map(|a| a.account.clone())
-            .chain(s.config.accounts.iter().cloned())
-            .find(|a| a.username.eq_ignore_ascii_case(&name))
-    };
+    let account = find_account(&shared, &name);
     let Some(account) = account else {
         return jstring_out(&mut env, "unknown account");
     };
@@ -1248,17 +1313,28 @@ const LAUNCH_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Pauses engine launches/restarts while a manual logout is in progress, and
 /// first lets a launch that is already running finish.
-struct LogoutPause;
-impl LogoutPause {
-    fn new() -> Self {
-        crate::engine::LOGOUT_IN_PROGRESS.store(true, Ordering::SeqCst);
-        crate::engine::wait_launches_done(LAUNCH_WAIT_MAX);
-        Self
-    }
+fn pause_for_logout() -> crate::engine::LogoutPause {
+    let pause = crate::engine::LogoutPause::begin();
+    crate::engine::wait_launches_done(LAUNCH_WAIT_MAX);
+    pause
 }
-impl Drop for LogoutPause {
-    fn drop(&mut self) {
-        crate::engine::LOGOUT_IN_PROGRESS.store(false, Ordering::SeqCst);
+
+/// After a log out that failed: the accounts are still signed in. "Offline"
+/// makes monitoring look at them again; a new row would be left alone.
+fn put_back(shared: &SharedRef, accounts: &[crate::model::Account]) {
+    if let Ok((restored, ())) = Config::update(|c| {
+        for a in accounts {
+            if !c.accounts.iter().any(|x| x.package == a.package) {
+                c.accounts.push(a.clone());
+            }
+        }
+    }) {
+        let mut s = crate::state::lock(shared);
+        crate::state::mirror_accounts(&mut s, &restored.accounts);
+        s.config = restored;
+    }
+    for a in accounts {
+        set_row(shared, &a.username, crate::model::Status::Offline, "log out failed");
     }
 }
 
@@ -1275,19 +1351,12 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAccount<'l>(
     let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
     let shared = shared_ref();
     let cfg = Config::load();
-    let account = {
-        let s = crate::state::lock(&shared);
-        s.accounts
-            .iter()
-            .map(|a| a.account.clone())
-            .chain(s.config.accounts.iter().cloned())
-            .find(|a| a.username.eq_ignore_ascii_case(&name))
-    };
+    let account = find_account(&shared, &name);
     let Some(account) = account else {
         return jstring_out(&mut env, "unknown account");
     };
     let pkg = account.package_or_default().to_string();
-    let _pause = LogoutPause::new();
+    let _pause = pause_for_logout();
 
     // Remove from config/shared FIRST: the engine loop stops seeing this
     // account before the client is stopped and relaunched to the login page.
@@ -1306,7 +1375,7 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAccount<'l>(
     {
         let mut s = crate::state::lock(&shared);
         s.config = next_cfg.clone();
-        crate::state::sync_accounts(&mut s, &next_cfg.accounts);
+        crate::state::mirror_accounts(&mut s, &next_cfg.accounts);
     }
     crate::state::log(
         &shared,
@@ -1315,18 +1384,7 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAccount<'l>(
     );
     let cmd = crate::device::logout_only_script(&cfg, &pkg);
     if let Err(e) = crate::device::run_client_action(&cmd) {
-        // Put the account back if we could not touch the client.
-        if let Ok((restored, ())) = Config::update(|c| {
-            for a in &removed {
-                if !c.accounts.iter().any(|x| x.package == a.package) {
-                    c.accounts.push(a.clone());
-                }
-            }
-        }) {
-            let mut s = crate::state::lock(&shared);
-            crate::state::sync_accounts(&mut s, &restored.accounts);
-            s.config = restored;
-        }
+        put_back(&shared, &removed);
         crate::state::log(
             &shared,
             crate::model::Level::Error,
@@ -1387,15 +1445,16 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAllAccounts<'l>(
     if pkgs.is_empty() {
         return jstring_out(&mut env, "no accounts");
     }
-    let _pause = LogoutPause::new();
-    let next_cfg = match Config::update(|c| c.accounts.clear()) {
-        Ok((c, ())) => c,
+    cancel_open_all();
+    let _pause = pause_for_logout();
+    let (next_cfg, removed) = match Config::update(|c| std::mem::take(&mut c.accounts)) {
+        Ok(v) => v,
         Err(e) => return jstring_out(&mut env, &e),
     };
     {
         let mut s = crate::state::lock(&shared);
         s.config = next_cfg.clone();
-        crate::state::sync_accounts(&mut s, &next_cfg.accounts);
+        crate::state::mirror_accounts(&mut s, &next_cfg.accounts);
     }
     // Log every client out first, then open them: one that fails must not
     // keep the others signed in or closed.
@@ -1418,6 +1477,8 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAllAccounts<'l>(
                     crate::model::Level::Error,
                     format!("log out of {pkg} failed: {e}"),
                 );
+                let kept: Vec<_> = removed.iter().filter(|a| a.package_or_default().trim() == pkg).cloned().collect();
+                put_back(&shared, &kept);
                 errors.push(e);
             }
         }
@@ -1432,7 +1493,7 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAllAccounts<'l>(
 
 /// Open a logged-out client on Roblox's sign-up / log-in page.
 fn open_login_page(shared: &SharedRef, pkg: &str) -> Result<(), String> {
-    match crate::device::run_client_action(&crate::device::login_launch_script(pkg)) {
+    match crate::device::run_client_action(&crate::device::login_launch_script(&Config::load(), pkg)) {
         Ok(_) => {
             crate::state::log(
                 shared,
@@ -1477,6 +1538,12 @@ pub extern "system" fn Java_com_monke_tool_Native_deleteAccount<'l>(
     init_logging();
     let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
     let shared = shared_ref();
+    let now = Config::load();
+    let pad = if now.pad_code.trim().is_empty() { "local" } else { now.pad_code.trim() };
+    // The next scan would add it again, and then nobody watches it.
+    if crate::device::detect_accounts(&now, pad).is_ok_and(|found| found.iter().any(|d| d.username.eq_ignore_ascii_case(&name))) {
+        return jstring_out(&mut env, "still signed in on its client, so it would come back. Use Log out.");
+    }
     let cfg = match Config::update(|c| {
         let before = c.accounts.len();
         c.accounts.retain(|a| !a.username.eq_ignore_ascii_case(&name));
@@ -1489,7 +1556,7 @@ pub extern "system" fn Java_com_monke_tool_Native_deleteAccount<'l>(
     {
         let mut s = crate::state::lock(&shared);
         s.config = cfg.clone();
-        crate::state::sync_accounts(&mut s, &cfg.accounts);
+        crate::state::mirror_accounts(&mut s, &cfg.accounts);
     }
     crate::state::log(
         &shared,
@@ -1507,4 +1574,362 @@ pub extern "system" fn Java_com_monke_tool_Native_defaultConfig<'l>(
 ) -> jstring {
     let text = serde_json::to_string(&Config::default()).unwrap_or_else(|_| "{}".into());
     jstring_out(&mut env, &text)
+}
+
+/// Clients without an account: "package U+001F state" joined by U+001E.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_otherClients<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
+    let cfg = Config::load();
+    let rows: Vec<String> = crate::clients::overview(&cfg)
+        .into_iter()
+        .filter(|(p, _)| !cfg.accounts.iter().any(|a| a.package_or_default() == p))
+        .map(|(p, open)| format!("{p}\u{1f}{}", if open { "Signed out" } else { "Closed" }))
+        .collect();
+    jstring_out(&mut env, &rows.join("\u{1e}"))
+}
+
+/// Whether a client covers the place of the panel. Asked once a second.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_panelCovered<'l>(_env: JNIEnv<'l>, _class: JClass<'l>) -> jni::sys::jboolean {
+    static COVER: std::sync::Mutex<crate::clients::PanelCover> = std::sync::Mutex::new(crate::clients::PanelCover::new());
+    let mut cover = COVER.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = cover.look(&Config::load());
+    let by = cover.hidden_by();
+    if changed {
+        let line = by.map_or("panel shown again".to_string(), |(p, r)| {
+            format!("panel hidden: {p} covers its place ({},{} to {},{})", r.l, r.t, r.r, r.b)
+        });
+        crate::state::log(&shared_ref(), crate::model::Level::Info, line);
+    }
+    by.is_some().into()
+}
+
+fn package_arg(env: &mut JNIEnv<'_>, pkg: &jni::objects::JString<'_>) -> Result<String, String> {
+    let p: String = env.get_string(pkg).map(Into::into).unwrap_or_default();
+    // The name ends up in a root shell script.
+    if crate::clients::installed(&Config::load()).contains(&p) { Ok(p) } else { Err("this client is not on the phone".into()) }
+}
+
+fn done(res: Result<String, String>, what: &str) -> String {
+    let shared = shared_ref();
+    match res {
+        Ok(out) => {
+            crate::state::log(&shared, crate::model::Level::Action, what);
+            if let Some(pkg) = crate::device::not_placed(&out) {
+                crate::state::log(&shared, crate::model::Level::Warn, format!("{pkg} was not arranged: it did not close in time"));
+            }
+            String::new()
+        }
+        Err(e) => {
+            crate::state::log(&shared, crate::model::Level::Error, format!("{what} failed: {e}"));
+            e
+        }
+    }
+}
+
+fn open_signed_out(pkg: &str) -> String {
+    let script = crate::device::open_signed_out_script(&Config::load(), pkg);
+    done(crate::device::run_client_action(&script), &format!("open {pkg} on the sign-in page"))
+}
+
+/// Open, or restart, a client nobody is signed in to.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_openClient<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    pkg: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let out = package_arg(&mut env, &pkg).map_or_else(|e| e, |p| open_signed_out(&p));
+    jstring_out(&mut env, &out)
+}
+
+/// Not while a client is being started or restarted: that closes it first, and
+/// the client being closed must never be the one in front.
+fn bring_to_front(pkgs: &[String]) -> String {
+    if !crate::engine::wait_launches_done(std::time::Duration::from_secs(15)) {
+        return "a client is being started, try again in a moment".into();
+    }
+    done(crate::device::run_client_action(&crate::device::front_script(pkgs)), &format!("bring {} to the front", pkgs.join(", ")))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_frontClient<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    pkg: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let out = package_arg(&mut env, &pkg).map_or_else(|e| e, |p| bring_to_front(&[p]));
+    jstring_out(&mut env, &out)
+}
+
+/// Every client that is open; closed ones stay closed.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_frontAllClients<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
+    init_logging();
+    let open: Vec<String> = crate::clients::overview(&Config::load()).into_iter().filter(|(_, open)| *open).map(|(p, _)| p).collect();
+    let out = if open.is_empty() { "no client is open".into() } else { bring_to_front(&open) };
+    jstring_out(&mut env, &out)
+}
+
+/// Close a client nobody is signed in to.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_closeClient<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    pkg: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let out = package_arg(&mut env, &pkg).map_or_else(
+        |e| e,
+        |p| {
+            let script = crate::device::kill_script(&Config::load(), &p);
+            done(crate::device::run_client_action(&script), &format!("close {p}"))
+        },
+    );
+    jstring_out(&mut env, &out)
+}
+
+// ---- test: a client inside Monke (inside.rs) ------------------------------
+
+/// "OK <answer>" or "ERR <reason>", and a line in Activity.
+fn inside_answer(res: Result<String, String>, what: &str) -> String {
+    let (level, line, out) = match res {
+        Ok(a) => (crate::model::Level::Action, format!("{what}: {}", a.replace('|', ", ")), format!("OK {a}")),
+        Err(e) => (crate::model::Level::Error, format!("{what} failed: {e}"), format!("ERR {e}")),
+    };
+    crate::state::log(&shared_ref(), level, line);
+    out
+}
+
+/// Starts the helper that owns the extra screen. It reports back by broadcast.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_insideHelper<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    apk: jni::objects::JString<'l>,
+    secret: jni::objects::JString<'l>,
+    uid: jni::sys::jint,
+) -> jstring {
+    init_logging();
+    let apk: String = env.get_string(&apk).map(Into::into).unwrap_or_default();
+    let secret: String = env.get_string(&secret).map(Into::into).unwrap_or_default();
+    let res = if engine_running() {
+        Err("stop monitoring first, it would restart the client".into())
+    } else {
+        crate::inside::helper_script(&apk, &secret, uid).and_then(|s| crate::device::run_on_this_device(&s)).map(|_| String::new())
+    };
+    let out = match res {
+        Ok(_) => "OK ".into(),
+        Err(_) => inside_answer(res, "helper for the extra screen"),
+    };
+    jstring_out(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_insideOpen<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    pkg: jni::objects::JString<'l>,
+    display: jni::sys::jint,
+) -> jstring {
+    let res = package_arg(&mut env, &pkg).and_then(|p| crate::inside::open(&Config::load(), &p, display));
+    let out = inside_answer(res, &format!("inside Monke: open on screen {display}, it is on"));
+    jstring_out(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_insideJoin<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    pkg: jni::objects::JString<'l>,
+    display: jni::sys::jint,
+) -> jstring {
+    let res = package_arg(&mut env, &pkg).and_then(|p| crate::inside::join(&Config::load(), &p, display));
+    let out = inside_answer(res, &format!("inside Monke: join on screen {display}, it is on"));
+    jstring_out(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_insideClose<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    pkg: jni::objects::JString<'l>,
+    display: jni::sys::jint,
+) -> jstring {
+    let res = package_arg(&mut env, &pkg).and_then(|p| crate::inside::close(&Config::load(), &p, display));
+    let out = inside_answer(res, "inside Monke: closed, other clients open before and after");
+    jstring_out(&mut env, &out)
+}
+
+/// Asked every few seconds, so not written to Activity.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_insideLook<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    pkg: jni::objects::JString<'l>,
+) -> jstring {
+    let res = package_arg(&mut env, &pkg).and_then(|p| crate::inside::look(&Config::load(), &p));
+    let out = res.map_or_else(|e| format!("ERR {e}"), |a| format!("OK {a}"));
+    jstring_out(&mut env, &out)
+}
+
+/// Close every client. Accounts count as stopped by hand, so monitoring leaves
+/// them closed.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_closeAllClients<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
+    init_logging();
+    let cfg = Config::load();
+    let shared = shared_ref();
+    let pkgs = crate::clients::installed(&cfg);
+    cancel_open_all();
+    let _pause = pause_for_logout();
+    for rt in &mut crate::state::lock(&shared).accounts {
+        rt.status = crate::model::Status::Idle;
+        rt.detail = "stopped manually".into();
+        rt.restarting = false;
+        rt.launching_since = None;
+        rt.exec = None;
+        rt.timer.clear();
+    }
+    let out = done(crate::device::close_clients(&cfg, &cfg.pad_code, &pkgs).map(|()| String::new()), "close all clients");
+    jstring_out(&mut env, &out)
+}
+
+fn monitored(user: &str) -> bool {
+    let shared = shared_ref();
+    let s = crate::state::lock(&shared);
+    s.running && s.accounts.iter().any(|rt| rt.account.username.eq_ignore_ascii_case(user) && rt.status != crate::model::Status::Idle)
+}
+
+/// Whether an open client is out of place and can be restarted without taking
+/// someone out of a game.
+fn movable(cfg: &Config, pkg: &str, account: Option<&crate::model::Account>) -> bool {
+    use crate::device::ClientState;
+    if !crate::clients::misplaced(cfg).unwrap_or_default().iter().any(|p| p == pkg) {
+        return false;
+    }
+    let Some(account) = account else { return true };
+    let probes = crate::device::client_probes(cfg, &cfg.pad_code, &[pkg.to_string()]).unwrap_or_default();
+    probes.get(pkg).is_some_and(|p| match p.state {
+        // A log cut inside a teleport says this about a client that is playing.
+        ClientState::Disconnected => p.adopt_as().is_none(),
+        // Loading into a game looks the same as Roblox's home screen, and with
+        // monitoring on nothing notices when someone joins by hand.
+        ClientState::Starting => crate::state::is_opened(&account.username) && !engine_running(),
+        _ => false,
+    })
+}
+
+/// Counts up to end a running "Open all": someone wants clients closed.
+static OPEN_ALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn cancel_open_all() -> u64 {
+    OPEN_ALL.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Open every client that is closed, one after another, each in its place, and
+/// restart the ones that are open in the wrong place; with `signed_out` only
+/// the ones without an account.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_openAllClients<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, signed_out: jni::sys::jboolean) -> jstring {
+    init_logging();
+    let cfg = Config::load();
+    let mut errors = Vec::new();
+    let run = cancel_open_all();
+    let cancelled = || OPEN_ALL.load(Ordering::SeqCst) != run;
+    let mut last: Option<std::time::Instant> = None;
+    for pkg in crate::clients::installed(&cfg) {
+        let account = cfg.accounts.iter().find(|a| a.package_or_default() == pkg);
+        if signed_out != 0 && account.is_some() {
+            continue;
+        }
+        let wanted = || {
+            // Monitoring opens its own, unless they were stopped by hand.
+            if account.is_some_and(|a| (cfg.check_locked && crate::locks::block(&a.username).is_some()) || monitored(&a.username)) {
+                return false;
+            }
+            let open = crate::clients::overview(&cfg).iter().any(|(p, open)| *p == pkg && *open);
+            !open || movable(&cfg, &pkg, account)
+        };
+        if !wanted() {
+            continue;
+        }
+        // Starting two at once is more than these phones manage.
+        if let Some(at) = last {
+            while at.elapsed() < std::time::Duration::from_secs(8) && !cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            // Someone may have opened it by hand meanwhile.
+            if !cancelled() && !wanted() {
+                continue;
+            }
+        }
+        if cancelled() {
+            break;
+        }
+        last = Some(std::time::Instant::now());
+        let err = match account {
+            Some(a) => open_account(&a.username),
+            None => open_signed_out(&pkg),
+        };
+        if !err.is_empty() {
+            errors.push(err);
+        }
+    }
+    jstring_out(&mut env, &errors.join("; "))
+}
+
+/// Ask Roblox about one account now; "" when it answered.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_checkAccount<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    user: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let name: String = env.get_string(&user).map(Into::into).unwrap_or_default();
+    let out = crate::locks::recheck(&shared_ref(), &name);
+    jstring_out(&mut env, &out)
+}
+
+/// The published release as JSON when it is newer than `current`, "" when this
+/// is the newest, else "ERR " and the reason.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_checkUpdate<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    current: jni::sys::jint,
+) -> jstring {
+    init_logging();
+    let out = match crate::update::check(current.max(0) as u32) {
+        Ok(Some(r)) => serde_json::to_string(&r).unwrap_or_default(),
+        Ok(None) => String::new(),
+        Err(e) => format!("ERR {e}"),
+    };
+    jstring_out(&mut env, &out)
+}
+
+/// Download and install the published release into `dir`; "" or the reason.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_installUpdate<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    current: jni::sys::jint,
+    dir: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let dir: String = env.get_string(&dir).map(Into::into).unwrap_or_default();
+    let out = crate::update::install(current.max(0) as u32, std::path::Path::new(&dir));
+    jstring_out(&mut env, &out.err().unwrap_or_default())
+}
+
+/// Percent downloaded, 100 while installing.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_updateProgress<'l>(
+    _env: JNIEnv<'l>,
+    _class: JClass<'l>,
+) -> jni::sys::jint {
+    crate::update::progress() as jni::sys::jint
 }

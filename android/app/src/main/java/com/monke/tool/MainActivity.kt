@@ -38,7 +38,6 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -65,13 +65,21 @@ class MainActivity : ComponentActivity() {
         // Monitoring was left on but the process was killed and nothing
         // restarted the service: pick it back up without resetting clients.
         MonkeService.resume(this)
+        PanelOverlay.start(this)
         setContent { MonkeTheme { App() } }
     }
 
     override fun onResume() {
         super.onResume()
+        PanelOverlay.monkeInFront = true
+        PanelOverlay.hide(this)
         // Re-apply after returning from the overlay permission screen.
         OrientationOverlay.applyFromConfig(this)
+    }
+
+    override fun onPause() {
+        PanelOverlay.monkeInFront = false
+        super.onPause()
     }
 }
 
@@ -85,11 +93,27 @@ internal enum class Tab(val label: String, val icon: Ico) {
 internal data class Notice(val text: String, val error: Boolean, val id: Long = SystemClock.elapsedRealtime())
 
 /**
- * UI state, refreshed by the polling loops in [App]. JNI calls can reach a
+ * UI state, refreshed by the polling loops in [App] and by the panel. One per
+ * process, so both show the same action in progress. JNI calls can reach a
  * root shell, so every call here runs on Dispatchers.IO and only the result
  * is published to Compose state.
  */
-internal class AppModel(private val ctx: Context, private val scope: CoroutineScope) {
+internal class AppModel private constructor(private val ctx: Context, val scope: CoroutineScope) {
+    companion object {
+        /** Key in [pending] of an action on every client. */
+        const val ALL = "*"
+        private var one: AppModel? = null
+
+        @Synchronized
+        fun get(ctx: Context): AppModel =
+            one ?: AppModel(ctx.applicationContext, MainScope()).also { one = it }
+    }
+
+    /** Clients nobody is signed in to. */
+    var others by mutableStateOf<List<Client>>(emptyList())
+    val clients: List<Client> get() = clientsOf(accounts, others)
+    var panelNarrow by mutableStateOf(false)
+
     var stat by mutableStateOf(Stat())
     var accounts by mutableStateOf<List<Acc>>(emptyList())
     var logs by mutableStateOf<List<LogLine>>(emptyList())
@@ -99,7 +123,6 @@ internal class AppModel(private val ctx: Context, private val scope: CoroutineSc
     var now by mutableLongStateOf(SystemClock.elapsedRealtime())
 
     var overlayOk by mutableStateOf(true)
-    var usageOk by mutableStateOf(true)
     var rootMsg by mutableStateOf("")
     var lastError by mutableStateOf("")
 
@@ -107,7 +130,7 @@ internal class AppModel(private val ctx: Context, private val scope: CoroutineSc
     var transition by mutableStateOf<Boolean?>(null)
     private var transitionAt = 0L
 
-    /** user -> action currently running for that account. */
+    /** package -> action currently running for that client. */
     val pending = mutableStateMapOf<String, String>()
     var notice by mutableStateOf<Notice?>(null)
 
@@ -121,29 +144,125 @@ internal class AppModel(private val ctx: Context, private val scope: CoroutineSc
     fun toggleMonitoring() {
         if (transition != null) return
         val target = !stat.running
+        if (target && Inside.client != null) {
+            toast("Close the client inside Monke first (Settings, Inside Monke).", error = true)
+            return
+        }
         transition = target
         transitionAt = SystemClock.elapsedRealtime()
-        if (target) {
-            lastError = ""
-            MonkeService.start(ctx)
-        } else {
-            MonkeService.stop(ctx)
+        lastError = ""
+        if (!(if (target) MonkeService.start(ctx) else MonkeService.stop(ctx))) {
+            transition = null
+            toast("Android did not let Monke ${if (target) "start" else "stop"} monitoring. Open Monke and try again.", error = true)
         }
     }
 
-    /** Run one account action off the main thread with a per-account spinner. */
-    fun act(user: String, action: String, call: () -> String) {
-        if (pending.containsKey(user)) return
-        pending[user] = action
-        scope.launch(Dispatchers.IO) {
-            val err = runCatching(call).getOrElse { it.message ?: "failed" }
-            val fresh = readAccounts()
-            withContext(Dispatchers.Main) {
-                pending.remove(user)
-                accounts = fresh
-                if (err.isNotBlank()) toast("$action $user failed: $err", error = true)
+    /** Main thread, after every poll: what the app and the panel both show. */
+    private fun publish(s: Stat, a: List<Acc>, o: List<Client>, err: String) {
+        val t = SystemClock.elapsedRealtime()
+        stat = s
+        accounts = a
+        others = o
+        timerBases = nextTimerBases(timerBases, a, t)
+        now = t
+        lastError = err
+        val target = transition ?: return
+        val age = t - transitionAt
+        val refused = target && err.isNotEmpty() && age > 1500
+        if (s.running == target || refused || age > 30_000) transition = null
+    }
+
+    /** This build, as Android knows it. */
+    private val self = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+    val versionName: String = self.versionName ?: "?"
+    @Suppress("DEPRECATION")
+    private val versionCode = self.versionCode
+
+    /** Published version that is newer than this one, and what it brings. */
+    var newVersion by mutableStateOf("")
+    var newNotes by mutableStateOf("")
+    /** What the update line says; [updateBusy] while checking or installing. */
+    var updateText by mutableStateOf("")
+    var updateBusy by mutableStateOf(false)
+
+    fun checkUpdate() {
+        if (updateBusy) return
+        updateBusy = true
+        updateText = "Checking…"
+        scope.launch {
+            val out = withContext(Dispatchers.IO) { runCatching { Native.checkUpdate(versionCode) }.getOrElse { "ERR ${it.message}" } }
+            val o = runCatching { org.json.JSONObject(out) }.getOrNull()
+            updateBusy = false
+            newVersion = o?.optString("name").orEmpty()
+            newNotes = o?.optString("notes").orEmpty()
+            updateText = when {
+                out.startsWith("ERR") -> "Could not check: ${out.removePrefix("ERR ")}"
+                o != null -> "Version $newVersion is ready, ${o.optLong("size") / 1_000_000} MB"
+                else -> "This is the newest version"
             }
         }
+    }
+
+    fun installUpdate() {
+        if (updateBusy) return
+        updateBusy = true
+        updateText = "Downloading…"
+        val work = scope.launch(Dispatchers.IO) {
+            val err = runCatching { Native.installUpdate(versionCode, ctx.filesDir.path) }.getOrElse { it.message ?: "failed" }
+            withContext(Dispatchers.Main) {
+                updateBusy = false
+                updateText = if (err.isEmpty()) "Installed. Monke opens again in a moment." else "Update failed: $err"
+            }
+        }
+        scope.launch {
+            while (work.isActive) {
+                kotlinx.coroutines.delay(400)
+                if (!updateBusy) break
+                val p = runCatching { Native.updateProgress() }.getOrDefault(0)
+                updateText = if (p >= 100) "Installing. Monke closes and opens again." else "Downloading, $p%"
+            }
+        }
+    }
+
+    /** Run one action off the main thread; [key] (the client) shows a spinner meanwhile. */
+    private fun run(key: String, action: String, call: () -> String, done: (String) -> Unit) {
+        if (pending.containsKey(key)) return
+        pending[key] = action
+        scope.launch(Dispatchers.IO) {
+            val err = runCatching(call).getOrElse { it.message ?: "failed" }
+            val a = readAccounts()
+            val o = readOthers()
+            withContext(Dispatchers.Main) {
+                pending.remove(key)
+                accounts = a
+                others = o
+                done(err)
+            }
+        }
+    }
+
+    fun act(pkg: String, name: String, action: String, call: () -> String) = run(pkg, action, call) { err ->
+        if (err.isNotBlank()) toast("$action, $name: $err", error = true)
+    }
+
+    fun actAll(action: String, call: () -> String) = run(ALL, action, call) { err ->
+        if (err.isNotBlank()) toast("$action: $err", error = true)
+    }
+
+    fun usePanelNarrow(on: Boolean) {
+        panelNarrow = on
+        scope.launch(Dispatchers.IO) {
+            runCatching { Native.saveSettings(org.json.JSONObject().put("panel_narrow", on).toString()) }
+        }
+    }
+
+    /** What the panel needs, without the rest of [pollOnce]. */
+    suspend fun pollClients() {
+        val s = readStat()
+        val a = readAccounts()
+        val o = readOthers()
+        val err = MonkeService.lastError(ctx)
+        withContext(Dispatchers.Main) { publish(s, a, o, err) }
     }
 
     fun refreshAccounts() {
@@ -162,36 +281,24 @@ internal class AppModel(private val ctx: Context, private val scope: CoroutineSc
         if (tick % 10 == 0) runCatching { Native.syncAccounts() }
         val s = readStat()
         val a = readAccounts()
+        val o = readOthers()
         val l = readLogs()
         val ec = runCatching {
             org.json.JSONObject(Native.configJson()).optBoolean("exec_check", true)
         }.getOrDefault(true)
         val err = MonkeService.lastError(ctx)
-        val t = SystemClock.elapsedRealtime()
         withContext(Dispatchers.Main) {
-            stat = s
-            accounts = a
             logs = l
             execCheck = ec
-            timerBases = nextTimerBases(timerBases, a, t)
-            now = t
-            lastError = err
-            val target = transition
-            if (target != null) {
-                val age = t - transitionAt
-                val refused = target && err.isNotEmpty() && age > 1500
-                if (s.running == target || refused || age > 30_000) transition = null
-            }
+            publish(s, a, o, err)
         }
     }
 
     suspend fun pollPermissions() {
         val o = runCatching { android.provider.Settings.canDrawOverlays(ctx) }.getOrDefault(false)
-        val u = hasUsageAccess(ctx)
         val r = runCatching { Native.rootStatus() }.getOrDefault("")
         withContext(Dispatchers.Main) {
             overlayOk = o
-            usageOk = u
             rootMsg = r
         }
     }
@@ -207,22 +314,10 @@ internal class AppModel(private val ctx: Context, private val scope: CoroutineSc
     }
 }
 
-private fun hasUsageAccess(ctx: Context): Boolean = runCatching {
-    val ops = ctx.getSystemService(Context.APP_OPS_SERVICE) as android.app.AppOpsManager
-    val mode = if (android.os.Build.VERSION.SDK_INT >= 29) {
-        ops.unsafeCheckOpNoThrow(android.app.AppOpsManager.OPSTR_GET_USAGE_STATS, android.os.Process.myUid(), ctx.packageName)
-    } else {
-        @Suppress("DEPRECATION")
-        ops.checkOpNoThrow(android.app.AppOpsManager.OPSTR_GET_USAGE_STATS, android.os.Process.myUid(), ctx.packageName)
-    }
-    mode == android.app.AppOpsManager.MODE_ALLOWED
-}.getOrDefault(false)
-
 @Composable
 private fun App() {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val model = remember { AppModel(ctx.applicationContext, scope) }
+    val model = remember { AppModel.get(ctx) }
     var tab by remember { mutableStateOf(Tab.Home) }
     var navCollapsed by remember { mutableStateOf(false) }
 
@@ -238,8 +333,11 @@ private fun App() {
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             while (true) {
-                val lt = readLiveTel()
-                withContext(Dispatchers.Main) { model.live = lt }
+                // Each reading starts a root shell: only while someone looks.
+                if (PanelOverlay.monkeInFront) {
+                    val lt = readLiveTel()
+                    withContext(Dispatchers.Main) { model.live = lt }
+                }
                 delay(500)
             }
         }
@@ -272,7 +370,7 @@ private fun App() {
                     Tab.Activity -> ActivityPage(model)
                 }
             }
-            when (wc) {
+            if (Inside.showing) InsidePage(model) else when (wc) {
                 WidthClass.Compact -> Column(Modifier.fillMaxSize()) {
                     TopBar(model)
                     PageFrame(Modifier.weight(1f), page)

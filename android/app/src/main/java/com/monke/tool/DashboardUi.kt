@@ -15,7 +15,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
-private fun loadColor(pct: Float): Color = when {
+internal fun loadColor(pct: Float): Color = when {
     pct >= 90f -> Err
     pct >= 75f -> Warn
     else -> Ok
@@ -39,6 +39,14 @@ internal fun DashboardPage(model: AppModel, openAccounts: () -> Unit) {
                 else -> "Monitoring for ${fmtSession(st.uptimeSecs)}, ${st.rejoins} ${if (st.rejoins == 1) "rejoin" else "rejoins"}"
             },
         ) {
+            if (model.clients.any { it.isOpen }) {
+                val doing = model.pending[AppModel.ALL]
+                GhostButton("All to front", Ico.Front, busy = doing == "All to front", enabled = doing == null) {
+                    model.actAll("All to front") { Native.frontAllClients() }
+                }
+            }
+            OpenAllButton(model)
+            CloseAllButton(model)
             PrimaryButton(
                 text = when (model.transition) {
                     true -> "Starting…"
@@ -69,7 +77,7 @@ internal fun DashboardPage(model: AppModel, openAccounts: () -> Unit) {
                     Banner(
                         Err,
                         "Monke needs root access",
-                        "Without it Monke can’t launch clients or read their logs. Allow Monke Tool in your root manager or the VSPhone root setting, then try again.\n${model.rootMsg}",
+                        "Without it Monke can’t launch clients or read their logs. Switch root on for this phone, allow Monke Tool in the root app if it has one, then try again.\n${model.rootMsg}",
                         "Try again",
                     ) { model.retryRoot() }
                     Spacer(Modifier.height(10.dp))
@@ -77,21 +85,11 @@ internal fun DashboardPage(model: AppModel, openAccounts: () -> Unit) {
             }
             AnimatedVisibility(!model.overlayOk) {
                 Column {
-                    Banner(Warn, "Allow Monke to draw over other apps", "Needed for the landscape lock and floating client windows.", "Open settings") {
+                    Banner(Warn, "Allow Monke to draw over other apps", "Needed for the landscape lock, the floating clients and the panel next to them.", "Open settings") {
                         val i = android.content.Intent(
                             android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                             android.net.Uri.parse("package:${ctx.packageName}"),
                         ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                        runCatching { ctx.startActivity(i) }
-                    }
-                    Spacer(Modifier.height(10.dp))
-                }
-            }
-            AnimatedVisibility(!model.usageOk) {
-                Column {
-                    Banner(Warn, "Allow usage access", "Lets Monke see which app is on screen, for the focus guard.", "Open settings") {
-                        val i = android.content.Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS)
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                         runCatching { ctx.startActivity(i) }
                     }
                     Spacer(Modifier.height(10.dp))
@@ -127,6 +125,7 @@ internal fun DashboardPage(model: AppModel, openAccounts: () -> Unit) {
         } else {
             AccountList(model, model.accounts, manage = false)
         }
+        OtherClients(model)
         Spacer(Modifier.height(24.dp))
     }
 }

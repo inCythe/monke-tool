@@ -236,11 +236,46 @@ pub fn account_label(status: crate::model::Status, detail: &str) -> &'static str
         "restarting" | "manual rejoin" | "executor not loaded" => "Restarting",
         "disconnected" => "Disconnected",
         "banned (stopped)" => "Banned",
+        "locked (stopped)" => "Locked",
+        "login expired (stopped)" => "Login expired",
         "low memory" | "not responding" | "app closed"
         | "app restarted itself" | "stuck loading" => "Offline",
         "offline" | "teleport timed out" => "Offline",
         _ => status.label(),
     }
+}
+
+/// Accounts whose client was opened with the Open button: Roblox itself, no game.
+static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn set_opened(user: &str, on: bool) {
+    let key = user.to_ascii_lowercase();
+    let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+    opened.retain(|u| *u != key);
+    if on {
+        opened.push(key);
+    }
+}
+
+pub fn is_opened(user: &str) -> bool {
+    OPENED.lock().unwrap_or_else(|e| e.into_inner()).contains(&user.to_ascii_lowercase())
+}
+
+/// `label`, or "Open" for a client that runs without anything waiting for it to
+/// get into a game. With monitoring on that is an account set aside by hand;
+/// with it off, one opened by hand whose log only shows Roblox's own screens.
+pub fn shown_label<'a>(user: &str, label: &'a str, open: bool, monitoring: bool) -> &'a str {
+    if !open {
+        return label;
+    }
+    if monitoring {
+        return if label == "Idle" { "Open" } else { label };
+    }
+    if label == "In game" {
+        set_opened(user, false);
+        return label;
+    }
+    if is_opened(user) && matches!(label, "Starting" | "Backgrounded" | "Disconnected" | "Offline") { "Open" } else { label }
 }
 
 /// Write the engine's resolved account states to disk (atomic rename) for the
@@ -338,6 +373,18 @@ fn account_key(account: &Account) -> String {
     )
 }
 
+/// Runtime rows on the phone: they mirror the config while monitoring runs.
+/// Without it nothing updates them, so there are none and the UI reads the
+/// clients' real states instead.
+pub fn mirror_accounts(s: &mut Shared, accounts: &[Account]) {
+    if s.running {
+        sync_accounts(s, accounts);
+    } else if !s.accounts.is_empty() {
+        s.accounts.clear();
+        s.revision = s.revision.wrapping_add(1);
+    }
+}
+
 /// Rebuild the runtime list from edited config while preserving status,
 /// counters and uptime for accounts that still represent the same user.
 pub fn sync_accounts(s: &mut Shared, accounts: &[Account]) {
@@ -364,4 +411,42 @@ pub fn sync_accounts(s: &mut Shared, accounts: &[Account]) {
 
     s.accounts = next;
     s.revision = s.revision.wrapping_add(1);
+}
+
+#[cfg(test)]
+mod opened_tests {
+    use super::*;
+
+    #[test]
+    fn rows_exist_only_while_monitoring() {
+        let accounts = [Account { username: "A".into(), package: "free.nokaA".into(), ..Default::default() }];
+        let mut s = Shared::default();
+        mirror_accounts(&mut s, &accounts);
+        assert!(s.accounts.is_empty());
+        s.running = true;
+        mirror_accounts(&mut s, &accounts);
+        assert_eq!(s.accounts.len(), 1);
+        s.running = false;
+        mirror_accounts(&mut s, &accounts);
+        assert!(s.accounts.is_empty());
+    }
+
+    #[test]
+    fn a_client_opened_by_hand_shows_open_until_it_plays() {
+        let show = |label, open, monitoring| shown_label("Opened_One", label, open, monitoring).to_string();
+        // Not opened by hand: the log decides.
+        assert_eq!(show("Disconnected", true, false), "Disconnected");
+        set_opened("opened_one", true);
+        assert_eq!(show("Starting", true, false), "Open");
+        assert_eq!(show("Disconnected", true, false), "Open");
+        assert_eq!(show("Offline", false, false), "Offline");
+        assert_eq!(show("Locked", true, false), "Locked");
+        // Joined a game by hand: from then on a drop is a drop.
+        assert_eq!(show("In game", true, false), "In game");
+        assert_eq!(show("Disconnected", true, false), "Disconnected");
+        // Monitoring on: only an account it leaves alone.
+        assert_eq!(show("Idle", true, true), "Open");
+        assert_eq!(show("Idle", false, true), "Idle");
+        assert_eq!(show("Launching", true, true), "Launching");
+    }
 }

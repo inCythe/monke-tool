@@ -337,10 +337,7 @@ pub fn settings_page(ui: &mut egui::Ui, cfg: &mut Config) -> bool {
     });
     ui.add_space(GAP);
     ui.columns(3, |c| {
-        tile(&mut c[0], "Focus guard", "Bring a backgrounded client back to the front", |ui| {
-            dirty |= toggle(ui, &mut cfg.focus_guard);
-        });
-        tile(&mut c[1], "Ban detection", "Stop restarting an account after an experience ban", |ui| {
+        tile(&mut c[0], "Ban detection", "Stop restarting an account after an experience ban", |ui| {
             dirty |= toggle(ui, &mut cfg.check_ban);
         });
     });
@@ -373,7 +370,7 @@ pub fn settings_page(ui: &mut egui::Ui, cfg: &mut Config) -> bool {
         tile(&mut c[1], "Cookies in account file", "Include cookie lines in accounts.txt", |ui| {
             dirty |= toggle(ui, &mut cfg.webhook_cookies);
         });
-        tile(&mut c[2], "Accounts file on change", "Send accounts.txt when an account/cookie changes", |ui| {
+        tile(&mut c[2], "Accounts file", "Send accounts.txt when a new account is added", |ui| {
             dirty |= toggle(ui, &mut cfg.webhook_accounts_file);
         });
     });

@@ -1,6 +1,7 @@
 package com.monke.tool
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -56,27 +57,38 @@ internal fun rememberConfirm(): Pair<String?, (String) -> Boolean> {
     }
 }
 
+/** The countdown the engine runs for an account, and whether its executor is up. */
+internal class Timing(val secs: Int?, val forExec: Boolean, val execMissing: Boolean)
+
+internal fun AppModel.timingOf(a: Acc): Timing {
+    val base = timerBases[a.user]
+    val parsed = parseTimer(a.timer)
+    return Timing(
+        secs = base?.let { (it.secs - ((now - it.at) / 1000L).toInt()).coerceAtLeast(0) } ?: parsed?.second,
+        forExec = (base?.kind ?: parsed?.first) == "exec",
+        execMissing = execCheck && a.exec.isNotEmpty() && a.exec != "loaded",
+    )
+}
+
 /**
- * One account. A coloured edge marks the ones that need a look. Wide rows put
- * everything on one line; narrow rows stack so nothing is clipped on a
- * portrait phone. `manage` adds the actions that end a session for good.
+ * One account. A coloured edge marks the ones that need a look. Name, buttons
+ * and state share one line, also next to the open sidebar on a 960 dp wide
+ * screen; a portrait phone gets the buttons under the name. `manage` adds the actions that end a session for good.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AccountRow(model: AppModel, a: Acc, manage: Boolean) {
-    val busyAction = model.pending[a.user]
-    val base = model.timerBases[a.user]
-    val parsed = parseTimer(a.timer)
-    val kind = base?.kind ?: parsed?.first
-    val secs = base?.let { (it.secs - ((model.now - it.at) / 1000L).toInt()).coerceAtLeast(0) } ?: parsed?.second
-    val execTimer = kind == "exec"
+    val busyAction = model.pending[a.pkg]
+    val timing = model.timingOf(a)
+    val secs = timing.secs
+    val execTimer = timing.forExec
+    val execMissing = timing.execMissing
     val tone = toneOf(a.status, model.running)
     val statusText = if (secs != null && !execTimer) "${a.status}, ${secs}s left" else a.status
-    val execMissing = model.execCheck && a.exec.isNotEmpty() && a.exec != "loaded"
     val execText = when {
         !model.execCheck || a.exec.isEmpty() -> null
         !execMissing -> "Executor loaded"
-        secs != null && execTimer -> "Executor not loaded, ${secs}s left"
+        secs != null && execTimer -> "Executor not loaded, ${secs}s"
         else -> "Executor not loaded"
     }
     val edge = when {
@@ -90,31 +102,40 @@ internal fun AccountRow(model: AppModel, a: Acc, manage: Boolean) {
     fun chip(label: String, icon: Ico, color: Color = Fg, ask: Boolean = false, call: () -> String) {
         val isArmed = armed == label
         ActionChip(
-            text = if (isArmed) "Tap again" else label,
+            text = if (isArmed) "Sure?" else label,
             icon = icon,
             color = if (isArmed) Err else color,
             busy = busyAction == label,
             enabled = busyAction == null,
         ) {
-            if (!ask || confirm(label)) model.act(a.user, label, call)
+            if (!ask || confirm(label)) model.act(a.pkg, a.user, label, call)
         }
     }
     val actions: @Composable () -> Unit = {
-        if (a.status == "Offline" || a.status == "Idle") {
-            chip("Start", Ico.Play) { Native.launchAccount(a.user) }
-        } else {
-            chip("Rejoin", Ico.Rotate) { Native.rejoinAccount(a.user) }
-            chip("Stop", Ico.Square) { Native.stopAccount(a.user) }
+        val c = Client(a.pkg, a.user, a.status, a.open)
+        if (c.open) chip("Front", Ico.Front) { Native.frontClient(a.pkg) }
+        if (c.isOpen) chip("Close", Ico.Square) { Native.stopAccount(a.user) }
+        else chip("Open", Ico.Play) { Native.openAccount(a.user) }
+        if (c.mode == ClientMode.Blocked) {
+            // "Banned" is one game's ban; Roblox itself has nothing to add.
+            if (a.status != "Banned") chip("Recheck", Ico.Refresh) { Native.checkAccount(a.user) }
+        } else if (c.isOpen) {
+            chip(c.joinLabel, Ico.Rotate) { Native.rejoinAccount(a.user) }
         }
         if (manage) {
-            chip("Kill", Ico.X, ask = true) { Native.killAccount(a.user) }
+            if (c.isOpen) chip("Kill", Ico.X, ask = true) { Native.killAccount(a.user) }
             chip("Log out", Ico.LogOut, color = Err, ask = true) { Native.logoutAccount(a.user) }
             chip("Delete", Ico.Trash, color = Err, ask = true) { Native.deleteAccount(a.user) }
         }
     }
     val state: @Composable (Modifier) -> Unit = { m ->
         Column(m) {
-            StateLabel(statusText, tone.color, if (tone == Tone.Bad) Err else Fg)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                StateLabel(statusText, tone.color, if (tone == Tone.Bad) Err else Fg)
+                if (a.uptime.isNotBlank()) {
+                    Text(shortTime(a.uptime), color = Fg3, fontSize = META, maxLines = 1, softWrap = false, modifier = Modifier.padding(start = 10.dp))
+                }
+            }
             if (execText != null) {
                 Text(
                     execText, color = if (execMissing) Warn else Fg3, fontSize = MICRO, maxLines = 1,
@@ -127,27 +148,24 @@ internal fun AccountRow(model: AppModel, a: Acc, manage: Boolean) {
     BoxWithConstraints(
         Modifier.fillMaxWidth().drawBehind { drawRect(edge, size = Size(4.dp.toPx(), size.height)) },
     ) {
-        if (maxWidth >= (if (manage) 800.dp else 600.dp)) {
+        if (maxWidth >= (if (manage) 690.dp else 500.dp)) {
             Row(
-                Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 7.dp, bottom = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Identity(a, Modifier.weight(1f))
-                state(Modifier.weight(1f))
-                Text(a.uptime, color = Fg3, fontSize = META, maxLines = 1, softWrap = false)
-                Spacer(Modifier.width(14.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { actions() }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) { actions() }
+                Spacer(Modifier.width(12.dp))
+                // As wide as its text, so the row ends at the right edge.
+                state(Modifier)
             }
         } else {
             Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Identity(a, Modifier.weight(1f))
                     state(Modifier)
-                    if (a.uptime.isNotBlank()) {
-                        Text(a.uptime, color = Fg3, fontSize = META, maxLines = 1, softWrap = false, modifier = Modifier.padding(start = 14.dp))
-                    }
                 }
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -175,13 +193,76 @@ internal fun AccountList(model: AppModel, accs: List<Acc>, manage: Boolean) {
     }
 }
 
+/** Opens Roblox in every closed client, one after another, without joining. */
+@Composable
+internal fun OpenAllButton(model: AppModel) {
+    if (model.clients.isEmpty()) return
+    val doing = model.pending[AppModel.ALL]
+    GhostButton("Open all", Ico.Play, busy = doing == "Open all", enabled = doing == null && model.canOpenAny) {
+        model.actAll("Open all") { Native.openAllClients(false) }
+    }
+}
+
+/** Closes every client; with monitoring on they stay closed until asked for. */
+@Composable
+internal fun CloseAllButton(model: AppModel) {
+    if (model.clients.isEmpty()) return
+    val (armed, confirm) = rememberConfirm()
+    val doing = model.pending[AppModel.ALL]
+    GhostButton(
+        if (armed == "close") "Sure?" else "Close all", Ico.X, color = if (armed == "close") Err else Fg,
+        busy = doing == "Close all", enabled = doing == null && model.clients.any { it.isOpen },
+    ) { if (confirm("close")) model.actAll("Close all") { Native.closeAllClients() } }
+}
+
+/** A closed client that "Open all" would open; it leaves locked accounts out. */
+internal val AppModel.canOpenAny: Boolean get() = clients.any { !it.isOpen && it.mode != ClientMode.Blocked }
+
+/** Clients nobody is signed in to: they can still be opened and closed. */
+@Composable
+internal fun OtherClients(model: AppModel) {
+    if (model.others.isEmpty()) return
+    Spacer(Modifier.height(16.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f).padding(end = 10.dp)) {
+            Section("Not signed in", "Sign in inside the client and Monke adds the account by itself")
+        }
+        val doing = model.pending[AppModel.ALL]
+        GhostButton("Open all", Ico.Play, busy = doing == "Open all", enabled = doing == null && model.others.any { !it.isOpen }) {
+            model.actAll("Open all") { Native.openAllClients(true) }
+        }
+    }
+    Spacer(Modifier.height(10.dp))
+    ListCard {
+        model.others.forEachIndexed { i, c ->
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 7.dp, bottom = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text("Client ${c.letter}", color = Fg, fontSize = BODY, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    Text(c.pkg, color = Fg3, fontSize = MICRO, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ClientActions(model, c) { label, icon, armed, busy, enabled, danger, onClick ->
+                        ActionChip(label, icon, color = if (armed || danger) Err else Fg, busy = busy, enabled = enabled, onClick = onClick)
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                StateLabel(c.status, toneOf(c, model.running).color)
+            }
+            if (i < model.others.lastIndex) Divider()
+        }
+    }
+}
+
 @Composable
 internal fun AccountsPage(model: AppModel) {
     val scope = rememberCoroutineScope()
     var found by remember { mutableStateOf<List<Acc>>(emptyList()) }
     var scanning by remember { mutableStateOf(false) }
     var scanned by remember { mutableStateOf(false) }
-    var loggingOutAll by remember { mutableStateOf(false) }
+    val loggingOutAll = model.pending[AppModel.ALL] == "Log out all"
     val (armed, confirm) = rememberConfirm()
     val accs = model.accounts
     val configured = accs.map { it.pkg }.toSet()
@@ -189,6 +270,8 @@ internal fun AccountsPage(model: AppModel) {
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         PageHeader("Accounts", if (accs.isEmpty()) "None set up yet" else "${accs.size} set up on this phone") {
+            OpenAllButton(model)
+            CloseAllButton(model)
             GhostButton(if (scanning) "Scanning…" else "Scan phone", Ico.Scan, busy = scanning) {
                 scanning = true
                 scope.launch(Dispatchers.IO) {
@@ -211,20 +294,11 @@ internal fun AccountsPage(model: AppModel) {
                 Ico.LogOut,
                 color = Err,
                 busy = loggingOutAll,
-                enabled = accs.isNotEmpty(),
+                enabled = accs.isNotEmpty() && !model.pending.containsKey(AppModel.ALL),
             ) {
                 if (confirm("all")) {
-                    loggingOutAll = true
-                    scope.launch(Dispatchers.IO) {
-                        val err = runCatching { Native.logoutAllAccounts() }.getOrElse { it.message ?: "failed" }
-                        withContext(Dispatchers.Main) {
-                            loggingOutAll = false
-                            found = emptyList()
-                            model.refreshAccounts()
-                            if (err.isNotBlank()) model.toast("Log out all failed: $err", error = true)
-                            else model.toast("All accounts logged out. The clients are on the sign-up page.")
-                        }
-                    }
+                    found = emptyList()
+                    model.actAll("Log out all") { Native.logoutAllAccounts() }
                 }
             }
         }
@@ -240,8 +314,8 @@ internal fun AccountsPage(model: AppModel) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Identity(f, Modifier.weight(1f))
-                        GhostButton("Add", Ico.Plus, busy = model.pending[f.user] == "Add") {
-                            model.act(f.user, "Add") { Native.addAccount(f.user, f.userId, f.pkg) }
+                        GhostButton("Add", Ico.Plus, busy = model.pending[f.pkg] == "Add") {
+                            model.act(f.pkg, f.user, "Add") { Native.addAccount(f.user, f.userId, f.pkg) }
                         }
                     }
                     if (i < newFound.lastIndex) Divider()
@@ -261,10 +335,11 @@ internal fun AccountsPage(model: AppModel) {
             AccountList(model, accs, manage = true)
             Spacer(Modifier.height(10.dp))
             Text(
-                "Stop closes a client and leaves it closed. Kill closes it, and monitoring starts it again. Log out removes the saved login and opens the client on the sign-up page.",
+                "Open starts Roblox without joining, Join takes it into the game. Close leaves a client closed. Kill closes it, and monitoring starts it again. Log out removes the saved login and opens the client on the sign-up page.",
                 color = Fg3, fontSize = META,
             )
         }
+        OtherClients(model)
         Spacer(Modifier.height(24.dp))
     }
 }

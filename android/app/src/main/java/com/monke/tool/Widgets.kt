@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -45,21 +47,28 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+/** The yellow tile that stands for Monke. */
+@Composable
+internal fun Mark(size: Dp) {
+    Box(Modifier.size(size).background(Accent, RoundedCornerShape(size * 0.3f)), contentAlignment = Alignment.Center) {
+        Text(
+            "M", color = OnAccent, fontSize = (size.value * 0.58f).sp, lineHeight = (size.value * 0.7f).sp,
+            fontFamily = Display, fontWeight = FontWeight.Bold,
+        )
+    }
+}
+
 @Composable
 internal fun Brand(compact: Boolean = false) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(
-            Modifier.size(if (compact) 24.dp else 26.dp).background(Accent, RoundedCornerShape(8.dp)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text("M", color = OnAccent, fontSize = 15.sp, fontFamily = Display, fontWeight = FontWeight.Bold)
-        }
+        Mark(if (compact) 24.dp else 26.dp)
         Spacer(Modifier.width(10.dp))
         Text("Monke", color = Fg, fontSize = 18.sp, fontFamily = Display, fontWeight = FontWeight.Bold)
     }
 }
 
 /** Page title row: title + optional trailing content (wraps under on compact). */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PageHeader(title: String, subtitle: String = "", trailing: @Composable () -> Unit = {}) {
     val compact = LocalWidthClass.current == WidthClass.Compact
@@ -68,7 +77,7 @@ internal fun PageHeader(title: String, subtitle: String = "", trailing: @Composa
             Text(title, color = Fg, fontSize = TITLE, fontFamily = Display, fontWeight = FontWeight.Bold)
             if (subtitle.isNotEmpty()) Text(subtitle, color = Fg3, fontSize = META)
             Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) { trailing() }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { trailing() }
         }
     } else {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -222,17 +231,17 @@ internal fun ActionChip(
 ) {
     Row(
         Modifier
-            .heightIn(min = 32.dp)
+            .heightIn(min = 30.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(Surface3)
             .clickable(enabled = enabled && !busy, role = Role.Button) { onClick() }
             .alpha(if (enabled || busy) 1f else 0.4f)
-            .padding(horizontal = 9.dp, vertical = 6.dp),
+            .padding(horizontal = 7.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (busy) Spinner(color, 13.dp) else Icon(icon, color, 14.dp)
-        Spacer(Modifier.width(5.dp))
-        Text(text, color = color, fontSize = META, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
+        if (busy) Spinner(color, 12.dp) else Icon(icon, color, 12.dp)
+        Spacer(Modifier.width(4.dp))
+        Text(text, color = color, fontSize = MICRO, letterSpacing = 0.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
     }
 }
 

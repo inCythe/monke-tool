@@ -1,6 +1,6 @@
 [package]
 name = "monke-app"
-version = "0.5.7"
+version = "0.6.24"
 edition = "2024"
 
 # `cdylib` is required for Android (cargo-apk loads it as a native lib);
@@ -19,6 +19,7 @@ eframe = { version = "0.38.0", default-features = false, features = [
 ] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.10"
 ureq = { version = "3.6.0", features = ["json"] }
 winit = "0.30"
 

@@ -11,7 +11,7 @@
 //! - Every sleep and probe must honour the stop flag.
 
 use crate::apis;
-use crate::device::{join_command, run_script, truncate};
+use crate::device::{join_command, truncate};
 use crate::model::{fmt_duration, Account, Config, Level, Status};
 use crate::state::{self, lock, log, set_status, SharedRef};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -30,6 +30,43 @@ const EXEC_STALE_SECS: i64 = 12;
 /// login page. Engine actions and spawned restart threads must stay out of the
 /// way so a stale deep link cannot overwrite the login page.
 pub static LOGOUT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// `(log outs running now, log outs begun so far)`.
+static LOGOUTS: std::sync::Mutex<(usize, u64)> = std::sync::Mutex::new((0, 0));
+
+/// Held for the length of a log out. Two may overlap: the flag stays set until
+/// the last one is done.
+pub struct LogoutPause;
+impl LogoutPause {
+    pub fn begin() -> Self {
+        let mut l = LOGOUTS.lock().unwrap_or_else(|e| e.into_inner());
+        l.0 += 1;
+        l.1 += 1;
+        LOGOUT_IN_PROGRESS.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for LogoutPause {
+    fn drop(&mut self) {
+        let mut l = LOGOUTS.lock().unwrap_or_else(|e| e.into_inner());
+        l.0 -= 1;
+        if l.0 == 0 {
+            LOGOUT_IN_PROGRESS.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Tests that set or read the log out flag take turns.
+#[cfg(test)]
+static FLAG_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `None` while a log out runs, else a number that the next one changes. An
+/// account scan is only worth saving if this is the same before and after it:
+/// one that overlaps a log out still saw the login that was being removed.
+pub fn logout_mark() -> Option<u64> {
+    let l = LOGOUTS.lock().unwrap_or_else(|e| e.into_inner());
+    (l.0 == 0).then_some(l.1)
+}
 
 /// Engine launch scripts running right now. A script that already started
 /// cannot be called back, so Stop and Log out wait for it; otherwise the
@@ -74,6 +111,12 @@ fn still_configured(shared: &SharedRef, account: &Account) -> Option<usize> {
         rt.account.username.eq_ignore_ascii_case(&account.username)
             && rt.account.package_or_default() == account.package_or_default()
     })
+}
+
+/// The account's row, unless it was removed or closed by hand meanwhile.
+fn wanted_row(shared: &SharedRef, account: &Account) -> Option<usize> {
+    let row = still_configured(shared, account)?;
+    lock(shared).accounts.get(row).filter(|rt| rt.status != Status::Idle).map(|_| row)
 }
 
 /// Clients the resume pass adopted, `(pad, package, probed state)`, waiting to
@@ -366,6 +409,8 @@ struct StateInput {
     starting_since: Option<Instant>,
     disconnect_streak: u32,
     banned: bool,
+    /// Roblox does not let this account in.
+    block: Option<crate::locks::Block>,
     force_reason: Option<String>,
     now: Instant,
 }
@@ -440,6 +485,20 @@ fn decide(inp: &StateInput) -> AccountView {
         return AccountView {
             status: Status::Failed,
             detail: "banned (stopped)".into(),
+            timer: String::new(),
+            online: false,
+            trigger_rejoin: false,
+            teleport_since: None,
+            backgrounded_since: None,
+            starting_since: None,
+        };
+    }
+    // Someone who is playing is clearly signed in, whatever Roblox's site says.
+    let playing = matches!(inp.probe, crate::device::ClientState::InGame | crate::device::ClientState::Teleporting);
+    if let Some(block) = inp.block.filter(|b| *b == crate::locks::Block::Locked || !playing) {
+        return AccountView {
+            status: Status::Failed,
+            detail: block.detail().into(),
             timer: String::new(),
             online: false,
             trigger_rejoin: false,
@@ -581,11 +640,11 @@ fn decide(inp: &StateInput) -> AccountView {
             let confirmed = inp.disconnect_streak >= DISCONNECT_CONFIRM;
             AccountView {
                 status: if confirmed { Status::Offline } else { Status::Online },
-                detail: if confirmed { "offline".into() } else { "disconnected".into() },
+                detail: "disconnected".into(),
                 timer: String::new(),
                 online: !confirmed,
                 trigger_rejoin: confirmed,
-                teleport_since: keep_teleport,
+                teleport_since: keep_teleport.filter(|_| !confirmed),
                 backgrounded_since: None,
                 starting_since: None,
             }
@@ -622,6 +681,14 @@ struct ArchiveEntry {
     active: bool,
     #[serde(default)]
     status: String,
+    /// Already in an `accounts.txt` that reached Discord. Up to 0.6.7 every
+    /// start sent all of them, so entries without the field were sent.
+    #[serde(default = "sent_before")]
+    sent: bool,
+}
+
+fn sent_before() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -630,6 +697,19 @@ struct AccountArchive {
     updated: i64,
     #[serde(default)]
     accounts: std::collections::HashMap<String, ArchiveEntry>,
+}
+
+/// How long the accounts file waits for the cookie of a new account.
+const COOKIE_WAIT: Duration = Duration::from_secs(120);
+
+/// The accounts on the list that Discord does not have yet, once their file is
+/// ready to go. Changed cookies and removed accounts are no reason to send.
+fn new_accounts(archive: &AccountArchive, with_cookies: bool, waited: Duration) -> Vec<String> {
+    let new: Vec<_> = archive.accounts.iter().filter(|(_, e)| e.active && !e.sent).collect();
+    if with_cookies && waited < COOKIE_WAIT && new.iter().any(|(_, e)| e.cookie.is_empty()) {
+        return Vec::new();
+    }
+    new.into_iter().map(|(k, _)| k.clone()).collect()
 }
 
 fn load_archive() -> AccountArchive {
@@ -700,8 +780,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
     > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut low_mem: std::collections::HashMap<i64, u32> =
         std::collections::HashMap::new();
-    let mut last_resume: std::collections::HashMap<i64, Instant> =
-        std::collections::HashMap::new();
     let mut last_health = Instant::now() - Duration::from_secs(60);
     let log_events = crate::device::spawn_logcat_events(&cfg, stop.clone());
     // Account sync (storage scan) runs on its own thread so a slow shell call
@@ -726,7 +804,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
         std::collections::HashMap::new();
     let mut last_cookie_refresh = Instant::now() - Duration::from_secs(120);
     let mut last_archive_write = Instant::now() - Duration::from_secs(120);
-    let mut announce_archive = true;
+    let mut cookie_owner: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let (file_tx, file_rx) = std::sync::mpsc::channel::<Vec<String>>();
+    let mut new_since: Option<Instant> = None;
+    let mut next_file = Instant::now();
 
     // Fresh monitor start: drop the logcat cursors so the first probe reads
     // the current buffer (NEW session view from the markers still present).
@@ -934,13 +1015,9 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                 match res {
                     Ok(map) => {
                         for (id, pkg) in items {
-                            match map.get(&pkg) {
-                                Some(p) => {
-                                    probes.insert(id, Ok(p.clone()));
-                                }
-                                None => {
-                                    probes.insert(id, Err("no probe line (truncated)".into()));
-                                }
+                            // Missing = it did not fit; the next poll has it.
+                            if let Some(p) = map.get(&pkg) {
+                                probes.insert(id, Ok(p.clone()));
                             }
                         }
                     }
@@ -963,10 +1040,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                         .map(|(_, a)| a.username.clone())
                 })
                 .collect();
-            let beats = if watched_users.is_empty() {
-                std::collections::HashMap::new()
-            } else {
+            let (beats, prompts) = if cfg.exec_check {
                 crate::device::read_heartbeats(&cfg, &cfg.pad_code, &watched_users)
+            } else {
+                Default::default()
             };
             let now_secs = now_epoch();
             let health_now = health_map
@@ -1004,7 +1081,27 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                         .map(|(_, a)| a.clone())
                         .unwrap();
                     let username = account.username.clone();
-                    let st = probe.state;
+                    let mut st = match probe.state {
+                        // A kick like any other while the ban check is off.
+                        crate::device::ClientState::Banned if !cfg.check_ban => {
+                            crate::device::ClientState::Disconnected
+                        }
+                        s => s,
+                    };
+                    // The log can name an error of the old server, or of
+                    // something else. The client's own word counts more.
+                    let says_online = beats.get(&username).filter(|b| b.online && now_secs - b.t <= 4);
+                    let log_view = probe_views.get_mut(&pad).and_then(|v| v.get_mut(&pkg));
+                    if let (Some(beat), Some(v)) = (says_online, log_view) {
+                        if v.alive(beat.t as f64) {
+                            let what = v.last_disconnect.as_ref().map_or("connection closed", |d| d.text.as_str());
+                            log(&shared, Level::Info, format!("{username}: still in game, ignored in the log: {what}"));
+                        }
+                        // Else this word is older than the error: ask again.
+                        if st == crate::device::ClientState::Disconnected {
+                            st = crate::device::ClientState::InGame;
+                        }
+                    }
                     let in_game_probe = st == crate::device::ClientState::InGame;
 
                     // Executor state only belongs to a loaded game session:
@@ -1113,6 +1210,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                             > handled_ev.get(&id).copied().unwrap_or(0.0);
                     if fresh_disconnect {
                         handled_ev.insert(id, probe.last_disconnect_epoch);
+                        let last = probe_views.get(&pad).and_then(|v| v.get(&pkg)).and_then(|v| v.last_disconnect.as_ref());
+                        if let Some(d) = last {
+                            log(&shared, Level::Info, format!("{username}: error in Roblox's log: {}", d.text));
+                        }
                         if streak < DISCONNECT_CONFIRM {
                             streak += 1;
                         }
@@ -1202,32 +1303,15 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                             low_mem.remove(&id);
                         }
                     }
-                    if cfg.focus_guard
-                        && h.awake
-                        && matches!(
-                            st,
-                            crate::device::ClientState::InGame
-                                | crate::device::ClientState::Backgrounded
-                        )
-                        && !h.focus.is_empty()
-                        && !h.focus.starts_with(&format!("{pkg}/"))
-                        && !h.focus.contains("com.monke.tool")
-                        && !targets.iter().any(|(_, a)| {
-                            h.focus.starts_with(&format!("{}/", a.package_or_default()))
-                        })
-                    {
-                        let ok = last_resume
-                            .get(&id)
-                            .map(|t| t.elapsed().as_secs() >= 60)
-                            .unwrap_or(true);
-                        if ok {
-                            last_resume.insert(id, now);
-                            let cfg_c = cfg.clone();
-                            let pad_c = pad.clone();
-                            let pkg_c = pkg.clone();
-                            thread::spawn(move || {
-                                crate::device::resume_client(&cfg_c, &pad_c, &pkg_c);
-                            });
+                    let prompt = prompts.get(&username).filter(|p| p.is_open(now_secs));
+                    if let Some(p) = prompt.filter(|_| force_reason.is_none()) {
+                        force_reason = Some("disconnected".into());
+                        if !restarting && old_status == Status::Online {
+                            log(
+                                &shared,
+                                Level::Warn,
+                                format!("{username}: Roblox shows an error: {}", p.text),
+                            );
                         }
                     }
                     let launch_limit = cfg.launch_timeout + launch_extra;
@@ -1262,6 +1346,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                         starting_since: start_since,
                         disconnect_streak: streak,
                         banned: probe.banned && cfg.check_ban,
+                        block: cfg.check_locked.then(|| crate::locks::block(&account.username)).flatten(),
                         force_reason: force_reason.clone(),
                         now,
                     };
@@ -1307,7 +1392,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     // Single writer: apply the resolved view atomically.
                     {
                         let mut g = lock(&shared);
-                        if let Some(rt) = g.accounts.get_mut(idx) {
+                        // Opened or closed by hand since this round read it: that stands.
+                        if let Some(rt) = g.accounts.get_mut(idx).filter(|rt| inp.idle || rt.status != Status::Idle) {
                             if rt.status != view.status {
                                 rt.online_since = if view.status == Status::Online {
                                     Some(now)
@@ -1318,9 +1404,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                             rt.status = view.status;
                             rt.detail = view.detail.clone();
                             rt.place_id = probe.place_id.clone();
-                            if probe.banned && cfg.check_ban {
-                                rt.banned = true;
-                            }
+                            rt.banned = cfg.check_ban && (rt.banned || probe.banned);
                             rt.timer = final_timer;
                             rt.exec = if cfg.exec_check { exec_flag } else { None };
                             rt.disconnect_since = view.teleport_since;
@@ -1331,6 +1415,18 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                             }
                             rt.last_check = Some(now);
                         }
+                    }
+                    let blocked = crate::locks::Block::from_detail(&view.detail);
+                    if let Some(b) = blocked.filter(|_| old_detail != view.detail) {
+                        let ping = Some(cfg.webhook_ping.clone()).filter(|p| !p.trim().is_empty());
+                        send_event(
+                            &cfg,
+                            &shared,
+                            &format!("{} can’t play", display_name(&account)),
+                            &format!("**{}** {}.", display_name(&account), b.sentence()),
+                            Some(apis::Tone::Bad),
+                            ping.as_deref(),
+                        );
                     }
                     if old_status != view.status || old_detail != view.detail {
                         if view.status == Status::Online && old_status != Status::Online {
@@ -1351,7 +1447,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                                         (_, "teleporting") => "teleporting",
                                         (_, "backgrounded") => "backgrounded (app switched)",
                                         (_, "starting") => "starting",
-                                        (_, "disconnected") => "not in a game",
+                                        (_, "disconnected") => "disconnected",
                                         (Status::Offline, _) => "not running",
                                         _ => view.detail.as_str(),
                                     },
@@ -1371,7 +1467,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     let exec_timed_out = exec_watch
                         .get(&id)
                         .map(|w| w.timed_out && !w.loaded)
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        && blocked.is_none();
                     if view.trigger_rejoin || exec_timed_out {
                         let can = {
                             let mut g = lock(&shared);
@@ -1461,14 +1558,13 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                                         ),
                                     );
                                 }
-                                let idx2 = idx;
                                 let cfg2 = cfg.clone();
                                 let shared2 = shared.clone();
                                 let stop2 = stop.clone();
                                 let account2 = account.clone();
                                 let server2 = cfg.effective_server(&account);
                                 thread::spawn(move || {
-                                    restart(&cfg2, &shared2, idx2, &account2, &server2, &stop2);
+                                    restart(&cfg2, &shared2, &account2, &server2, &stop2);
                                 });
                             } else {
                                 // Cooldown: drop ownership so the UI never sits
@@ -1510,6 +1606,12 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                 })
                 .collect()
         };
+        for (_, name, pkg, _) in &active {
+            // Another account in this client: its cookie is not the old one.
+            if cookie_owner.insert(pkg.clone(), name.clone()).is_some_and(|old| old != *name) {
+                cookie_cache.remove(pkg);
+            }
+        }
         let need_cookie = last_cookie_refresh.elapsed() >= Duration::from_secs(60)
             || active
                 .iter()
@@ -1528,7 +1630,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                 format!("cookies refreshed: {fresh_n}/{}", pkgs.len()),
             );
         }
-        let mut identity_changed = false;
         {
             let now_s = now_epoch();
             let mut dirty = false;
@@ -1549,7 +1650,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     || !entry.active
                 {
                     dirty = true;
-                    identity_changed = true;
                 }
                 if entry.status != *status {
                     dirty = true;
@@ -1557,7 +1657,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                 if !cookie.is_empty() && entry.cookie != cookie {
                     entry.cookie = cookie;
                     dirty = true;
-                    identity_changed = true;
                 }
                 entry.username = name.clone();
                 entry.user_id = uid.clone();
@@ -1570,7 +1669,12 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                 if !active_keys.contains(key) && entry.active {
                     entry.active = false;
                     dirty = true;
-                    identity_changed = true;
+                }
+            }
+            for key in file_rx.try_iter().flatten() {
+                if let Some(entry) = archive.accounts.get_mut(&key) {
+                    entry.sent = true;
+                    dirty = true;
                 }
             }
             if dirty || last_archive_write.elapsed() >= Duration::from_secs(60) {
@@ -1579,13 +1683,18 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                 save_archive(&archive);
             }
         }
-        if announce_archive && !archive.accounts.is_empty() {
-            identity_changed = true;
-            announce_archive = false;
-        }
-        if identity_changed {
-            let text = archive_text(&archive, cfg.webhook_cookies);
-            send_accounts_file(&cfg, &shared, text);
+        if archive.accounts.values().any(|e| e.active && !e.sent) {
+            let waited = new_since.get_or_insert_with(Instant::now).elapsed();
+            let new = new_accounts(&archive, cfg.webhook_cookies, waited);
+            if !new.is_empty() && Instant::now() >= next_file {
+                // Long enough for the answer; without one it is tried again.
+                next_file = Instant::now() + Duration::from_secs(120);
+                let text = archive_text(&archive, cfg.webhook_cookies);
+                send_accounts_file(&cfg, &shared, text, new, file_tx.clone());
+            }
+        } else {
+            new_since = None;
+            next_file = Instant::now();
         }
 
         // Discord live status message, sent from this app to Discord directly.
@@ -1698,10 +1807,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
         }
     }
 
-    {
-        let mut s = lock(&shared);
-        s.running = false;
-    }
+    // Whoever stops the engine clears `running`. This thread may end long after
+    // that, when monitoring is on again.
     // Keep the last state briefly for the dashboard; it goes stale on its own.
     state::write_runtime_state(&shared);
     log(&shared, Level::Info, "engine stopped");
@@ -1937,11 +2044,12 @@ fn archive_text(archive: &AccountArchive, include_cookies: bool) -> String {
     out
 }
 
-fn send_accounts_file(cfg: &Config, shared: &SharedRef, text: String) {
+/// `new` goes back through `sent` once Discord has the file.
+fn send_accounts_file(cfg: &Config, shared: &SharedRef, text: String, new: Vec<String>, sent: std::sync::mpsc::Sender<Vec<String>>) {
     if cfg.webhook_url.trim().is_empty() || !cfg.webhook_accounts_file {
         return;
     }
-    let note = format!("{} account(s) saved.", text.matches("username:").count());
+    let note = format!("{} new, {} saved in total.", new.len(), text.matches("username:").count());
     let embed = status_snapshot(shared, Some("Accounts"), Some(&note), None);
     let url = cfg.webhook_url.clone();
     let shared_log = shared.clone();
@@ -1949,12 +2057,12 @@ fn send_accounts_file(cfg: &Config, shared: &SharedRef, text: String) {
         let agent = apis::agent();
         let files: Vec<(&str, &[u8])> = vec![("accounts.txt", text.as_bytes())];
         match apis::send(&agent, &url, &embed, &files, None, None) {
-            Ok(apis::Sent::Message(id)) => log(
-                &shared_log,
-                Level::Info,
-                format!("webhook accounts file posted ({id})"),
-            ),
-            Ok(_) => {}
+            Ok(res) => {
+                let _ = sent.send(new);
+                if let apis::Sent::Message(id) = res {
+                    log(&shared_log, Level::Info, format!("webhook accounts file posted ({id})"));
+                }
+            }
             Err(e) => log(&shared_log, Level::Warn, format!("webhook: {e}")),
         }
     });
@@ -2042,6 +2150,13 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
     let stop = &stop;
     let accounts = snapshot(shared);
 
+    for e in crate::clients::arrange_others(cfg, !resume, stop) {
+        log(shared, Level::Error, format!("could not arrange a client: {e}"));
+    }
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+
     // group by target device, preserving order
     let mut groups: Vec<(String, Vec<(usize, Account)>)> = Vec::new();
     for (idx, acc) in accounts {
@@ -2065,6 +2180,11 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                 g.accounts.get(*idx).map(|rt| rt.banned).unwrap_or(false)
             };
             if is_banned {
+                continue;
+            }
+            if let Some(b) = cfg.check_locked.then(|| crate::locks::block(&acc.username)).flatten() {
+                set_status(shared, *idx, Status::Failed, b.detail());
+                log(shared, Level::Warn, format!("{} {}", display_name(acc), b.sentence()));
                 continue;
             }
             let uid = acc.user_id.trim();
@@ -2151,10 +2271,6 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
             continue;
         }
 
-        // Arrange AppCloner floating windows into fixed 2x2 grid slots
-        // (TL, TR, BL, BR) on their next launch/restart.
-        crate::device::apply_window_layout(cfg, &pad);
-
         // Start-monitoring flow: foreground Monke, wait 2 s, kill every
         // configured Roblox client, wait 2 s, then launch them one at a time.
         if cfg.kill_all_before_launch && !resume {
@@ -2188,8 +2304,10 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
         // Mark the whole queue before the first client starts: launches are
         // serial, so account 2 would otherwise sit on "Idle" for a minute while
         // account 1 loads, which reads like it was never picked up.
-        for (idx, _, _) in &queue {
-            set_status(shared, *idx, Status::Launching, "queued");
+        for (_, acc, _) in &queue {
+            if let Some(row) = wanted_row(shared, acc) {
+                set_status(shared, row, Status::Launching, "queued");
+            }
         }
 
         let launch_wait = cfg.launch_wait_s.clamp(1, 120);
@@ -2207,7 +2325,12 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
             };
             // Logged out or removed while it waited in the queue: opening the
             // place would cover the sign-up page. Rows shift when one goes.
-            let Some(row) = still_configured(shared, acc) else {
+            let turn = crate::device::client_turn();
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            // Closed by hand meanwhile: it stays closed.
+            let Some(row) = wanted_row(shared, acc) else {
                 continue;
             };
             let idx = &row;
@@ -2229,10 +2352,17 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                 "{}; i=0; while [ $i -lt {ticks} ]; do P=$(pidof {pkg}); [ -n \"$P\" ] && break; sleep 0.2; i=$((i+1)); done; pidof {pkg}",
                 crate::device::launch_sequence(cfg, pkg, server)
             );
-            let launched = run_script(cfg, &pad, &script);
+            let launched = crate::device::run_client_script(cfg, &pad, &script);
+            drop(turn);
             drop(launch);
+            warn_not_placed(shared, &launched);
+            let Some(row) = wanted_row(shared, acc) else {
+                continue;
+            };
+            let idx = &row;
             match launched {
-                Ok(out) if !out.trim().is_empty() => {
+                // The last line is the process, if there is one by now.
+                Ok(out) if out.trim().lines().last().is_some_and(|l| l.split_whitespace().all(|w| w.parse::<u32>().is_ok())) => {
                     set_status(shared, *idx, Status::Launching, "waiting to join");
                     log(
                         shared,
@@ -2283,7 +2413,7 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                     }
                     continue;
                 }
-                if still_configured(shared, acc).is_none() {
+                if wanted_row(shared, acc).is_none() {
                     break;
                 }
                 let st = crate::device::client_states(cfg, &pad, &[pkg.to_string()])
@@ -2318,7 +2448,7 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                     return;
                 }
             }
-            let Some(row) = still_configured(shared, acc) else {
+            let Some(row) = wanted_row(shared, acc) else {
                 continue;
             };
             let idx = &row;
@@ -2375,17 +2505,23 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
     }
 }
 
+fn warn_not_placed(shared: &SharedRef, launched: &Result<String, String>) {
+    if let Some(pkg) = launched.as_ref().ok().and_then(|out| crate::device::not_placed(out)) {
+        log(shared, Level::Warn, format!("{pkg} was not arranged: it did not close in time"));
+    }
+}
+
 /// Clears the restart ownership flag however the worker exits, so the state
 /// resolver is never stuck on Restarting.
 struct RestartOwner {
     shared: SharedRef,
-    idx: usize,
+    account: Account,
 }
 impl Drop for RestartOwner {
     fn drop(&mut self) {
-        {
-            let mut g = lock(&self.shared);
-            if let Some(rt) = g.accounts.get_mut(self.idx) {
+        // Rows shift when an account goes.
+        if let Some(row) = still_configured(&self.shared, &self.account) {
+            if let Some(rt) = lock(&self.shared).accounts.get_mut(row) {
                 rt.restarting = false;
             }
         }
@@ -2396,28 +2532,21 @@ impl Drop for RestartOwner {
 fn restart(
     cfg: &Config,
     shared: &SharedRef,
-    idx: usize,
     account: &Account,
     server: &str,
     stop: &Arc<AtomicBool>,
 ) {
+    // Own the visible state from here until this worker returns. The caller
+    // has set `restarting` already, so this comes before any return.
+    let _owner = RestartOwner { shared: shared.clone(), account: account.clone() };
     if stop.load(Ordering::Relaxed) || LOGOUT_IN_PROGRESS.load(Ordering::Relaxed) {
         return;
     }
-    let still_configured = {
-        let g = lock(shared);
-        g.accounts.iter().any(|rt| {
-            rt.account.username.eq_ignore_ascii_case(&account.username)
-                && rt.account.package_or_default() == account.package_or_default()
-        })
-    };
-    if !still_configured {
+    let Some(idx) = wanted_row(shared, account) else {
         return;
-    }
+    };
     let pad = cfg.effective_pad(account);
     let package = account.package_or_default().to_string();
-    // Own the visible state from here until this worker returns.
-    let _owner = RestartOwner { shared: shared.clone(), idx };
     {
         let mut g = lock(shared);
         if let Some(rt) = g.accounts.get_mut(idx) {
@@ -2441,32 +2570,28 @@ fn restart(
     if stop.load(Ordering::Relaxed) || LOGOUT_IN_PROGRESS.load(Ordering::Relaxed) {
         return;
     }
-    crate::device::apply_window_layout(cfg, &pad);
     let Some(launch) = LaunchGuard::begin(stop) else {
         return;
     };
-    let launched = run_script(cfg, &pad, &join_command(cfg, &package, server, true));
+    let turn = crate::device::client_turn();
+    // Whoever closes a client marks it first and then waits for launches.
+    if stop.load(Ordering::Relaxed) || LOGOUT_IN_PROGRESS.load(Ordering::Relaxed) || wanted_row(shared, account).is_none() {
+        return;
+    }
+    let launched = crate::device::run_client_script(cfg, &pad, &join_command(cfg, &package, server, true));
+    drop(turn);
     drop(launch);
+    warn_not_placed(shared, &launched);
     match launched {
         Ok(_) => {
             if LOGOUT_IN_PROGRESS.load(Ordering::Relaxed) {
                 return;
             }
-            let still_configured = {
-                let g = lock(shared);
-                g.accounts.iter().any(|rt| {
-                    rt.account.username.eq_ignore_ascii_case(&account.username)
-                        && rt.account.package_or_default() == account.package_or_default()
-                })
-            };
-            if !still_configured {
+            let Some(row) = wanted_row(shared, account) else {
                 return;
-            }
-            {
-                let mut s = lock(shared);
-                if let Some(rt) = s.accounts.get_mut(idx) {
-                    rt.restarts += 1;
-                }
+            };
+            if let Some(rt) = lock(shared).accounts.get_mut(row) {
+                rt.restarts += 1;
             }
             log(
                 shared,
@@ -2480,7 +2605,9 @@ fn restart(
             wait_online(cfg, shared, account, stop);
         }
         Err(e) => {
-            set_status(shared, idx, Status::Error, e.clone());
+            if let Some(row) = wanted_row(shared, account) {
+                set_status(shared, row, Status::Error, e.clone());
+            }
             log(
                 shared,
                 Level::Error,
@@ -2501,6 +2628,7 @@ fn wait_online(
     let pkg = account.package_or_default().to_string();
     let pad = cfg.effective_pad(account);
     let deadline = Instant::now() + Duration::from_secs(cfg.launch_timeout);
+    let mut down_since: Option<Instant> = None;
     loop {
         if !sleep_interruptible(stop, step) {
             return;
@@ -2508,14 +2636,7 @@ fn wait_online(
         if LOGOUT_IN_PROGRESS.load(Ordering::Relaxed) {
             return;
         }
-        let still_configured = {
-            let g = lock(shared);
-            g.accounts.iter().any(|rt| {
-                rt.account.username.eq_ignore_ascii_case(&account.username)
-                    && rt.account.package_or_default() == pkg
-            })
-        };
-        if !still_configured {
+        if wanted_row(shared, account).is_none() {
             return;
         }
         let st = crate::device::client_states(cfg, &pad, &[pkg.clone()])
@@ -2530,6 +2651,15 @@ fn wait_online(
                 format!("{} is online", display_name(account)),
             );
             return;
+        }
+        if st == crate::device::ClientState::Disconnected {
+            // The join failed: back to the monitor, which tries again.
+            if down_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(8) {
+                log(shared, Level::Warn, format!("{} got disconnected while joining", display_name(account)));
+                return;
+            }
+        } else {
+            down_since = None;
         }
         if Instant::now() >= deadline {
             break;
@@ -2560,7 +2690,6 @@ pub fn rejoin_now(cfg: Config, shared: SharedRef, idx: usize) {
         state::log(&shared, Level::Warn, "cannot rejoin: no place id configured");
         return;
     }
-    let pad = cfg.effective_pad(&account);
     state::log(
         &shared,
         Level::Action,
@@ -2591,12 +2720,11 @@ pub fn rejoin_now(cfg: Config, shared: SharedRef, idx: usize) {
             rt.timer = format!("launch {}s", cfg.launch_timeout);
         }
     }
-    let _ = pad;
     // Run the actual restart on a worker thread; the state resolver owns the
     // display while `restarting` is set, so nothing else can flip it back.
     thread::spawn(move || {
         let stop = Arc::new(AtomicBool::new(false));
-        restart(&cfg, &shared, idx, &account, &server, &stop);
+        restart(&cfg, &shared, &account, &server, &stop);
     });
 }
 
@@ -2605,6 +2733,7 @@ mod tests {
     #[test]
     fn no_launch_starts_once_stopping_and_stop_sees_running_ones() {
         use super::*;
+        let _turn = FLAG_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let stop = AtomicBool::new(false);
         let running = LaunchGuard::begin(&stop).expect("launch allowed");
         assert!(launch_in_flight());
@@ -2637,6 +2766,30 @@ mod tests {
     }
 
     #[test]
+    fn the_accounts_file_goes_out_for_new_accounts_only() {
+        let no_wait = Duration::ZERO;
+        // An archive from before 0.6.8: all of it was sent already.
+        let old = r#"{"updated":1,"accounts":{"1":{"username":"A","user_id":"1","cookie":"c","active":true}}}"#;
+        let mut archive: AccountArchive = serde_json::from_str(old).unwrap();
+        assert!(new_accounts(&archive, true, no_wait).is_empty());
+        archive.accounts.get_mut("1").unwrap().cookie = "changed".into();
+        assert!(new_accounts(&archive, true, no_wait).is_empty(), "a new cookie is not a new account");
+        // Added: goes out once, with its cookie.
+        let entry = archive.accounts.entry("2".into()).or_default();
+        entry.active = true;
+        assert!(new_accounts(&archive, true, no_wait).is_empty(), "the cookie is not read yet");
+        assert_eq!(new_accounts(&archive, false, no_wait), ["2"]);
+        assert_eq!(new_accounts(&archive, true, COOKIE_WAIT), ["2"], "no cookie to be had");
+        archive.accounts.get_mut("2").unwrap().cookie = "d".into();
+        assert_eq!(new_accounts(&archive, true, no_wait), ["2"]);
+        // Not sent yet survives a restart, and so does sent.
+        let again = |a: &AccountArchive| serde_json::from_str::<AccountArchive>(&serde_json::to_string(a).unwrap()).unwrap();
+        assert_eq!(new_accounts(&again(&archive), true, no_wait), ["2"]);
+        archive.accounts.get_mut("2").unwrap().sent = true;
+        assert!(new_accounts(&again(&archive), true, no_wait).is_empty());
+    }
+
+    #[test]
     fn archive_text_has_only_login_fields() {
         let mut archive = AccountArchive::default();
         archive.accounts.insert(
@@ -2649,6 +2802,7 @@ mod tests {
                 last_seen: 0,
                 active: true,
                 status: "In game".into(),
+                sent: false,
             },
         );
         let text = archive_text(&archive, true);
@@ -2678,9 +2832,29 @@ mod tests {
             starting_since: None,
             disconnect_streak: 0,
             banned: false,
+            block: None,
             force_reason: None,
             now,
         }
+    }
+
+    #[test]
+    fn locked_accounts_are_not_restarted() {
+        use crate::locks::Block;
+        let mut i = base(ClientState::Disconnected, Instant::now());
+        i.disconnect_streak = 9;
+        i.force_reason = Some("app closed".into());
+        for (b, label) in [(Block::Locked, "Locked"), (Block::Expired, "Login expired")] {
+            i.block = Some(b);
+            let v = decide(&i);
+            assert!(!v.trigger_rejoin && !v.online);
+            assert_eq!(crate::state::account_label(v.status, &v.detail), label);
+        }
+        i = base(ClientState::InGame, Instant::now());
+        i.block = Some(Block::Expired);
+        assert!(decide(&i).online, "a client in game is left alone");
+        i.block = None;
+        assert!(decide(&i).online);
     }
 
     #[test]
@@ -2777,9 +2951,26 @@ mod tests {
         assert_eq!(v.status, Status::Online);
         assert!(!v.trigger_rejoin);
         i.disconnect_streak = 2;
+        i.teleport_since = Some(now);
         let v = decide(&i);
         assert_eq!(v.status, Status::Offline);
-        assert!(v.trigger_rejoin);
+        assert_eq!(v.detail, "disconnected");
+        assert!(v.trigger_rejoin && v.teleport_since.is_none());
+    }
+
+    #[test]
+    fn an_error_window_ends_a_teleport() {
+        let now = Instant::now();
+        let mut i = base(ClientState::Teleporting, now);
+        i.teleport_since = Some(now);
+        assert_eq!(decide(&i).detail, "teleporting");
+        i.force_reason = Some("disconnected".into());
+        let v = decide(&i);
+        assert_eq!((v.status, v.detail.as_str()), (Status::Offline, "disconnected"));
+        assert_eq!(crate::state::account_label(v.status, &v.detail), "Disconnected");
+        assert!(v.trigger_rejoin && v.teleport_since.is_none());
+        i.restarting = true;
+        assert!(!decide(&i).trigger_rejoin, "one restart at a time");
     }
 
     #[test]
@@ -2885,5 +3076,51 @@ mod adopt_tests {
         seed_adopted("PAD2", &mut v2, 1000.0);
         assert_eq!(v2["free.nokaB"].state, LogState::Teleporting);
         assert!(v2["free.nokaB"].teleporting);
+    }
+}
+
+#[cfg(test)]
+mod logout_tests {
+    use super::*;
+
+    #[test]
+    fn a_restart_finds_its_row_and_leaves_closed_clients_alone() {
+        let account = |n: &str| Account { username: n.into(), package: format!("free.noka{n}"), ..Default::default() };
+        let shared: SharedRef = Default::default();
+        lock(&shared).accounts = ["A", "B"].map(|n| crate::model::AccountRuntime::new(account(n))).into();
+        for rt in &mut lock(&shared).accounts {
+            rt.status = Status::Restarting;
+            rt.restarting = true;
+        }
+        assert_eq!(wanted_row(&shared, &account("B")), Some(1));
+        let owner = RestartOwner { shared: shared.clone(), account: account("B") };
+        // A is logged out meanwhile.
+        lock(&shared).accounts.remove(0);
+        assert_eq!(wanted_row(&shared, &account("B")), Some(0));
+        assert_eq!(wanted_row(&shared, &account("A")), None);
+        drop(owner);
+        assert!(!lock(&shared).accounts[0].restarting);
+        // Closed by hand.
+        lock(&shared).accounts[0].status = Status::Idle;
+        assert_eq!(wanted_row(&shared, &account("B")), None);
+    }
+
+    #[test]
+    fn a_scan_that_overlaps_a_log_out_is_not_saved() {
+        let _turn = FLAG_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = logout_mark();
+        assert!(before.is_some());
+        assert_eq!(logout_mark(), before);
+        let first = LogoutPause::begin();
+        assert_eq!(logout_mark(), None);
+        let second = LogoutPause::begin();
+        drop(first);
+        // The other log out is still running.
+        assert_eq!(logout_mark(), None);
+        assert!(LOGOUT_IN_PROGRESS.load(Ordering::SeqCst));
+        drop(second);
+        assert!(!LOGOUT_IN_PROGRESS.load(Ordering::SeqCst));
+        // Begun before, finished after: the mark tells.
+        assert!(logout_mark().is_some() && logout_mark() != before);
     }
 }

@@ -168,7 +168,30 @@ pub fn run_script(cfg: &Config, pad_code: &str, script: &str) -> Result<String, 
 
 /// Root-shell candidates, probed in order. Cloud phones often ship `vu`
 /// instead of `su`, and a normal phone has `su` from Magisk/KernelSU.
-const ROOT_CANDIDATES: [&str; 4] = ["/system/bin/vu", "su", "/system/bin/su", "/mnt/.xu/su"];
+/// Words after the first are arguments: AOSP's own `su` has no `-c` and wants
+/// the user and the program instead.
+const ROOT_CANDIDATES: [&str; 8] = [
+    "/system/bin/vu",
+    "su",
+    "/system/bin/su",
+    "/system/xbin/su",
+    "/sbin/su",
+    "/mnt/.xu/su",
+    "su 0 sh",
+    "/system/xbin/su 0 sh",
+];
+
+/// The command line that runs `script` in `shell`, a [`ROOT_CANDIDATES`] entry.
+pub fn shell_argv<'a>(shell: &'a str, script: &'a str) -> Vec<&'a str> {
+    shell.split(' ').chain(["-c", script]).collect()
+}
+
+pub fn shell_command(shell: &str, script: &str) -> Command {
+    let argv = shell_argv(shell, script);
+    let mut c = Command::new(argv[0]);
+    c.args(&argv[1..]);
+    c
+}
 
 static ROOT_SHELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -191,10 +214,15 @@ impl RootReport {
     pub fn summary(&self) -> String {
         match &self.shell {
             Some(s) => format!("root via {s}"),
-            None => match self.failures.first() {
-                Some((cand, why)) => format!("no root ({cand}: {why})"),
-                None => "no root".to_string(),
-            },
+            None => {
+                // Most candidates simply don't exist on a given phone. What
+                // the one that does exist said is the useful part.
+                let real = self.failures.iter().find(|(_, why)| !why.contains("No such file"));
+                match real {
+                    Some((cand, why)) => format!("no root ({cand}: {why})"),
+                    None => "no root (this phone has no su program Monke can use)".to_string(),
+                }
+            }
         }
     }
 }
@@ -228,7 +256,7 @@ fn run_probe() -> RootReport {
     {
         let mut report = RootReport::default();
         for cand in ROOT_CANDIDATES {
-            let out = Command::new(cand).args(["-c", "id"]).output();
+            let out = shell_command(cand, "id").output();
             match out {
                 Ok(o) if o.status.success()
                     && String::from_utf8_lossy(&o.stdout).contains("uid=0") =>
@@ -298,11 +326,50 @@ pub fn run_on_this_device(script: &str) -> Result<String, String> {
     run_local_timeout(script, 120)
 }
 
+/// Held while a script opens or closes clients. Two at once undo each other's
+/// "bring another client to the front first", and then one of them closes the
+/// app in front, which on these phones closes all of them.
+pub fn client_turn() -> std::sync::MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether a client is being opened or closed right now.
+pub fn client_turn_taken() -> bool {
+    matches!(TURN.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// For the engine, which holds the turn itself: like [`run_client_action`].
+pub fn run_client_script(cfg: &Config, pad_code: &str, script: &str) -> Result<String, String> {
+    let out = run_script(cfg, pad_code, script);
+    CLIENT_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let out = out?;
+    script_failure(&out).map_or(Ok(out), Err)
+}
+
+/// The client in `out` that opened where it was before, if any.
+pub fn not_placed(out: &str) -> Option<&str> {
+    out.lines().find_map(|l| l.trim().strip_prefix("NOT_PLACED "))
+}
+
+static CLIENT_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Goes up whenever a client was opened or closed on request, so nobody shows
+/// what was read before.
+pub fn client_changes() -> u64 {
+    CLIENT_CHANGES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Like [`run_on_this_device`], but a script that reports it could not do its
 /// job is an error. The plain runner returns any output as a success, so a
 /// blocked close would otherwise be shown as done.
 pub fn run_client_action(script: &str) -> Result<String, String> {
-    let out = run_on_this_device(script)?;
+    let turn = client_turn();
+    let out = run_on_this_device(script);
+    drop(turn);
+    CLIENT_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let out = out?;
     match script_failure(&out) {
         Some(why) => Err(why),
         None => Ok(out),
@@ -317,6 +384,8 @@ fn script_failure(out: &str) -> Option<String> {
             "BLOCKED_FOREGROUND" => Some(format!("{pkg} stayed on screen, so nothing was closed")),
             "ALIVE" => Some(format!("{pkg} is still running")),
             "LOGIN_KEPT" => Some(format!("the saved login of {pkg} could not be removed")),
+            "NOT_FRONT" => Some(format!("{pkg} did not come to the front")),
+            "NOT_OPEN" => Some(format!("{pkg} is not open")),
             "OPEN_FAILED" => Some(format!("{pkg} did not open")),
             "BAD_TARGET" => Some(format!("{pkg} has no valid place or link")),
             _ => None,
@@ -333,7 +402,11 @@ pub fn close_clients(cfg: &Config, pad_code: &str, packages: &[String]) -> Resul
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(700));
         }
-        match run_script(cfg, pad_code, &script) {
+        let turn = client_turn();
+        let out = run_script(cfg, pad_code, &script);
+        drop(turn);
+        CLIENT_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match out {
             Ok(out) => match script_failure(&out) {
                 None if out.lines().any(|l| l.trim() == "CLOSED") => return Ok(()),
                 None => last = "the phone did not confirm the close".into(),
@@ -375,8 +448,7 @@ fn run_local_timeout(script: &str, timeout_secs: u64) -> Result<String, String> 
     }
     let mut errors: Vec<String> = Vec::new();
     for shell in candidates {
-        let mut child = match Command::new(shell)
-            .args(["-c", script])
+        let mut child = match shell_command(shell, script)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -698,9 +770,11 @@ const LOG_MARKERS: &str = concat!(
     r"|finishTeleportWithJoinScriptPayload|Teleported\.|Teleporting to",
     r"|teleportPlaceId|Client:Disconnect|Destroying MegaReplicator",
     r"|Time to disconnect replication data|disconnect with reason",
-    r"|Error Code:|Kicked|Lost connection|Connection lost|Disconnected from",
+    r"|isconnect reason received|[Ee]rror [Cc]ode: ?[1-9]|[Kk]icked",
+    r"|[Ll]ost connection|[Cc]onnection lost|[Dd]isconnected from|onnection attempt failed",
     r"|Disconnection Notification|[Bb]anned|Detected application backgrounding",
     r"|nativeAppBridgeV2LeaveGame|endGameInBackground",
+    r"|Connection accepted from|Assigned peer id|ailed to connect to the",
     r"|raiseTeleportInitFailedEvent|Teleport failed|Teleport init failed",
 );
 
@@ -711,35 +785,41 @@ const LOG_MARKERS: &str = concat!(
 /// this engine process yet (fresh start, process restart, APK update): their
 /// cursor file is ignored and the scan starts at the client's process start,
 /// so a client that joined before this engine existed is still seen in game.
+/// A client whose lines no longer fit is left out of this answer, with its
+/// cursor where it was, so the next poll gets them.
 /// Output is capped well under the transport's 2000-char limit; never echoes
 /// a marker word (the shell's own stdout lands in logcat under another tag).
 fn probe_script(pkgs: &[&str], cold: &[&str], incremental: bool) -> String {
-    let mut script = format!("COLD=\" {} \"; ", cold.join(" "));
+    let mut script = format!("COLD=\" {} \"; SUM=0; ", cold.join(" "));
     script.push_str(
         "if [ ! -s /data/local/tmp/.monke_act ] || [ $(( $(date +%s) - $(stat -c %Y /data/local/tmp/.monke_act 2>/dev/null || echo 0) )) -gt 2 ]; then if mkdir /data/local/tmp/.monke_act.lock 2>/dev/null; then T=/data/local/tmp/.monke_act.$$; dumpsys activity activities > $T 2>/dev/null && mv $T /data/local/tmp/.monke_act; rmdir /data/local/tmp/.monke_act.lock 2>/dev/null; else sleep 1; fi; fi; for p in ",
     );
     script.push_str(&pkgs.join(" "));
     script.push_str(
-        r#"; do pid=$(pidof $p | head -1); if [ -z "$pid" ]; then echo "STATE|$p|dead"; continue; fi; grep -q "$p/" /data/local/tmp/.monke_act 2>/dev/null || { echo "STATE|$p|dead"; continue; }; echo "STATE|$p|ok"; A=$(grep -oE "u0 $p/[A-Za-z0-9_.]+" /data/local/tmp/.monke_act | head -1 | cut -d' ' -f2); echo "ACT|$p|$A"; "#,
+        r#"; do pid=$(pidof $p | head -1); if [ -z "$pid" ]; then echo "STATE|$p|dead"; continue; fi; grep -q "$p/" /data/local/tmp/.monke_act 2>/dev/null || { echo "STATE|$p|dead"; continue; }; A=$(grep -oE "u0 $p/[A-Za-z0-9_.]+" /data/local/tmp/.monke_act | head -1 | cut -d' ' -f2); N=""; "#,
     );
     if incremental {
         script.push_str(
-            r#"C=/data/local/tmp/monke_lc_$p; W=/data/local/tmp/monke_lc_new_$p; CP=$(cut -d' ' -f1 $C 2>/dev/null); CE=$(cut -d' ' -f2 $C 2>/dev/null); case "$COLD" in *" $p "*) CP="";; esac; if [ "$CP" != "$pid" ]; then echo "NEW|$p"; CE=$(stat -c %Y /proc/$pid 2>/dev/null); fi; logcat -d -v epoch -s Roblox --pid=$pid 2>/dev/null | awk -v c="$CE" -v w="$W" -v p="$p" '$1+0>c { t=$1; last=t; sub(/^[ 	]*[0-9.]+ +[0-9]+ +[0-9]+ +[A-Z] +[A-Za-z0-9_.]+ *: ?/, ""); if ($0 ~ /"#,
+            r#"C=/data/local/tmp/monke_lc_$p; W=/data/local/tmp/monke_lc_new_$p; CP=$(cut -d' ' -f1 $C 2>/dev/null); CE=$(cut -d' ' -f2 $C 2>/dev/null); case "$COLD" in *" $p "*) CP="";; esac; if [ "$CP" != "$pid" ]; then N=1; CE=$(stat -c %Y /proc/$pid 2>/dev/null); fi; O=$(logcat -d -v epoch -s Roblox --pid=$pid 2>/dev/null | awk -v c="$CE" -v w="$W" -v p="$p" '$1+0>c { t=$1; last=t; sub(/^[ 	]*[0-9.]+ +[0-9]+ +[0-9]+ +[A-Z] +[A-Za-z0-9_.]+ *: ?/, ""); if ($0 !~ /Log::Creator/ && $0 ~ /"#,
         );
     } else {
         script.push_str(
-            r#"logcat -d -v epoch -s Roblox --pid=$pid 2>/dev/null | awk -v p="$p" '{ t=$1; sub(/^[ 	]*[0-9.]+ +[0-9]+ +[0-9]+ +[A-Z] +[A-Za-z0-9_.]+ *: ?/, ""); if ($0 ~ /"#,
+            r#"O=$(logcat -d -v epoch -s Roblox --pid=$pid 2>/dev/null | awk -v p="$p" '{ t=$1; sub(/^[ 	]*[0-9.]+ +[0-9]+ +[0-9]+ +[A-Z] +[A-Za-z0-9_.]+ *: ?/, ""); if ($0 !~ /Log::Creator/ && $0 ~ /"#,
         );
     }
     script.push_str(LOG_MARKERS);
     if incremental {
         script.push_str(
-            r#"/) print "EV|" p "|" t "|" substr($0,1,170) } END { if (last != "") print last > w }' | tail -n 7; [ -s $W ] && echo "$pid $(cat $W)" > $C && rm -f $W; "#,
+            r#"/) { sub(/^[^,]*/, ""); print "EV|" p "|" t "|" substr($0,1,146) } } END { if (last != "") print last > w }' | tail -n 7); "#,
         );
     } else {
         script.push_str(
-            r#"/) print "EV|" p "|" t "|" substr($0,1,170) }' | tail -n 7; "#,
+            r#"/) { sub(/^[^,]*/, ""); print "EV|" p "|" t "|" substr($0,1,146) } }' | tail -n 7); "#,
         );
+    }
+    script.push_str(r#"if [ $SUM -gt 0 ] && [ $((SUM+${#O})) -gt 1250 ]; then rm -f $W; continue; fi; SUM=$((SUM+${#O})); echo "STATE|$p|ok"; echo "ACT|$p|$A"; [ -n "$N" ] && echo "NEW|$p"; [ -n "$O" ] && echo "$O"; "#);
+    if incremental {
+        script.push_str(r#"[ -s $W ] && echo "$pid $(cat $W)" > $C && rm -f $W; "#);
     }
     script.push_str("done | head -c 1750");
     script
@@ -782,8 +862,27 @@ pub fn client_probes(
     pad_code: &str,
     packages: &[String],
 ) -> Result<std::collections::HashMap<String, ClientProbe>, String> {
-    let mut views = std::collections::HashMap::new();
-    probe_round(cfg, pad_code, packages, &mut views, false)
+    ask_until_all_answered(packages, |left| {
+        probe_round(cfg, pad_code, left, &mut std::collections::HashMap::new(), false)
+    })
+}
+
+/// One answer has no room for every client's lines; ask again for the rest.
+fn ask_until_all_answered<T>(
+    packages: &[String],
+    mut ask: impl FnMut(&[String]) -> Result<std::collections::HashMap<String, T>, String>,
+) -> Result<std::collections::HashMap<String, T>, String> {
+    let mut map = std::collections::HashMap::new();
+    let mut left = packages.to_vec();
+    loop {
+        let got = ask(&left)?;
+        let before = left.len();
+        left.retain(|p| !got.contains_key(p.trim()));
+        map.extend(got);
+        if left.is_empty() || left.len() == before {
+            return Ok(map);
+        }
+    }
 }
 
 fn probe_round(
@@ -905,85 +1004,6 @@ pub fn monke_foreground(cfg: &Config, pad_code: &str) -> bool {
 const FG_DETECT: &str = r#"FG=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | sed 's/.*Window{[^ ]* *[^ ]* *//;s/}.*//'); case "$FG" in */*) ;; *) FG="";; esac"#;
 const FG_REFRESH: &str = r#"FG=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus | sed 's/.*Window{[^ ]* *[^ ]* *//;s/}.*//')"#;
 
-/// Resume an existing task without starting a new session: the activity
-/// component comes from `dumpsys activity activities`, then
-/// `am start -f 0x10020000 -n <pkg>/<activity>` (`NEW_TASK |
-/// RESET_TASK_IF_NEEDED` brings the existing task to the front).
-fn resume_script(pkg: &str) -> String {
-    let pkg = pkg.trim();
-    format!(
-        r#"A=$(dumpsys activity activities 2>/dev/null | grep -oE "u0 {pkg}/[A-Za-z0-9_.]+" | head -1 | cut -d' ' -f2); case "$A" in ""|*/ActivityProtocolLaunch) ;; *) am start -f 0x10020000 -n "$A" >/dev/null 2>&1 ;; esac"#
-    )
-}
-
-/// Fixed 2x2 quadrant slots for AppCloner floating windows (content rects).
-/// Slot order: top-left, top-right, bottom-left, bottom-right.
-pub fn window_slot_rects() -> [(i32, i32, i32, i32); 4] {
-    let (w, h) = (1600, 900);
-    // Tight 2x2 grid: no horizontal gap/margins. Each row leaves a header
-    // strip above its content (row 1 under the status bar, row 2 between rows).
-    let hdr = ((h as f64) * 40.0 / 900.0).round() as i32;
-    let cw = w / 2;
-    let (x1, x2) = (0, cw);
-    let (x3, x4) = (x2, w);
-    let y1 = hdr * 2;
-    let y2 = h / 2 + hdr / 2;
-    let y3 = y2 + hdr;
-    let y4 = h;
-    [
-        (x1, y1, x2, y2),
-        (x3, y1, x4, y2),
-        (x1, y3, x2, y4),
-        (x3, y3, x4, y4),
-    ]
-}
-
-/// Shell script that writes each package's AppCloner window prefs to its slot
-/// (top-left, top-right, bottom-left, bottom-right). Preserves file owner/mode.
-pub fn layout_window_script(packages: &[String]) -> String {
-    let mut pkgs: Vec<String> = Vec::new();
-    for p in packages {
-        let p = p.trim().to_string();
-        if !p.is_empty() && !pkgs.contains(&p) {
-            pkgs.push(p);
-        }
-    }
-    pkgs.sort();
-    pkgs.truncate(4);
-    if pkgs.is_empty() {
-        return "true".to_string();
-    }
-    let rects = window_slot_rects();
-    let mut s = String::new();
-    for (i, p) in pkgs.iter().enumerate() {
-        let (l, t, r, b) = rects[i % 4];
-        s.push_str(&format!(
-            r#"F=/data/data/{p}/shared_prefs/{p}_preferences.xml; if [ -f "$F" ]; then U=$(stat -c %u "$F"); G=$(stat -c %g "$F"); M=$(stat -c %a "$F"); sed -i 's/name="app_cloner_current_window_left" value="[0-9]*"/name="app_cloner_current_window_left" value="{l}"/; s/name="app_cloner_current_window_right" value="[0-9]*"/name="app_cloner_current_window_right" value="{r}"/; s/name="app_cloner_current_window_top" value="[0-9]*"/name="app_cloner_current_window_top" value="{t}"/; s/name="app_cloner_current_window_bottom" value="[0-9]*"/name="app_cloner_current_window_bottom" value="{b}"/; s/name="app_cloner_original_window_left" value="[0-9]*"/name="app_cloner_original_window_left" value="{l}"/; s/name="app_cloner_original_window_right" value="[0-9]*"/name="app_cloner_original_window_right" value="{r}"/; s/name="app_cloner_original_window_top" value="[0-9]*"/name="app_cloner_original_window_top" value="{t}"/; s/name="app_cloner_original_window_bottom" value="[0-9]*"/name="app_cloner_original_window_bottom" value="{b}"/' "$F"; chown $U:$G "$F" 2>/dev/null; chmod $M "$F" 2>/dev/null; fi; "#
-        ));
-    }
-    s.push_str("true");
-    s
-}
-
-/// Write the grid slot prefs for all active configured packages on `pad`.
-/// Takes effect on each client's next launch/restart.
-pub fn apply_window_layout(cfg: &Config, pad_code: &str) {
-    let mut pkgs: Vec<String> = cfg
-        .accounts
-        .iter()
-        .filter(|a| cfg.effective_pad(a) == pad_code)
-        .map(|a| a.package_or_default().trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
-    pkgs.sort();
-    pkgs.dedup();
-    if pkgs.is_empty() {
-        return;
-    }
-    let script = layout_window_script(&pkgs);
-    let _ = run_script(cfg, pad_code, &script);
-}
-
 /// Current resumed component (e.g. free.nokaA/com.roblox...), or "".
 pub fn foreground_component(cfg: &Config, pad_code: &str) -> String {
     let script = format!(r#"{FG_DETECT}; echo "$FG""#);
@@ -1047,7 +1067,7 @@ impl Health {
     }
 }
 
-fn focus_component(line: &str) -> String {
+pub(crate) fn focus_component(line: &str) -> String {
     let Some(pos) = line.find("u0 ") else {
         return String::new();
     };
@@ -1093,12 +1113,6 @@ pub fn health_probe(cfg: &Config, pad_code: &str) -> Health {
     health
 }
 
-/// Resume a client's existing task (backgrounded / focus lost) without
-/// restarting its game session.
-pub fn resume_client(cfg: &Config, pad_code: &str, package: &str) {
-    let _ = run_script(cfg, pad_code, &resume_script(package));
-}
-
 /// PNG of the current screen. The root shell's stdout drops outputs over
 /// ~2000 chars, so the screenshot is written next to the app data and read
 /// straight from the filesystem (the engine runs on the phone itself).
@@ -1134,8 +1148,7 @@ pub fn spawn_logcat_events(
     }
     std::thread::spawn(move || {
         let shell = root_shell();
-        let Ok(mut child) = Command::new(shell)
-            .args(["-c", "logcat -v epoch -s Roblox"])
+        let Ok(mut child) = shell_command(shell, "logcat -v epoch -s Roblox")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -1237,12 +1250,22 @@ local function beat()
         local user = tostring(plr.Name)
         local place = 0
         local job = ""
+        -- 1 only if Roblox still has a server and shows no error window.
+        local online = 0
+        pcall(function()
+          local overlay = game:GetService("CoreGui").RobloxPromptGui.promptOverlay
+          local up = game:GetService("NetworkClient"):FindFirstChildOfClass("ClientReplicator") ~= nil
+          for _, window in ipairs(overlay:GetChildren()) do
+            if window.Name == "ErrorPrompt" and window.Visible then up = false end
+          end
+          online = up and 1 or 0
+        end)
         pcall(function() place = game.PlaceId or 0 end)
         pcall(function() job = tostring(game.JobId or "") end)
         counter = counter + 1
         local data = string.format(
-          '{"t":%d,"counter":%d,"place":%d,"user":"%s","job":"%s"}',
-          os.time(), counter, place, user, job
+          '{"t":%d,"counter":%d,"place":%d,"user":"%s","job":"%s","online":%d}',
+          os.time(), counter, place, user, job, online
         )
         if writefile then writefile("monke_exec_" .. user .. ".json", data) end
       end
@@ -1255,6 +1278,59 @@ while true do
   task.wait(0.5)
 end
 "#;
+
+/// Watches for Roblox's own error window (kicked, disconnected, connection or
+/// teleport error) and writes its text while it is on screen. It has its own
+/// file and does not wait for the game: the window can come up while loading.
+pub const PROMPT_LUA: &str = r#"-- Monke Tool: tells Monke about Roblox's error window.
+local Players = game:GetService("Players")
+local function errorWindow()
+  local gui = game:GetService("CoreGui"):FindFirstChild("RobloxPromptGui")
+  local overlay = gui and gui:FindFirstChild("promptOverlay")
+  if not overlay then return nil end
+  for _, window in ipairs(overlay:GetChildren()) do
+    if window.Name == "ErrorPrompt" and window.Visible then
+      local title = window:FindFirstChild("ErrorTitle", true)
+      local message = window:FindFirstChild("ErrorMessage", true)
+      return (title and title.Text or "Error") .. ": " .. (message and message.Text or "")
+    end
+  end
+  return nil
+end
+local seen = 0
+while true do
+  pcall(function()
+    local text = errorWindow()
+    seen = text and seen + 1 or 0
+    local plr = Players.LocalPlayer
+    if seen >= 2 and plr and writefile then
+      text = string.sub(string.gsub(text, "[^%w%p ]+", " "), 1, 160)
+      writefile("monke_prompt_" .. plr.Name .. ".txt", string.format("%d %s", os.time(), text))
+    end
+  end)
+  task.wait(1)
+end
+"#;
+
+/// The file for the autoexec folder: `body` runs now and, through the
+/// executor's `queue_on_teleport`, again after every teleport, also where
+/// autoexec only runs once. The queued copy carries its own source, so it can
+/// queue itself again. Where autoexec runs as well, the second copy in the same
+/// session stops at once; without that there would be one more each teleport.
+fn queued_on_teleport(name: &str, body: &str) -> String {
+    let source = format!(
+        r#"local source = ...
+local env = getgenv and getgenv() or _G
+if env.{name} == game then return end
+env.{name} = game
+local queue = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
+if queue then
+  pcall(queue, "local source = [==[" .. source .. "]=" .. "=] loadstring(source)(source)")
+end
+{body}"#
+    );
+    format!("local source = [==[{source}]==]\nlocal function main(...)\n{source}end\nmain(source)\n")
+}
 
 fn b64(input: &str) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1309,9 +1385,9 @@ pub fn install_heartbeat_script(cfg: &Config, pad_code: &str) -> usize {
     let mut installed = 0;
     for d in &dirs {
         let script = format!(
-            "echo {} | base64 -d > \"{}/monke_heartbeat.lua\" 2>/dev/null && echo ok",
-            b64(HEARTBEAT_LUA),
-            d
+            "echo {} | base64 -d > \"{d}/monke_prompt.lua\" 2>/dev/null; echo {} | base64 -d > \"{d}/monke_heartbeat.lua\" 2>/dev/null && echo ok",
+            b64(&queued_on_teleport("monke_prompt", PROMPT_LUA)),
+            b64(&queued_on_teleport("monke_heartbeat", HEARTBEAT_LUA)),
         );
         if run_script(cfg, pad_code, &script)
             .map(|o| o.contains("ok"))
@@ -1374,6 +1450,8 @@ pub fn write_exec_request(
 #[derive(Clone, Default)]
 pub struct Heartbeat {
     pub t: i64,
+    /// The client itself says it has a server and no error window.
+    pub online: bool,
     pub token: String,
 }
 
@@ -1399,18 +1477,49 @@ pub fn clear_heartbeats(cfg: &Config, pad_code: &str, users: &[String]) {
     }
 }
 
+/// Roblox's error window as [`PROMPT_LUA`] saw it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prompt {
+    pub t: i64,
+    pub text: String,
+}
+
+impl Prompt {
+    /// Still on screen: the script writes every second while it is. A file
+    /// left by the client before a restart is older than this.
+    pub fn is_open(&self, now_secs: i64) -> bool {
+        (now_secs - self.t).abs() <= 8
+    }
+}
+
+const READ_PROMPTS: &str = r#"find /storage/emulated/0 -maxdepth 5 -type f -name 'monke_prompt_*.txt' 2>/dev/null | while read f; do n=${f##*/monke_prompt_}; echo "PROMPT ${n%.txt} $(head -c 200 "$f" 2>/dev/null)"; done; "#;
+
+fn parse_prompts(out: &str) -> std::collections::HashMap<String, Prompt> {
+    let mut map = std::collections::HashMap::<String, Prompt>::new();
+    for line in out.lines().filter_map(|l| l.strip_prefix("PROMPT ")) {
+        let mut parts = line.splitn(3, ' ');
+        let (Some(user), Some(Ok(t))) = (parts.next(), parts.next().map(str::parse::<i64>)) else {
+            continue;
+        };
+        // Two executors can each have a file for the same account.
+        if map.get(user).is_none_or(|p| p.t < t) {
+            let text = parts.next().unwrap_or("").trim().to_string();
+            map.insert(user.to_string(), Prompt { t, text });
+        }
+    }
+    map
+}
+
 /// Read `monke_exec_<user>.json` from every executor workspace on the phone.
-/// Returns user -> stamped heartbeat (timestamp + join token).
+/// Returns user -> stamped heartbeat (timestamp + join token), and the error
+/// windows of all accounts.
 pub fn read_heartbeats(
     cfg: &Config,
     pad_code: &str,
     users: &[String],
-) -> std::collections::HashMap<String, Heartbeat> {
+) -> (std::collections::HashMap<String, Heartbeat>, std::collections::HashMap<String, Prompt>) {
     let mut map = std::collections::HashMap::new();
-    if users.is_empty() {
-        return map;
-    }
-    let mut script = String::new();
+    let mut script = READ_PROMPTS.to_string();
     for u in users {
         let u = u.trim().replace('\'', "");
         if u.is_empty() {
@@ -1421,6 +1530,7 @@ pub fn read_heartbeats(
         ));
     }
     let out = run_script(cfg, pad_code, &script).unwrap_or_default();
+    let prompts = parse_prompts(&out);
     for line in out.lines() {
         let Some(rest) = line.strip_prefix("HB ") else {
             continue;
@@ -1451,6 +1561,9 @@ pub fn read_heartbeats(
         }
         if t > 0 || !token.is_empty() {
             let entry = map.entry(user.to_string()).or_insert_with(Heartbeat::default);
+            if t >= entry.t {
+                entry.online = json.contains("\"online\":1");
+            }
             if t >= entry.t || entry.token.is_empty() {
                 entry.t = t.max(entry.t);
                 if !token.is_empty() {
@@ -1459,7 +1572,7 @@ pub fn read_heartbeats(
             }
         }
     }
-    map
+    (map, prompts)
 }
 
 pub fn detect_accounts(cfg: &Config, pad_code: &str) -> Result<Vec<DetectedApp>, String> {
@@ -1543,16 +1656,14 @@ pub fn truncate(s: &str, max: usize) -> String {
 ///
 /// Roblox only honours the deep link with an explicit `VIEW` action and
 /// activity component, which is why the plain `monkey`/launcher path fails.
-/// Kill every process of a client package by name (pkill), anchored so it
-/// cannot match the shell running it.
-/// Stop one client cleanly: switch away through the foreground guard, verify
-/// it is no longer resumed, then `am force-stop` it. force-stop clears the
+/// Stop one client cleanly: bring another one to the front, then close it
+/// through the guard (`k` in [`FRONT_FNS`]). force-stop clears the
 /// task and AppCloner services in one atomic step (no stale dead task for the
 /// next deep link to collide with, and no PersistentAppService ghost respawn).
 pub fn kill_script(cfg: &Config, package: &str) -> String {
     let pkg = package.trim();
     format!(
-        r#"{}; {FG_REFRESH}; case "$FG" in {pkg}/*) echo "BLOCKED_FOREGROUND {pkg}"; exit 42 ;; esac; am force-stop {pkg} >/dev/null 2>&1; true"#,
+        "{}; k {pkg}; true",
         switch_off_script(cfg, pkg)
     )
 }
@@ -1566,7 +1677,14 @@ pub fn logout_only_script(cfg: &Config, package: &str) -> String {
     let stop = kill_script(cfg, pkg);
     let wait = wait_dead_task_script(pkg);
     format!(
-        r#"{stop}; {wait}; rm -f /data/data/{pkg}/app_webview/Default/Cookies /data/data/{pkg}/app_webview/Default/Cookies-journal /data/data/{pkg}/files/appData/LocalStorage/appStorage.json; am force-stop {pkg} >/dev/null 2>&1; [ -e /data/data/{pkg}/app_webview/Default/Cookies ] && echo "LOGIN_KEPT {pkg}"; true"#
+        r#"{stop}; {wait}; rm -f /data/data/{pkg}/app_webview/Default/Cookies /data/data/{pkg}/app_webview/Default/Cookies-journal /data/data/{pkg}/files/appData/LocalStorage/appStorage.json; k {pkg}; [ -e /data/data/{pkg}/app_webview/Default/Cookies ] && echo "LOGIN_KEPT {pkg}"; true"#
+    )
+}
+
+/// Puts the activity behind the client's launcher icon into `$A`.
+pub fn launcher_step(pkg: &str) -> String {
+    format!(
+        r#"A=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {pkg} 2>/dev/null | tail -1); case "$A" in {pkg}/*) ;; *) A={pkg}/com.roblox.client.startup.LauncherAliasMain ;; esac"#
     )
 }
 
@@ -1574,13 +1692,22 @@ pub fn logout_only_script(cfg: &Config, package: &str) -> String {
 /// Roblox's sign-up / log-in page (the place deep link would not). The clones
 /// use `LauncherAliasMain`, the plain Roblox app another activity, so the
 /// phone is asked which one it is.
-pub fn login_launch_script(package: &str) -> String {
+pub fn login_launch_script(cfg: &Config, package: &str) -> String {
     let pkg = package.trim();
+    let place = crate::clients::place_step(cfg, pkg);
+    let launcher = launcher_step(pkg);
     format!(
-        r#"A=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {pkg} 2>/dev/null | tail -1); case "$A" in {pkg}/*) ;; *) A={pkg}/com.roblox.client.startup.LauncherAliasMain ;; esac; am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$A" >/dev/null 2>&1; i=0; while [ $i -lt 50 ]; do [ -n "$(pidof {pkg})" ] && break; sleep 0.2; i=$((i+1)); done; [ -z "$(pidof {pkg})" ] && echo "OPEN_FAILED {pkg}"; true"#
+        r#"{place}; {launcher}; am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$A" >/dev/null 2>&1; i=0; while [ $i -lt 50 ]; do [ -n "$(pidof {pkg})" ] && break; sleep 0.2; i=$((i+1)); done; [ -z "$(pidof {pkg})" ] && echo "OPEN_FAILED {pkg}"; true"#
     )
 }
 
+
+/// Open Roblox itself in this client, signed in or not, without joining a game: a leftover background process goes
+/// first, so the window settings and the start are clean.
+pub fn open_signed_out_script(cfg: &Config, package: &str) -> String {
+    let pkg = package.trim();
+    format!("{}; {}; {}", kill_script(cfg, pkg), wait_dead_task_script(pkg), login_launch_script(cfg, pkg))
+}
 
 /// Raw kill-all command for a list of packages.
 pub fn kill_all_script(packages: &[String]) -> String {
@@ -1589,11 +1716,11 @@ pub fn kill_all_script(packages: &[String]) -> String {
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
         .collect();
-    let mut out = String::new();
+    // The callers bring Monke to the front first; the guard checks it again
+    // before each client.
+    let mut out = format!("{FRONT_FNS}; ");
     for p in &list {
-        // All kill-all callers foreground Monke first; force-stop the
-        // background clients cleanly (removes tasks + blocks AppCloner ghosts).
-        out.push_str(&format!("am force-stop {p} >/dev/null 2>&1; "));
+        out.push_str(&format!("k {p}; "));
     }
     out.push_str("true");
     out
@@ -1622,60 +1749,55 @@ pub fn monke_foreground_script() -> String {
     s
 }
 
-/// Foreground guard: if the target package is focused, resume the next
-/// configured client (or Monke) through `am start -f 0x10020000`, wait 3
-/// seconds, and let the caller kill the target. Prints BLOCKED_FOREGROUND and
-/// exits 42 when the target still owns the focus.
-pub fn switch_off_script(cfg: &Config, package: &str) -> String {
-    let pkg = package.trim();
-    let mut packages: Vec<String> = Vec::new();
-    for a in &cfg.accounts {
-        let p = a.package_or_default().trim().to_string();
-        if !p.is_empty() && !packages.contains(&p) {
-            packages.push(p);
-        }
-    }
-    let mut ordered: Vec<String> = Vec::new();
-    if let Some(pos) = packages.iter().position(|p| p == pkg) {
-        let n = packages.len();
-        for step in 1..n {
-            ordered.push(packages[(pos + step) % n].clone());
-        }
+/// The clients after `package`, in order, starting over at the first.
+fn next_clients(cfg: &Config, package: &str) -> Vec<String> {
+    let mut all = if cfg.device_mode == crate::model::DeviceMode::LocalShell {
+        crate::clients::installed(cfg)
     } else {
-        for p in &packages {
-            if p != pkg {
-                ordered.push(p.clone());
-            }
-        }
-    }
-    let mut s = String::from(FG_DETECT);
-    s.push_str(&format!(r#"; case "$FG" in {pkg}/*) "#));
-    if !ordered.is_empty() {
-        s.push_str(&format!(
-            r#"for c in {}; do A=$(dumpsys activity activities 2>/dev/null | grep -oE "u0 $c/[A-Za-z0-9_.]+" | head -1 | cut -d' ' -f2); case "$A" in ""|*/ActivityProtocolLaunch) continue;; esac; am start -f 0x10020000 -n "$A" >/dev/null 2>&1; i=0; while [ $i -lt 15 ]; do "#,
-            ordered.join(" ")
-        ));
-        s.push_str(FG_REFRESH);
-        s.push_str(r#"; case "$FG" in "#);
-        s.push_str(pkg);
-        s.push_str(r#"/*) sleep 0.2; i=$((i+1));; *) break;; esac; done; case "$FG" in "#);
-        s.push_str(pkg);
-        s.push_str(r#"/*) ;; *) break;; esac; done; "#);
-    }
-    s.push_str(r#"case "$FG" in "#);
-    s.push_str(pkg);
-    s.push_str(r#"/*) am start -f 0x10020000 -n com.monke.tool/.MainActivity >/dev/null 2>&1; i=0; while [ $i -lt 15 ]; do "#);
-    s.push_str(FG_REFRESH);
-    s.push_str(r#"; case "$FG" in "#);
-    s.push_str(pkg);
-    s.push_str(r#"/*) sleep 0.2; i=$((i+1));; *) break;; esac; done;; esac; "#);
-    s.push_str(FG_REFRESH);
-    s.push_str(r#"; case "$FG" in "#);
-    s.push_str(pkg);
-    s.push_str(r#"/*) echo "BLOCKED_FOREGROUND "#);
-    s.push_str(pkg);
-    s.push_str(r#""; exit 42 ;; esac ;; esac"#);
-    s
+        cfg.accounts.iter().map(|a| a.package_or_default().trim().to_string()).collect()
+    };
+    all.retain(|p| !p.is_empty() && p != package);
+    all.sort();
+    all.dedup();
+    let after = all.iter().filter(|p| p.as_str() > package).count();
+    let len = all.len();
+    all.rotate_left(len - after);
+    all
+}
+
+/// Shell functions: `f` reads the app in front into `$FG`, `w pkg` waits until
+/// that is `pkg` (max 3 s), `a pkg` finds the screen to resume into `$A`, `r pkg`
+/// brings an open client to the front and tells whether it got there. A Roblox
+/// popup owns the focus without naming its app, hence mFocusedApp.
+///
+/// `k pkg` is the only way anything here closes a client. Closing the app in
+/// front closes every app on these phones, so it looks right before each close
+/// (`z`): neither the focus nor the app Android runs in front, which follows the
+/// focus with a delay, may be this client, and some other app has to be there.
+/// It waits for that, then brings Monke forward (`m`), and rather than close a
+/// client in front it prints BLOCKED_FOREGROUND and ends the script with 42.
+const FRONT_FNS: &str = r#"f() { FG=$(dumpsys window 2>/dev/null | grep -E "mCurrentFocus|mFocusedApp" | grep -oE "u[0-9]+ [A-Za-z0-9_.]+/[A-Za-z0-9_.]+" | head -1 | cut -d' ' -f2); }; w() { i=0; while [ $i -lt 15 ]; do f; case "$FG" in $1/*) return 0;; esac; sleep 0.2; i=$((i+1)); done; return 1; }; a() { A=$(dumpsys activity activities 2>/dev/null | grep -oE "u0 $1/[A-Za-z0-9_.]+" | grep -v ActivityProtocolLaunch | head -1 | cut -d' ' -f2); [ -n "$(pidof $1)" ] && [ -n "$A" ]; }; r() { a $1 || return 1; am start -f 0x10020000 -n "$A" >/dev/null 2>&1; w $1; }; m() { am start -f 0x10020000 -n com.monke.tool/.MainActivity >/dev/null 2>&1; w com.monke.tool; }; z() { S=$(dumpsys window 2>/dev/null | grep -E "mCurrentFocus|mFocusedApp"; dumpsys activity activities 2>/dev/null | grep -E "^ *ResumedActivity:"); case "$S" in *" $1/"*) return 1;; *" u0 "*/*) return 0;; esac; [ -z "$(pidof $1)" ]; }; k() { for n in 1 2 3 4 5 6 7 8 9 10 11 12; do if z $1; then am force-stop $1 >/dev/null 2>&1; return 0; fi; [ $n = 6 ] && m; sleep 0.3; done; echo "BLOCKED_FOREGROUND $1"; exit 42; }"#;
+
+/// Bring open clients to the front, one after another. The one someone is in
+/// goes last, so it keeps the focus.
+pub fn front_script(packages: &[String]) -> String {
+    format!(
+        r#"{FRONT_FNS}; f; F=${{FG%%/*}}; L=""; E=""; for c in {}; do if [ "$c" = "$F" ]; then E=$c; else L="$L $c"; fi; done; for c in $L $E; do if a $c; then r $c || echo "NOT_FRONT $c"; else echo "NOT_OPEN $c"; fi; done"#,
+        packages.join(" ")
+    )
+}
+
+/// Before a client is closed, another one always comes to the front: the open
+/// client someone is in, else the next open one, else Monke. That it is done
+/// every time, and not only when the target seems to have the focus, is on
+/// purpose: a Roblox popup owns the focus without naming its app. A target
+/// that is not running changes nothing.
+fn switch_off_script(cfg: &Config, package: &str) -> String {
+    let pkg = package.trim();
+    let others = next_clients(cfg, pkg).join(" ");
+    format!(
+        r#"{FRONT_FNS}; f; case "$FG" in {pkg}/*) Y=1;; *) Y=$(pidof {pkg});; esac; if [ -n "$Y" ]; then N=""; O="{others}"; for c in ${{FG%%/*}} $O; do case " $O " in *" $c "*) ;; *) continue;; esac; r $c && N=$c && break; done; [ -z "$N" ] && m; fi"#
+    )
 }
 
 /// After killing a client, wait for Android to finish removing its dead task
@@ -1683,7 +1805,7 @@ pub fn switch_off_script(cfg: &Config, package: &str) -> String {
 /// `proc died without state saved` cleanup is still in flight makes ActivityManager
 /// reuse the dying task ("bringingFoundTaskToFront"), then remove it — the
 /// launch is lost and only AppCloner's PersistentAppService process survives.
-fn wait_dead_task_script(package: &str) -> String {
+pub fn wait_dead_task_script(package: &str) -> String {
     let pkg = package.trim();
     format!(
         r#"i=0; while [ $i -lt 50 ]; do T=$(am stack list 2>/dev/null | grep -a "taskId=.*: {pkg}/" | head -1); [ -z "$T" ] && break; sleep 0.2; i=$((i+1)); done"#
@@ -1736,8 +1858,9 @@ pub fn join_command(cfg: &Config, package: &str, server: &str, force_stop: bool)
         // gone, wait for task cleanup, then open the deep link.
         let stop = kill_script(cfg, pkg);
         let wait = wait_dead_task_script(pkg);
+        let place = crate::clients::place_step(cfg, pkg);
         format!(
-            "{stop}; {wait}; am start -a android.intent.action.VIEW -n {target} -d {data}; {focus}"
+            "{stop}; {wait}; {place}; am start -a android.intent.action.VIEW -n {target} -d {data}; {focus}"
         )
     } else {
         // Cold launch joins directly with the deep link.
@@ -1750,10 +1873,15 @@ pub fn join_command(cfg: &Config, package: &str, server: &str, force_stop: bool)
 /// No MAIN/ActivityNativeMain step.
 pub fn launch_sequence(cfg: &Config, package: &str, server: &str) -> String {
     let pkg = package.trim();
+    // Nothing to join: leave a client that runs alone.
+    if crate::model::parse_target(server).is_empty() {
+        return join_command(cfg, pkg, server, false);
+    }
     format!(
-        "{}; {}; {}",
+        "{}; {}; {}; {}",
         kill_script(cfg, pkg),
         wait_dead_task_script(pkg),
+        crate::clients::place_step(cfg, pkg),
         join_command(cfg, pkg, server, false)
     )
 }
@@ -1876,7 +2004,23 @@ pub fn telemetry(cfg: &Config, pad_code: &str, name: &str) -> Result<Telemetry, 
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientProbe, ClientState};
+
+    #[test]
+    fn every_kind_of_su_gets_the_script_as_one_argument() {
+        assert_eq!(shell_argv("su", "id; ls"), ["su", "-c", "id; ls"]);
+        assert_eq!(shell_argv("su 0 sh", "id; ls"), ["su", "0", "sh", "-c", "id; ls"]);
+    }
+
+    #[test]
+    fn the_root_message_names_what_the_phone_said() {
+        let gone = |c: &str| (c.to_string(), "No such file or directory (os error 2)".to_string());
+        let denied = ("su".to_string(), "Permission denied".to_string());
+        let r = RootReport { shell: None, failures: vec![gone("/system/bin/vu"), denied] };
+        assert_eq!(r.summary(), "no root (su: Permission denied)");
+        let r = RootReport { shell: None, failures: vec![gone("su")] };
+        assert!(r.summary().contains("no su program"));
+    }
+    use super::{ClientProbe, ClientState, RootReport, shell_argv};
 
     #[test]
     fn cookie_ends_where_the_next_database_column_starts() {
@@ -1947,6 +2091,46 @@ mod tests {
     }
 
     #[test]
+    fn error_windows_are_read_and_expire() {
+        let out = "PROMPT ZielVer1 1000 Disconnected: You were kicked (Error Code: 267)\nPROMPT ZielVer1 990 old\nPROMPT ZielVer2 \nPROMPT x y z\nHB ZielVer1 1000 {}\n";
+        let p = super::parse_prompts(out);
+        assert_eq!(p.len(), 1);
+        let p = &p["ZielVer1"];
+        assert_eq!(p.text, "Disconnected: You were kicked (Error Code: 267)");
+        assert!(p.is_open(1006) && !p.is_open(1009), "left from before a restart");
+        // The real script on a real file.
+        let dir = std::env::temp_dir().join(format!("monke-prompt-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Arceus X/Workspace")).unwrap();
+        std::fs::write(dir.join("Arceus X/Workspace/monke_prompt_A_b1.txt"), "1000 Teleport Failed: it's full").unwrap();
+        let script = super::READ_PROMPTS.replace("/storage/emulated/0", &dir.to_string_lossy().replace('\\', "/"));
+        let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = super::parse_prompts(&String::from_utf8_lossy(&out.stdout));
+        assert_eq!(p["A_b1"], super::Prompt { t: 1000, text: "Teleport Failed: it's full".into() });
+    }
+
+    /// Every line the parser counts as an error must get past the phone's filter.
+    #[test]
+    fn the_phone_sends_error_lines_but_not_script_output() {
+        use std::io::Write;
+        let keep = [
+            "Sending disconnect with reason: 267", "Disconnect reason received: 277", "Lost connection with reason", "You were kicked (Error Code: 267)",
+            "Disconnection Notification. Reason: 1", "(ID = 17: Connection attempt failed)", "Teleport Failed (Error Code: 773)", "Failed to connect to the experience. No response from server.", "Connection accepted from 128.116.33.33|65395", "Assigned peer id = 5", "raiseTeleportInitFailedEvent",
+        ];
+        let line = |tag: &str, t: &str| format!("2026-12-21T18:00:00.000Z,1.0,t,6 [FLog::{tag}] {t}");
+        let mut input: String = keep.iter().map(|t| line("Network", t) + "\n").collect();
+        input += &keep.iter().map(|t| line("CreatorOutput", t) + "\n").collect::<String>();
+        let prog = format!("$0 !~ /Log::Creator/ && $0 ~ /{}/", super::LOG_MARKERS);
+        let mut child = std::process::Command::new("awk").arg(prog).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+        assert_eq!(out.lines().count(), keep.len(), "{out}");
+        for l in out.lines() {
+            assert!(crate::logscan::parse_line(1.0, l).is_some(), "{l}");
+        }
+    }
+
+    #[test]
     fn probe_scripts_stay_small_and_watch_markers() {
         for incremental in [true, false] {
             let s = super::probe_script(&["free.nokaA", "free.nokaB"], &["free.nokaB"], incremental);
@@ -1964,10 +2148,62 @@ mod tests {
         }
     }
 
+    /// Runs the real script with stand-ins for the phone's commands.
+    #[test]
+    fn no_line_is_lost_when_four_clients_log_at_once() {
+        let dir = std::env::temp_dir().join(format!("monke-probe-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let tmp = dir.to_string_lossy().replace('\\', "/");
+        let pkgs = ["free.nokaA", "free.nokaB", "free.nokaC", "free.nokaD"];
+        let tool = |name: &str, body: &str| std::fs::write(dir.join("bin").join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+        tool("pidof", "case $1 in *A) echo 11;; *B) echo 12;; *C) echo 13;; *D) echo 14;; esac");
+        tool("dumpsys", &pkgs.map(|p| format!("echo 'x u0 {p}/com.roblox.client.ActivityNativeMain t1'")).join("; "));
+        tool("logcat", "cat \"$FAKE_LOG\"");
+        let line = |i: usize| {
+            format!("179787829{i}.500  1  2 I Roblox  : 2026-12-21T18:13:50.941Z,25.94{i},43296d50,6 [FLog::Output] ! Joining game '5bc8cee1-ab27-4c3b-894f-1d69b5110af8' place 8304191830 at 10.47.6.80 and more text that is cut off at the end")
+        };
+        let log = dir.join("log");
+        std::fs::write(&log, (1..=7).map(|i| line(i) + "\n").collect::<String>()).unwrap();
+        let script = super::probe_script(&pkgs, &pkgs, true).replace("/data/local/tmp", &tmp).replace("$(stat -c %Y /proc/$pid 2>/dev/null)", "0");
+        let warm = super::probe_script(&pkgs, &[], true).replace("/data/local/tmp", &tmp).replace("$(stat -c %Y /proc/$pid 2>/dev/null)", "0");
+        let mut seen = std::collections::HashMap::<String, usize>::new();
+        for round in 0..5 {
+            let full = format!("PATH=$(cd '{tmp}/bin' && pwd):$PATH; {}", if round == 0 { &script } else { &warm });
+            let out = std::process::Command::new("sh").args(["-c", &full]).env("FAKE_LOG", &log).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            let out = String::from_utf8_lossy(&out.stdout).to_string();
+            assert!(err.is_empty(), "{err}");
+            assert!(out.len() < 1750, "{} bytes", out.len());
+            assert!(round > 0 || (out.contains("STATE|free.nokaA|ok") && out.contains("NEW|free.nokaA")), "{out}");
+            for l in out.lines().filter(|l| l.starts_with("EV|")) {
+                let f: Vec<&str> = l.splitn(4, '|').collect();
+                assert!(matches!(crate::logscan::parse_line(1.0, f[3]).map(|e| e.kind), Some(crate::logscan::EventKind::Join { place, .. }) if place == "8304191830"), "{l}");
+                *seen.entry(f[1].into()).or_default() += 1;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(pkgs.map(|p| seen.get(p).copied().unwrap_or(0)), [7; 4]);
+    }
+
+    #[test]
+    fn clients_left_out_of_an_answer_are_asked_again() {
+        let all = ["a", "b", "c"].map(String::from);
+        let one = |left: &[String]| Ok(left.iter().take(1).map(|p| (p.clone(), ())).collect());
+        assert_eq!(super::ask_until_all_answered(&all, one).unwrap().len(), 3);
+        // One that never answers does not hang the caller.
+        let mut calls = 0;
+        let not_c = |left: &[String]| {
+            calls += 1;
+            Ok(left.iter().filter(|p| *p != "c").map(|p| (p.clone(), ())).collect())
+        };
+        assert_eq!(super::ask_until_all_answered(&all, not_c).unwrap().len(), 2);
+        assert_eq!(calls, 2);
+    }
+
     #[test]
     fn cold_packages_ignore_the_cursor_file() {
         let s = super::probe_script(&["free.nokaA", "free.nokaB"], &["free.nokaA"], true);
-        assert!(s.starts_with("COLD=\" free.nokaA \"; "));
+        assert!(s.starts_with("COLD=\" free.nokaA \"; SUM=0; "));
         assert!(s.contains(r#"case "$COLD" in *" $p "*) CP="";; esac"#));
         // A package with a session view keeps its cursor.
         let warm = super::probe_script(&["free.nokaA"], &[], true);
@@ -1987,21 +2223,6 @@ mod tests {
         let mut cfg: crate::model::Config = serde_json::from_str("{}").unwrap();
         cfg.accounts = accs;
         cfg
-    }
-
-    #[test]
-    fn window_layout_slots_cover_quadrants_and_write_prefs() {
-        let r = super::window_slot_rects();
-        assert_eq!(r[0], (0, 80, 800, 470));
-        assert_eq!(r[1], (800, 80, 1600, 470));
-        assert_eq!(r[2], (0, 510, 800, 900));
-        assert_eq!(r[3], (800, 510, 1600, 900));
-        let script =
-            super::layout_window_script(&["free.nokaB".into(), "free.nokaA".into()]);
-        assert!(script.contains("app_cloner_current_window_left\" value=\"0\""));
-        assert!(script.contains("app_cloner_current_window_left\" value=\"800\""));
-        assert!(script.contains("chown $U:$G"));
-        assert!(script.contains("free.nokaA_preferences.xml"));
     }
 
     #[test]
@@ -2028,13 +2249,16 @@ mod tests {
         }
         let sw = super::switch_off_script(&cfg, "free.nokaA");
         assert!(sw.contains("-f 0x10020000"));
-        assert!(sw.contains("for c in free.nokaB"));
+        assert!(sw.contains("O=\"free.nokaB\""));
         assert!(sw.contains("sleep 0.2"));
         assert!(!sw.contains("sleep 3"));
-        assert!(sw.contains("BLOCKED_FOREGROUND free.nokaA"));
+        assert!(sw.contains("BLOCKED_FOREGROUND $1"));
         assert!(sw.contains("exit 42"));
         let kill = super::kill_script(&cfg, "free.nokaA");
-        assert!(kill.contains("am force-stop free.nokaA"));
+        assert!(kill.ends_with("k free.nokaA; true"));
+        for s in scripts.iter().chain([&super::logout_only_script(&cfg, "free.nokaA"), &super::kill_all_script(&["free.nokaA".into()])]) {
+            assert_eq!(s.matches("force-stop").count(), s.matches("k() {").count(), "only the guard closes: {s}");
+        }
         let mfg = super::monke_foreground_script();
         assert!(mfg.contains("-f 0x10020000"));
         assert!(mfg.contains(".MainActivity"));
@@ -2050,6 +2274,126 @@ mod tests {
         ]);
         assert!(super::switch_off_script(&cfg4, "free.nokaA").len() < 4096);
         assert!(super::kill_script(&cfg4, "free.nokaA").len() < 4096);
+        assert_eq!(super::next_clients(&cfg4, "free.nokaC"), ["free.nokaD", "free.nokaA", "free.nokaB"]);
+        assert_eq!(super::next_clients(&cfg4, "free.nokaD"), ["free.nokaA", "free.nokaB", "free.nokaC"]);
+    }
+
+    /// Printed for a run in a real Lua: `cargo test lua_scripts -- --nocapture`.
+    #[test]
+    fn lua_scripts_can_be_quoted_and_queue_themselves() {
+        for (name, body) in [("monke_prompt", super::PROMPT_LUA), ("monke_heartbeat", super::HEARTBEAT_LUA)] {
+            let lua = super::queued_on_teleport(name, body);
+            assert_eq!(lua.matches("[==[").count(), 3, "the quote and both copies of the queue line");
+            assert_eq!(lua.matches("]==]").count(), 1, "nothing inside may end the quote");
+            assert_eq!(lua.matches(body).count(), 2);
+            println!("\u{1}{name}\u{2}{lua}\u{3}");
+        }
+    }
+
+    /// Runs a script with stand-ins for the phone's commands. Takes the script,
+    /// the open clients and what has the focus; answers with what was started
+    /// or stopped, and the output. A file `stuck` makes every start fail.
+    fn stand_in_phone(name: &str) -> (std::path::PathBuf, impl Fn(&str, &str, &str) -> (String, String)) {
+        let dir = std::env::temp_dir().join(format!("monke-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let tool = |name: &str, body: &str| std::fs::write(dir.join("bin").join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+        tool("pidof", r#"grep -q "^$1$" "$PHONE/run" && echo 1; true"#);
+        // `lag`: how many more reads still show the old app as running in front.
+        tool("dumpsys", r#"case $1 in window) cat "$PHONE/focus";; *) n=$(cat "$PHONE/lag" 2>/dev/null || echo 0); if [ $n -gt 0 ]; then echo $((n-1)) > "$PHONE/lag"; else sed 's/.*u0 /  ResumedActivity: ActivityRecord{3 u0 /' "$PHONE/focus" > "$PHONE/resumed"; fi; cat "$PHONE/resumed" 2>/dev/null; sed 's|.*|  * Hist #0: ActivityRecord{1 u0 &/com.roblox.client.ActivityProtocolLaunch t1}\n  * Hist #1: ActivityRecord{2 u0 &/com.roblox.client.ActivityNativeMain t1}|' "$PHONE/run";; esac"#);
+        tool("am", r#"[ $1 = stack ] && exit
+[ $1 = force-stop ] && cat "$PHONE/focus" "$PHONE/resumed" 2>/dev/null | grep -q " $2/" && echo "IN FRONT:" >> "$PHONE/log"
+echo "$1 $5$([ $1 = force-stop ] && echo $2)" >> "$PHONE/log"
+[ $1 = start ] && [ ! -e "$PHONE/stuck" ] && echo "mCurrentFocus=Window{9 u0 $5}" > "$PHONE/focus"; true"#);
+        let at = dir.clone();
+        let tmp = dir.to_string_lossy().replace('\\', "/");
+        let run = move |script: &str, running: &str, focus: &str| {
+            let script = script.replace("-lt 15", "-lt 2");
+            std::fs::write(dir.join("run"), running.split(' ').map(|c| format!("free.noka{c}\n")).collect::<String>()).unwrap();
+            std::fs::write(dir.join("focus"), focus).unwrap();
+            std::fs::write(dir.join("log"), "").unwrap();
+            std::fs::write(dir.join("resumed"), focus.replace("mCurrentFocus=Window", "  ResumedActivity: ActivityRecord")).unwrap();
+            let full = format!("PATH=$(cd '{tmp}/bin' && pwd):$PATH; {script}");
+            let out = std::process::Command::new("sh").args(["-c", &full]).env("PHONE", &tmp).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            assert!(err.is_empty(), "{err}");
+            let log = std::fs::read_to_string(dir.join("log")).unwrap().replace("/com.roblox.client.ActivityNativeMain", "").replace("free.noka", "");
+            (log.lines().map(str::trim).collect::<Vec<_>>().join(", "), String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        (at, run)
+    }
+
+    fn on(client: &str) -> String {
+        format!("mCurrentFocus=Window{{1 u0 free.noka{client}/com.roblox.client.ActivityNativeMain}}\n")
+    }
+
+    #[test]
+    fn clients_come_to_the_front_one_or_all() {
+        let (dir, run) = stand_in_phone("front");
+        let one = super::front_script(&["free.nokaB".into()]);
+        let all = super::front_script(&["A", "B", "C", "D"].map(|c| format!("free.noka{c}")));
+        assert!(all.len() < 4096);
+        let ok = |log: &str| (log.to_string(), String::new());
+        let monke = "mCurrentFocus=Window{1 u0 com.monke.tool/com.monke.tool.MainActivity}\n";
+        assert_eq!(run(&one, "A B", &on("A")), ok("start B"));
+        assert_eq!(run(&one, "A B", monke), ok("start B"));
+        assert_eq!(run(&one, "A", &on("A")), (String::new(), "NOT_OPEN free.nokaB".into()));
+        assert_eq!(run(&all, "A B C D", monke), ok("start A, start B, start C, start D"));
+        assert_eq!(run(&all, "A B C D", &on("B")), ok("start A, start C, start D, start B"), "the one in use stays on top");
+        std::fs::write(dir.join("stuck"), "").unwrap();
+        assert_eq!(run(&one, "A B", &on("A")).1, "NOT_FRONT free.nokaB");
+        assert_eq!(super::script_failure("NOT_FRONT free.nokaB\n").unwrap(), "free.nokaB did not come to the front");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_a_client_always_brings_the_next_one_forward_first() {
+        let (dir, phone) = stand_in_phone("close");
+        let cfg = cfg_with(&[("a", "free.nokaA"), ("b", "free.nokaB"), ("c", "free.nokaC"), ("d", "free.nokaD")]);
+        let script = super::kill_script(&cfg, "free.nokaA");
+        let run = |running: &str, focus: &str| phone(&script, running, focus);
+        let popup = "  mCurrentFocus=Window{1 u0 PopupWindow:77}\n  mFocusedApp=ActivityRecord{2 u0 free.nokaA/com.roblox.client.ActivityNativeMain t5}\n";
+        let monke = "mCurrentFocus=Window{1 u0 com.monke.tool/com.monke.tool.MainActivity}\n";
+        let ok = |log: &str| (log.to_string(), String::new());
+        assert_eq!(run("A B C D", &on("A")), ok("start B, force-stop A"));
+        assert_eq!(run("A B C D", popup), ok("start B, force-stop A"), "a popup has the focus");
+        assert_eq!(run("A B C D", "mCurrentFocus=null\n"), ok("start B, force-stop A"), "nothing has the focus");
+        assert_eq!(run("A B C D", monke), ok("start B, force-stop A"), "closed from inside Monke");
+        assert_eq!(run("A C D", &on("A")), ok("start C, force-stop A"), "B is closed and stays closed");
+        assert_eq!(run("A B C D", &on("C")), ok("start C, force-stop A"), "the client someone is in stays in front");
+        assert_eq!(run("A", &on("A")), ok("start com.monke.tool/.MainActivity, force-stop A"), "no other client");
+        assert_eq!(run("B C", &on("C")), ok("force-stop A"), "it was not running");
+        std::fs::write(dir.join("stuck"), "").unwrap();
+        let (log, out) = run("A B", &on("A"));
+        assert_eq!(out, "BLOCKED_FOREGROUND free.nokaA");
+        assert!(!log.contains("force-stop"), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Closing the app in front closes every app on these phones.
+    #[test]
+    fn nothing_is_closed_while_it_is_in_front() {
+        let (dir, run) = stand_in_phone("guard");
+        let cfg = cfg_with(&[("a", "free.nokaA"), ("b", "free.nokaB")]);
+        let kill = super::kill_script(&cfg, "free.nokaA");
+        // The focus has moved on, but Android still runs A in front.
+        std::fs::write(dir.join("lag"), "3").unwrap();
+        assert_eq!(run(&kill, "A B", &on("A")).0.matches("IN FRONT").count(), 0, "still running in front");
+        std::fs::write(dir.join("lag"), "99").unwrap();
+        let (log, out) = run(&kill, "A B", &on("A"));
+        assert_eq!(out, "BLOCKED_FOREGROUND free.nokaA");
+        assert!(!log.contains("force-stop"), "{log}");
+        std::fs::remove_file(dir.join("lag")).unwrap();
+        // It comes back to the front between the two closes of a log out.
+        let rm = dir.join("bin").join("rm");
+        std::fs::write(&rm, format!("#!/bin/sh\nprintf '%s' '{}' > \"$PHONE/focus\"\n", on("A"))).unwrap();
+        let (log, _) = run(&super::logout_only_script(&cfg, "free.nokaA"), "A B", &on("A"));
+        assert!(!log.contains("IN FRONT"), "{log}");
+        assert_eq!(log.matches("force-stop A").count(), 2, "{log}");
+        // "Close all": one of them covers Monke again.
+        let all = super::kill_all_script(&["free.nokaA".into(), "free.nokaB".into()]);
+        let (log, out) = run(&all, "A B", &on("B"));
+        assert_eq!((log.as_str(), out.as_str()), ("force-stop A, start com.monke.tool/.MainActivity, force-stop B", ""));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2077,7 +2421,8 @@ mod tests {
             ("restart", super::join_command(&cfg, "free.nokaB", "8304191830", true)),
             ("launch", super::launch_sequence(&cfg, "free.nokaB", "8304191830")),
             ("logout", super::logout_only_script(&cfg, "free.nokaB")),
-            ("open_login", super::login_launch_script("free.nokaB")),
+            ("open_login", super::login_launch_script(&cfg, "free.nokaB")),
+            ("open_signed_out", super::open_signed_out_script(&cfg, "free.nokaB")),
             ("close", super::close_clients_script(&["free.nokaA".into(), "free.nokaB".into()])),
             ("probe", super::probe_script(&["free.nokaA", "free.nokaB"], &["free.nokaA"], true)),
             ("probe_tail", super::probe_script(&["free.nokaA"], &[], false)),
@@ -2113,8 +2458,8 @@ mod tests {
     fn close_foregrounds_monke_before_any_force_stop() {
         let s = super::close_clients_script(&["free.nokaA".into(), "free.nokaB".into()]);
         let fg = s.find("BLOCKED_FOREGROUND monke").unwrap();
-        assert!(fg < s.find("am force-stop free.nokaA").unwrap());
-        assert!(s.contains("am force-stop free.nokaB"));
+        assert!(fg < s.find("k free.nokaA;").unwrap());
+        assert!(s.contains("k free.nokaB;"));
         assert!(s.len() < 4096);
     }
 

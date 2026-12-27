@@ -95,7 +95,7 @@ internal enum class Tone(val color: Color) {
 internal fun toneOf(status: String, running: Boolean): Tone = when (status) {
     "In game", "Online" -> Tone.Ok
     "Launching", "Restarting", "Starting", "Teleporting" -> Tone.Move
-    "Idle" -> Tone.Idle
+    "Idle", "Open" -> Tone.Idle
     "Offline" -> if (running) Tone.Bad else Tone.Idle
     else -> Tone.Bad
 }

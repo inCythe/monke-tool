@@ -21,11 +21,13 @@ internal data class Acc(
     val exec: String = "",
     val timer: String = "",
     val userId: String = "",
+    /** The client's app is running, whatever the account's status says. */
+    val open: Boolean = false,
 )
 
 internal data class LogLine(val at: String, val level: String, val msg: String)
 
-internal data class LiveTel(val usedMb: Int = 0, val totalMb: Int = 0, val ramPct10: Int = 0, val cpuPct: Int = 0)
+internal data class LiveTel(val usedMb: Int = 0, val totalMb: Int = 0, val ramPct10: Int = 0, val cpuPct: Int = 0, val diskPct: Int = 0)
 
 /** Countdown anchored to the last timer value the engine sent; the UI ticks it
  *  locally so it counts down smoothly instead of jumping every poll. */
@@ -40,15 +42,24 @@ internal fun readStat(): Stat {
     return if (p.size >= 4) Stat(p[0], p[1], p[2], p[3] == 1, p.getOrNull(4) ?: 0) else Stat()
 }
 
+/** In the order of the clients: A, B, C, … */
 internal fun readAccounts(): List<Acc> =
     runCatching { Native.accounts() }.getOrDefault("")
         .split(RS).filter { it.isNotBlank() }.mapNotNull { rec ->
             val f = rec.split(US)
             if (f.size >= 4) {
-                Acc(f[0], f[1], f[2], f[3], f.getOrNull(4)?.trim().orEmpty(), f.getOrNull(5)?.trim().orEmpty())
+                Acc(f[0], f[1], f[2], f[3], f.getOrNull(4)?.trim().orEmpty(), f.getOrNull(5)?.trim().orEmpty(), open = f.getOrNull(6)?.trim() == "1")
             } else {
                 null
             }
+        }.sortedBy { it.pkg }
+
+/** Clients nobody is signed in to. */
+internal fun readOthers(): List<Client> =
+    runCatching { Native.otherClients() }.getOrDefault("")
+        .split(RS).filter { it.isNotBlank() }.mapNotNull { rec ->
+            val f = rec.split(US)
+            if (f.size >= 2) Client(f[0], null, f[1], open = f[1] != "Closed") else null
         }
 
 internal fun readFound(): List<Acc> =
@@ -68,7 +79,11 @@ internal fun readLogs(): List<LogLine> =
 internal fun readLiveTel(): LiveTel {
     val p = runCatching { Native.liveTelemetry() }.getOrDefault("").split("|")
     fun n(i: Int) = p.getOrNull(i)?.trim()?.toIntOrNull() ?: 0
-    return LiveTel(n(0), n(1), n(2), n(3))
+    val disk = runCatching {
+        val s = android.os.StatFs(android.os.Environment.getDataDirectory().path)
+        (100 - s.availableBytes * 100 / s.totalBytes).toInt()
+    }.getOrDefault(0)
+    return LiveTel(n(0), n(1), n(2), n(3), disk)
 }
 
 /** Monitoring session uptime label: 1h 2m / 5m 12s / 12s. */

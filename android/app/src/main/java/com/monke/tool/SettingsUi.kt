@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -71,9 +72,11 @@ private class SettingsForm {
     var execCheck by mutableStateOf(true)
     /** Saved but not shown: the engine does not use `max_failures` today. */
     var failures by mutableStateOf("5")
-    var lowMem by mutableStateOf("8")
-    var focusGuard by mutableStateOf(true)
-    var checkBan by mutableStateOf(true)
+    var lowMem by mutableStateOf("0")
+    var checkBan by mutableStateOf(false)
+    var checkLocked by mutableStateOf(true)
+    var panel by mutableStateOf(true)
+    var autoLayout by mutableStateOf(true)
     var webhook by mutableStateOf("")
     var webhookInterval by mutableStateOf("300")
     var webhookPing by mutableStateOf("")
@@ -100,9 +103,11 @@ private class SettingsForm {
         execWait = o.optLong("exec_wait_s", 180).toString()
         execCheck = o.optBoolean("exec_check", true)
         failures = o.optInt("max_failures", 5).toString()
-        lowMem = o.optInt("low_mem_pct", 8).toString()
-        focusGuard = o.optBoolean("focus_guard", true)
-        checkBan = o.optBoolean("check_ban", true)
+        lowMem = o.optInt("low_mem_pct", 0).toString()
+        checkBan = o.optBoolean("check_ban", false)
+        checkLocked = o.optBoolean("check_locked", true)
+        panel = o.optBoolean("panel", true)
+        autoLayout = o.optBoolean("auto_layout", true)
         webhook = o.optString("webhook_url", "")
         webhookInterval = o.optLong("webhook_interval_s", 300).toString()
         webhookPing = o.optString("webhook_ping", "")
@@ -134,9 +139,11 @@ private class SettingsForm {
             .put("exec_wait_s", l(execWait, 180))
             .put("exec_check", execCheck)
             .put("max_failures", i(failures, 5))
-            .put("low_mem_pct", i(lowMem, 8))
-            .put("focus_guard", focusGuard)
+            .put("low_mem_pct", i(lowMem, 0))
             .put("check_ban", checkBan)
+            .put("check_locked", checkLocked)
+            .put("panel", panel)
+            .put("auto_layout", autoLayout)
             .put("webhook_url", webhook.trim())
             .put("webhook_interval_s", l(webhookInterval, 300))
             .put("webhook_ping", webhookPing.trim())
@@ -157,10 +164,13 @@ private class SettingsForm {
 
 private enum class Group(val title: String, val icon: Ico) {
     Game("Game", Ico.Gamepad),
+    Clients("Clients", Ico.Grid),
     Launch("Launching", Ico.Play),
     Monitor("Monitoring", Ico.Activity),
     Discord("Discord", Ico.Bell),
     Display("Display", Ico.Phone),
+    Inside("Inside Monke", Ico.Scan),
+    Update("Update", Ico.Download),
 }
 
 @Composable
@@ -251,12 +261,24 @@ internal fun SettingsPage(model: AppModel) {
         state = if (err.isEmpty()) "Saved" else err
     }
 
+    // Leaving the page within those 600 ms must not lose the edit.
+    DisposableEffect(Unit) {
+        onDispose {
+            val left = if (loaded) f.changes() else JSONObject()
+            if (left.length() > 0) model.scope.launch(Dispatchers.IO) { runCatching { Native.saveSettings(left.toString()) } }
+        }
+    }
+
     val groupRows: @Composable () -> Unit = {
         when (group) {
             Group.Game -> Rows(
                 { TextRow("Place ID or server link", "Where every account joins", f.place, "8304191830") { v -> edit { f.place = v } } },
                 { NumberRow("Restart all clients every", "Closes and relaunches every client. 0 turns it off.", f.killAfter, "180", "min") { v -> edit { f.killAfter = v } } },
                 { SwitchRow("Close clients before the first launch", "Gives monitoring a clean start", f.kills) { v -> edit { f.kills = v } } },
+            )
+            Group.Clients -> Rows(
+                { SwitchRow("Side panel", "Buttons for every client, at the right edge, while monitoring is on", f.panel) { v -> edit { f.panel = v } } },
+                { SwitchRow("Arrange clients by itself", "Every client opens in its own place, also when monitoring starts", f.autoLayout) { v -> edit { f.autoLayout = v } } },
             )
             Group.Launch -> Rows(
                 { NumberRow("Launch timeout", "Restart a client that is not in game by then", f.timeout, "180", "s") { v -> edit { f.timeout = v } } },
@@ -266,11 +288,11 @@ internal fun SettingsPage(model: AppModel) {
             Group.Monitor -> Rows(
                 { SwitchRow("Check the executor", "Restart a client whose executor does not load in time", f.execCheck) { v -> edit { f.execCheck = v } } },
                 { NumberRow("Executor wait", "Time the executor gets to load", f.execWait, "180", "s") { v -> edit { f.execWait = v } } },
-                { SwitchRow("Focus guard", "Bring a client in the background back to the front", f.focusGuard) { v -> edit { f.focusGuard = v } } },
                 { SwitchRow("Detect bans", "Stop restarting an account banned from the experience", f.checkBan) { v -> edit { f.checkBan = v } } },
+                { SwitchRow("Check for locked accounts", "Ask Roblox now and then, and stop restarting an account it locked or signed out", f.checkLocked) { v -> edit { f.checkLocked = v } } },
                 { NumberRow("Teleport timeout", "Time a teleport may take", f.grace, "180", "s") { v -> edit { f.grace = v } } },
                 { NumberRow("Check clients every", "", f.poll, "3", "s") { v -> edit { f.poll = v } } },
-                { NumberRow("Low memory limit", "Restart a client when free RAM drops below this. 0 turns it off.", f.lowMem, "8", "%") { v -> edit { f.lowMem = v } } },
+                { NumberRow("Low memory limit", "Restart a client when free RAM drops below this. 0 turns it off.", f.lowMem, "0", "%") { v -> edit { f.lowMem = v } } },
             )
             Group.Discord -> Rows(
                 { TextRow("Webhook URL", "Status messages and alerts go to this channel", f.webhook, "https://discord.com/api/webhooks/…") { v -> edit { f.webhook = v } } },
@@ -284,14 +306,14 @@ internal fun SettingsPage(model: AppModel) {
                 { SwitchRow("Phone health", "CPU, RAM, swap, disk, temperature and uptime", f.whDevice) { v -> edit { f.whDevice = v } } },
                 { SwitchRow("Alerts", "A message for each rejoin and ban", f.whEvents) { v -> edit { f.whEvents = v } } },
                 { SwitchRow("Screenshot", "Attach the screen to messages", f.whScreenshot) { v -> edit { f.whScreenshot = v } } },
-                { SwitchRow("Accounts file", "Send accounts.txt when an account or cookie changes", f.whAccountsFile) { v -> edit { f.whAccountsFile = v } } },
+                { SwitchRow("Accounts file", "Send accounts.txt when a new account is added", f.whAccountsFile) { v -> edit { f.whAccountsFile = v } } },
                 { SwitchRow("Login cookies in the accounts file", "Anyone who can read the channel can sign in with them", f.whCookies) { v -> edit { f.whCookies = v } } },
             )
             Group.Display -> Rows(
                 {
                     SwitchRow("Lock to landscape", "Everywhere, including the home screen", f.landscape) { on ->
                         edit { f.landscape = on }
-                        if (on) OrientationOverlay.show(ctx, OrientationOverlay.LANDSCAPE) else OrientationOverlay.hide(ctx)
+                        if (on) OrientationOverlay.show(ctx) else OrientationOverlay.hide(ctx)
                     }
                 },
                 { NumberRow("Width", "", f.scrW, "1600", "px") { v -> edit { f.scrW = v } } },
@@ -332,6 +354,30 @@ internal fun SettingsPage(model: AppModel) {
                     }
                 },
             )
+            Group.Inside -> InsideSettings(model)
+            Group.Update -> {
+                LaunchedEffect(Unit) { if (model.newVersion.isEmpty()) model.checkUpdate() }
+                val new = model.newVersion
+                Rows(
+                    {
+                        SettingRow("Monke ${model.versionName}", model.updateText, stack = compact) {
+                            if (new.isEmpty()) {
+                                GhostButton("Check for updates", Ico.Refresh, busy = model.updateBusy) { model.checkUpdate() }
+                            } else {
+                                PrimaryButton("Update to $new", Ico.Download, danger = false, busy = model.updateBusy) { model.installUpdate() }
+                            }
+                        }
+                    },
+                )
+                if (new.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    if (model.newNotes.isNotEmpty()) {
+                        Text(model.newNotes, color = Fg2, fontSize = META)
+                        Spacer(Modifier.height(6.dp))
+                    }
+                    Text("Updating closes your Roblox clients. Monke then opens again and starts monitoring.", color = Fg3, fontSize = MICRO)
+                }
+            }
         }
     }
     val defaults: @Composable () -> Unit = {

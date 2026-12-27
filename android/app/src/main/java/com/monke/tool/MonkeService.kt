@@ -45,13 +45,18 @@ class MonkeService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                prefs.edit().putBoolean(KEY_WANT_RUNNING, true).apply()
+                // An old refusal would read as this start's.
+                prefs.edit().putBoolean(KEY_WANT_RUNNING, true).remove(KEY_LAST_ERROR).apply()
+                PanelOverlay.start(this)
                 startEngine(resume = false)
             }
             ACTION_COMMAND -> {
                 // The process may have been restarted just for this command:
                 // pick monitoring back up if it was left on (no-op if running).
-                if (prefs.getBoolean(KEY_WANT_RUNNING, false)) startEngine(resume = true)
+                if (prefs.getBoolean(KEY_WANT_RUNNING, false)) {
+                    PanelOverlay.start(this)
+                    startEngine(resume = true)
+                }
                 runCommand(intent, startId)
                 return if (prefs.getBoolean(KEY_WANT_RUNNING, false)) START_STICKY else START_NOT_STICKY
             }
@@ -62,6 +67,7 @@ class MonkeService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                PanelOverlay.start(this)
                 startEngine(resume = true)
             }
         }
@@ -121,6 +127,14 @@ class MonkeService : Service() {
                     "logout" -> Native.logoutAccount(user)
                     "delete" -> Native.deleteAccount(user)
                     "logout_all" -> Native.logoutAllAccounts()
+                    // `user` is the package name for these.
+                    "open_client" -> Native.openClient(user)
+                    "close_client" -> Native.closeClient(user)
+                    "front_client" -> Native.frontClient(user)
+                    "front_all" -> Native.frontAllClients()
+                    "open_all" -> Native.openAllClients(false)
+                    "close_all" -> Native.closeAllClients()
+                    "recheck" -> Native.checkAccount(user)
                     "sync" -> { Native.syncAccounts(); "" }
                     "cookie" -> {
                         val cookie = Native.accountCookie(user)
@@ -147,7 +161,7 @@ class MonkeService : Service() {
     /**
      * Encrypts [text] so only the holder of the private key to [publicKey]
      * (base64 SPKI, P-256) can read it: `our public key.iv.ciphertext`, all
-     * base64. The reply travels through the VSPhone cloud.
+     * base64. The reply can travel through a phone vendor's cloud.
      */
     private fun sealFor(publicKey: String, text: String): String {
         val theirs = KeyFactory.getInstance("EC")
@@ -210,7 +224,8 @@ class MonkeService : Service() {
         private val REMOTE_SETTINGS = setOf(
             "default_server", "kill_all_after_min", "kill_all_before_launch",
             "launch_timeout", "launch_wait_s", "launch_in_game_delay_s",
-            "exec_check", "exec_wait_s", "focus_guard", "check_ban",
+            "exec_check", "exec_wait_s", "check_ban", "check_locked",
+            "panel", "panel_narrow", "auto_layout",
             "teleport_grace_s", "poll_secs", "low_mem_pct",
             "webhook_url", "webhook_interval_s", "webhook_ping", "webhook_accounts", "webhook_device",
             "webhook_events", "webhook_screenshot", "webhook_accounts_file", "webhook_cookies",
@@ -234,10 +249,8 @@ class MonkeService : Service() {
             if (wantRunning(ctx)) send(ctx, ACTION_RESUME)
         }
 
-        private fun send(ctx: Context, action: String) {
-            runCatching {
-                ctx.startService(Intent(ctx, MonkeService::class.java).setAction(action))
-            }
-        }
+        /** False when Android refused, as it can for an app in the background. */
+        private fun send(ctx: Context, action: String): Boolean =
+            runCatching { ctx.startService(Intent(ctx, MonkeService::class.java).setAction(action)) }.isSuccess
     }
 }

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Translucent although Monke paints its whole window: Android stops an app
+         that is covered by an opaque one, and the Roblox clients below have to
+         keep playing. -->
+    <style name="Monke" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
+</resources>
