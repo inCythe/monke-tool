@@ -47,7 +47,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -320,14 +319,16 @@ private fun App() {
     val ctx = LocalContext.current
     val model = remember { AppModel.get(ctx) }
     var tab by remember { mutableStateOf(Tab.Clients) }
-    var large by remember { mutableStateOf<String?>(null) }
+    var opened by remember { mutableStateOf<String?>(null) }
+    val place = remember { WindowPlace() }
     var navCollapsed by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             var tick = 0
             while (true) {
-                model.pollOnce(tick++)
+                // The engine works without this; it is only for whoever looks.
+                if (MainActivity.shown || model.transition != null) model.pollOnce(tick++)
                 delay(1_000)
             }
         }
@@ -340,7 +341,7 @@ private fun App() {
                     val lt = readLiveTel()
                     withContext(Dispatchers.Main) { model.live = lt }
                 }
-                delay(500)
+                delay(3_000)
             }
         }
     }
@@ -348,30 +349,27 @@ private fun App() {
         // Clients that are open already show up as soon as Monke does.
         if (model.rootOk) withContext(Dispatchers.IO) { runCatching { Screens.ensure(ctx) } }
     }
-    LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) {
-            var last = SystemClock.elapsedRealtime()
+    LaunchedEffect(tab) {
+        if (tab == Tab.Clients) withContext(Dispatchers.IO) {
             while (true) {
+                if (MainActivity.shown) Screens.refresh(model.clients.filter { it.open && !it.outside }.map { it.pkg }.toSet())
                 delay(1_000)
-                val t = SystemClock.elapsedRealtime()
-                if (MainActivity.shown) Screens.count((t - last) / 1000f)
-                last = t
             }
         }
     }
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             while (true) {
-                model.pollPermissions()
-                delay(2_000)
+                if (MainActivity.shown) model.pollPermissions()
+                delay(3_000)
             }
         }
     }
-    // Local 250 ms clock so countdowns run smoothly between engine polls.
+    // So countdowns go on between engine polls.
     LaunchedEffect(Unit) {
         while (true) {
-            delay(250)
-            model.now = SystemClock.elapsedRealtime()
+            delay(1_000)
+            if (MainActivity.shown) model.now = SystemClock.elapsedRealtime()
         }
     }
 
@@ -381,13 +379,12 @@ private fun App() {
         CompositionLocalProvider(LocalWidthClass provides wc, LocalShort provides short) {
             val page: @Composable () -> Unit = {
                 when (tab) {
-                    Tab.Clients -> ClientsPage(model) { large = it }
+                    Tab.Clients -> ClientsPage(model) { opened = it }
                     Tab.Settings -> SettingsPage(model)
                     Tab.Activity -> ActivityPage(model)
                 }
             }
-            val one = model.clients.find { it.pkg == large }
-            if (one != null) ClientPage(model, one, { large = it }) { large = null } else when (wc) {
+            when (wc) {
                 WidthClass.Compact -> Column(Modifier.fillMaxSize()) {
                     TopBar(model)
                     PageFrame(Modifier.weight(1f), page)
@@ -402,6 +399,7 @@ private fun App() {
                     PageFrame(Modifier.weight(1f), page)
                 }
             }
+            model.clients.find { it.pkg == opened }?.let { ClientWindow(model, it, place, maxWidth, maxHeight) { opened = null } }
             NoticeHost(model, Modifier.align(Alignment.BottomCenter).padding(bottom = if (wc == WidthClass.Compact) 72.dp else 20.dp))
         }
     }
@@ -433,7 +431,7 @@ private fun StatusLine(model: AppModel) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Dot(if (model.transition != null) Info else if (running) Ok else Fg3)
         Spacer(Modifier.width(8.dp))
-        Text(label, color = Fg2, fontSize = META, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        FitText(label, Fg2, META)
     }
 }
 
@@ -515,7 +513,7 @@ private fun Sidebar(
                     Icon(t.icon, if (on) Accent else Fg3, 18.dp)
                     if (!collapsed) {
                         Spacer(Modifier.width(11.dp))
-                        Text(t.label, color = if (on) Fg else Fg2, fontSize = BODY, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
+                        FitText(t.label, if (on) Fg else Fg2, BODY, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
                     }
                 }
                 Spacer(Modifier.height(4.dp))

@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.os.Binder
 import android.os.Handler
@@ -18,22 +19,25 @@ import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.ContextCompat
+import java.nio.ByteBuffer
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 
 /** A client's own screen. */
 internal data class ClientScreen(val number: Int, val w: Int, val h: Int)
 
 /**
- * Every client runs on a screen of its own, and Monke shows those screens as
- * pictures. [ScreenHelper] owns them; this is Monke's end of the line.
+ * Every client runs on a screen of its own. The cards show a small picture of it
+ * about once a second, an opened client is shown live: several live pictures at
+ * once are more than these phones draw smoothly beside the games. [ScreenHelper] owns them; this is Monke's end of the line.
  */
 internal object Screens {
     private const val KEY_SECRET = "screen_secret"
@@ -44,18 +48,14 @@ internal object Screens {
     /** Why there are no screens; "" when all is well. */
     var problem by mutableStateOf("")
         private set
-    /** Pictures per second of each client. */
-    var fps by mutableStateOf<Map<String, Int>>(emptyMap())
-        private set
-
-    private class View(val surface: Surface)
+    /** The last small picture of each client. */
+    val pictures = mutableStateMapOf<String, ImageBitmap>()
 
     private val main = Handler(Looper.getMainLooper())
     private val me = Binder()
     private val calls = Executors.newSingleThreadExecutor()
     private val repairs = Executors.newSingleThreadExecutor()
     private val hellos = LinkedBlockingQueue<IBinder>()
-    private val frames = ConcurrentHashMap<String, AtomicInteger>()
     /** Set once, with the ear for the helper's calls. */
     @android.annotation.SuppressLint("StaticFieldLeak")
     private var home: Context? = null
@@ -67,7 +67,7 @@ internal object Screens {
     private var lostAt = 0L
 
     /** What is on Monke's pages. Main thread. */
-    private val views = HashMap<String, View>()
+    private val views = HashMap<String, Surface>()
     @Volatile
     private var inFront = false
 
@@ -142,6 +142,7 @@ internal object Screens {
             return false
         }
         if (runCatching { binder.linkToDeath({ repairs.execute { lost(binder) } }, 0) }.isFailure) return false
+        synchronized(pairs) { pairs.clear() }
         helper = binder
         hellos.clear()
         return true
@@ -177,7 +178,7 @@ internal object Screens {
             val changed = map != all
             all = map
             // A new or resized screen starts without Monke's picture.
-            if (changed) views.toMap().forEach { (p, v) -> output(p, v.surface) }
+            if (changed) views.toMap().forEach { (p, v) -> output(p, v) }
         }
     }
 
@@ -199,12 +200,12 @@ internal object Screens {
         if (!again) home?.let { ensure(it) }
     }
 
-    private fun ask(to: IBinder, code: Int, fill: Parcel.() -> Unit = {}): String {
+    private fun ask(to: IBinder, code: Int, read: (Parcel) -> Unit = {}, fill: Parcel.() -> Unit = {}): String {
         val data = Parcel.obtain()
         val reply = Parcel.obtain()
         return try {
             data.fill()
-            if (to.transact(code, data, reply, 0)) reply.readString() ?: "ERR no answer" else "ERR the helper refused"
+            if (to.transact(code, data, reply, 0)) (reply.readString() ?: "ERR no answer").also { read(reply) } else "ERR the helper refused"
         } catch (e: Exception) {
             "ERR the helper is gone"
         } finally {
@@ -218,17 +219,17 @@ internal object Screens {
     /** Monke is on the phone's screen or not. Hidden, it takes no pictures. */
     fun front(on: Boolean) {
         inFront = on
-        views.toMap().forEach { (p, v) -> output(p, if (on) v.surface else null) }
+        views.toMap().forEach { (p, v) -> output(p, if (on) v else null) }
     }
 
     private fun show(pkg: String, surface: Surface) {
-        views[pkg] = View(surface)
+        views[pkg] = surface
         output(pkg, surface)
     }
 
     /** Only if no other page took over the picture meanwhile. */
     private fun hide(pkg: String, surface: Surface) {
-        if (views[pkg]?.surface !== surface) return
+        if (views[pkg] !== surface) return
         views.remove(pkg)
         output(pkg, null)
     }
@@ -244,17 +245,46 @@ internal object Screens {
         }
     }
 
-    /** Once a second while Monke is on the screen. */
-    fun count(seconds: Float) {
-        val to = helper ?: return
-        val out = ask(to, ScreenHelper.STATE)
-        if (!out.startsWith("OK ")) return
-        val hidden = out.removePrefix("OK ").substringBefore('|').split(',').mapNotNull { e ->
-            val (p, n) = e.split('=').takeIf { it.size == 2 } ?: return@mapNotNull null
-            p to (n.toIntOrNull() ?: 0)
-        }.toMap()
-        val sum = hidden.mapValues { (p, n) -> ((n + (frames[p]?.getAndSet(0) ?: 0)) / seconds + 0.5f).toInt() }
-        main.post { fps = sum }
+    /** Two bitmaps in turn, so the one on the screen is never written to. */
+    private class Pair(val w: Int, val h: Int) {
+        private val both = List(2) { Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565) }
+        private var turn = 0
+        var number = 0
+
+        fun write(bytes: ByteArray, number: Int): ImageBitmap {
+            turn = 1 - turn
+            this.number = number
+            both[turn].copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
+            return both[turn].asImageBitmap()
+        }
+    }
+
+    private val pairs = HashMap<String, Pair>()
+
+    /** New pictures of these clients, off the main thread; the others' are dropped. */
+    fun refresh(pkgs: Set<String>) = synchronized(pairs) {
+        val to = helper
+        if (to == null) pairs.clear() else pairs.keys.retainAll(pkgs)
+        val new = HashMap<String, ImageBitmap>()
+        for (pkg in if (to == null) emptySet() else pkgs) {
+            val old = pairs[pkg]
+            var bytes: ByteArray? = null
+            val out = ask(to!!, ScreenHelper.PICTURE, { bytes = it.createByteArray() }) {
+                writeString(pkg)
+                writeInt(old?.number ?: 0)
+            }
+            val (number, w, h) = out.removePrefix("OK ").split(' ').mapNotNull { it.toIntOrNull() }.takeIf { it.size == 3 } ?: continue
+            val data = bytes?.takeIf { it.size == w * h * 2 } ?: continue
+            val pair = old?.takeIf { it.w == w && it.h == h } ?: Pair(w, h).also { pairs[pkg] = it }
+            new[pkg] = pair.write(data, number)
+        }
+        val keep = pairs.keys.toSet()
+        // All at once, so the page is drawn anew only once.
+        main.post {
+            pictures.keys.retainAll(keep)
+            pictures.putAll(new)
+        }
+        Unit
     }
 
     private fun touch(pkg: String, e: MotionEvent, width: Int, height: Int) {
@@ -287,10 +317,9 @@ internal object Screens {
         }
     }
 
-    /** Shows a client's screen; with [touch] it can be used as well. */
-    fun view(ctx: Context, pkg: String, screen: ClientScreen, touch: Boolean): TextureView {
+    /** A client's screen, live and ready to use. */
+    fun view(ctx: Context, pkg: String, screen: ClientScreen): TextureView {
         val view = TextureView(ctx)
-        val counter = frames.getOrPut(pkg) { AtomicInteger() }
         var out: Surface? = null
         view.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
@@ -312,16 +341,12 @@ internal object Screens {
                 return true
             }
 
-            override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {
-                counter.incrementAndGet()
-            }
+            override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
         }
-        if (touch) {
-            @android.annotation.SuppressLint("ClickableViewAccessibility")
-            view.setOnTouchListener { v, e ->
-                touch(pkg, e, v.width, v.height)
-                true
-            }
+        @android.annotation.SuppressLint("ClickableViewAccessibility")
+        view.setOnTouchListener { v, e ->
+            touch(pkg, e, v.width, v.height)
+            true
         }
         return view
     }

@@ -1359,12 +1359,66 @@ pub fn clear_heartbeats(cfg: &Config, pad_code: &str, users: &[String]) {
             continue;
         }
         script.push_str(&format!(
-            "find /storage/emulated/0 /sdcard -maxdepth 5 -type f -name 'monke_exec_{u}.json' 2>/dev/null | while read f; do rm -f \"$f\" 2>/dev/null; done; "
+            "find /storage/emulated/0 -maxdepth 5 -type f -name 'monke_exec_{u}.json' 2>/dev/null | while read f; do rm -f \"$f\" 2>/dev/null; done; "
         ));
     }
     if !script.is_empty() {
         let _ = run_script(cfg, pad_code, &script);
     }
+}
+
+/// Where each account's heartbeat file is, and when the storage was last
+/// searched for them. Searching reads thousands of folders, reading a known
+/// file next to nothing, so the search is rare.
+static BEAT_FILES: std::sync::Mutex<(BeatFiles, Option<Instant>)> = std::sync::Mutex::new((Vec::new(), None));
+const BEAT_SEARCH_EVERY: Duration = Duration::from_secs(15);
+/// The Lua script writes every half second.
+const BEAT_OLD_SECS: i64 = 15;
+
+/// (account, file); two executors can each have a file for the same account.
+type BeatFiles = Vec<(String, String)>;
+
+fn heartbeat_script(files: &BeatFiles, search: bool) -> String {
+    let mut s = String::from(r#"b() { M=$(stat -c %Y "$1" 2>/dev/null); [ -n "$M" ] && echo "HB $M $1" && head -c 400 "$1" 2>/dev/null | tr -d '\n' && echo; }; "#);
+    if search {
+        // Also finds the files that are known already.
+        s += r#"find /storage/emulated/0 -maxdepth 5 -type f -name 'monke_exec_*.json' 2>/dev/null | while read -r f; do b "$f"; done; "#;
+    } else {
+        for (_, f) in files {
+            s += &format!("b '{f}'; ");
+        }
+    }
+    s + "true"
+}
+
+/// The newest beat of each account, and the file of every one.
+fn parse_heartbeats(out: &str) -> (std::collections::HashMap<String, Heartbeat>, BeatFiles) {
+    let mut map = std::collections::HashMap::<String, Heartbeat>::new();
+    let mut files = Vec::new();
+    let mut lines = out.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some((mtime, path)) = line.strip_prefix("HB ").and_then(|l| l.split_once(' ')) else { continue };
+        let Some(user) = path.rsplit('/').next().and_then(|f| f.strip_prefix("monke_exec_")?.strip_suffix(".json")) else { continue };
+        let json = lines.next_if(|l| !l.starts_with("HB ")).unwrap_or("");
+        let after = |key: &str| json.split_once(key).map(|(_, rest)| rest.trim_start());
+        let t = after("\"t\":")
+            .and_then(|r| r[..r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len())].parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(mtime.parse().unwrap_or(0));
+        let token = after("\"token\":").and_then(|r| r.split('"').nth(1)).unwrap_or("").to_string();
+        // The path goes into a root shell script again.
+        if !path.contains('\'') {
+            files.push((user.to_string(), path.to_string()));
+        }
+        let beat = map.entry(user.to_string()).or_default();
+        if t >= beat.t || beat.token.is_empty() {
+            beat.t = t.max(beat.t);
+            if !token.is_empty() {
+                beat.token = token;
+            }
+        }
+    }
+    (map, files)
 }
 
 /// Read `monke_exec_<user>.json` from every executor workspace on the phone.
@@ -1374,57 +1428,22 @@ pub fn read_heartbeats(
     pad_code: &str,
     users: &[String],
 ) -> std::collections::HashMap<String, Heartbeat> {
-    let mut map = std::collections::HashMap::new();
-    let mut script = String::new();
-    for u in users {
-        let u = u.trim().replace('\'', "");
-        if u.is_empty() {
-            continue;
-        }
-        script.push_str(&format!(
-            "find /storage/emulated/0 /sdcard -maxdepth 5 -type f -name 'monke_exec_{u}.json' 2>/dev/null | head -5 | while read f; do M=$(stat -c %Y \"$f\" 2>/dev/null); [ -n \"$M\" ] || continue; echo \"HB {u} $M $(cat \"$f\" 2>/dev/null)\"; done; "
-        ));
+    if users.is_empty() {
+        return Default::default();
     }
-    let out = run_script(cfg, pad_code, &script).unwrap_or_default();
-    for line in out.lines() {
-        let Some(rest) = line.strip_prefix("HB ") else {
-            continue;
-        };
-        let mut parts = rest.splitn(3, ' ');
-        let Some(user) = parts.next() else { continue };
-        let mtime: i64 = parts.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        let json = parts.next().unwrap_or("");
-        let mut t = mtime;
-        if let Some(idx) = json.find("\"t\":") {
-            let tail = &json[idx + 4..];
-            let num: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(v) = num.parse::<i64>() {
-                if v > t {
-                    t = v;
-                }
-            }
-        }
-        let mut token = String::new();
-        if let Some(idx) = json.find("\"token\":") {
-            let tail = &json[idx + 8..];
-            if let Some(q1) = tail.find('"') {
-                let after = &tail[q1 + 1..];
-                if let Some(q2) = after.find('"') {
-                    token = after[..q2].to_string();
-                }
-            }
-        }
-        if t > 0 || !token.is_empty() {
-            let entry = map.entry(user.to_string()).or_insert_with(Heartbeat::default);
-            if t >= entry.t || entry.token.is_empty() {
-                entry.t = t.max(entry.t);
-                if !token.is_empty() {
-                    entry.token = token;
-                }
-            }
-        }
+    let mut known = BEAT_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let watched: BeatFiles = known.0.iter().filter(|(u, _)| users.contains(u)).cloned().collect();
+    let run = |files: &BeatFiles, search| parse_heartbeats(&run_script(cfg, pad_code, &heartbeat_script(files, search)).unwrap_or_default());
+    let (map, _) = if watched.is_empty() { Default::default() } else { run(&watched, false) };
+    // An account without a fresh beat may have its file somewhere else by now.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let silent = users.iter().any(|u| map.get(u).is_none_or(|b| now - b.t > BEAT_OLD_SECS));
+    if !silent || known.1.is_some_and(|at| at.elapsed() < BEAT_SEARCH_EVERY) {
+        return map;
     }
-    map
+    let (all, files) = run(&Vec::new(), true);
+    *known = (files, Some(Instant::now()));
+    all
 }
 
 pub fn detect_accounts(cfg: &Config, pad_code: &str) -> Result<Vec<DetectedApp>, String> {
@@ -1942,6 +1961,39 @@ mod tests {
         // A package with a session view keeps its cursor.
         let warm = super::probe_script(&["free.nokaA"], &[], true);
         assert!(warm.starts_with("COLD=\"  \"; "));
+    }
+
+    /// Runs the real scripts on a folder that looks like the phone's storage.
+    #[test]
+    fn heartbeats_are_searched_once_and_then_read_in_place() {
+        let dir = std::env::temp_dir().join(format!("monke-beat-{}", std::process::id()));
+        let root = dir.to_string_lossy().replace('\\', "/");
+        let run = |script: String| {
+            let out = std::process::Command::new("sh").args(["-c", &script.replace("/storage/emulated/0", &root)]).output().unwrap();
+            assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+            super::parse_heartbeats(&String::from_utf8_lossy(&out.stdout))
+        };
+        for (folder, user, text) in [
+            ("Arceus X/Workspace", "PlayerOne", r#"{"t":99999999990,"counter":3,"place":1,"user":"PlayerOne","job":""}"#),
+            ("Other/Workspace", "PlayerOne", r#"{"t":5,"user":"PlayerOne"}"#),
+            ("Arceus X/Workspace", "Player_Two", "{\"t\":99999999991,\n\"token\":\"abc\"}\n"),
+            ("Arceus X/Workspace", "Empty", ""),
+        ] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join(format!("monke_exec_{user}.json")), text).unwrap();
+        }
+        let (map, files) = run(super::heartbeat_script(&Vec::new(), true));
+        assert_eq!((map.len(), files.len()), (3, 4), "{files:?}");
+        assert_eq!(map["PlayerOne"].t, 99999999990, "the newer of two files");
+        assert_eq!((map["Player_Two"].t, map["Player_Two"].token.as_str()), (99999999991, "abc"));
+        assert!(map["Empty"].t > 0, "the file's own time");
+        let one: super::BeatFiles = files.into_iter().filter(|(u, _)| u == "PlayerOne").collect();
+        let script = super::heartbeat_script(&one, false);
+        assert!(!script.contains("find "), "{script}");
+        let (map, _) = run(script);
+        assert_eq!((map.len(), map["PlayerOne"].t), (1, 99999999990));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(run(super::heartbeat_script(&one, false)).0.is_empty(), "the file is gone");
     }
 
     #[test]

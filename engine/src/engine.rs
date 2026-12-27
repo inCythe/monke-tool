@@ -1755,14 +1755,17 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
 
         // Event-driven wait: a new Roblox marker line wakes the loop at once;
         // the configured poll interval is only the idle deadline. Executor
-        // heartbeats still get a short ceiling so Loaded shows up quickly.
+        // heartbeats still get a shorter ceiling so Loaded shows up quickly.
         let poll = cfg.poll_secs.clamp(1, 60);
         let wait = if exec_watch.values().any(|w| !w.loaded) {
-            Duration::from_millis(500)
+            Duration::from_secs(poll.min(2))
         } else {
             Duration::from_secs(poll)
         };
-        let deadline = Instant::now() + wait;
+        // A joining client logs many marker lines; each round starts several
+        // root shells, so they never follow each other without a pause.
+        let _ = sleep_interruptible(&stop, 1.0);
+        let deadline = Instant::now() + wait.saturating_sub(Duration::from_secs(1));
         while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {

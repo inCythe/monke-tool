@@ -7,6 +7,7 @@ import android.graphics.PixelFormat
 import android.graphics.SurfaceTexture
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.os.Binder
 import android.os.Bundle
@@ -25,7 +26,6 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import java.lang.reflect.InvocationTargetException
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.system.exitProcess
 
 /**
@@ -50,12 +50,15 @@ internal object ScreenHelper {
     const val SHOW = 3
     const val TOUCH = 4
     const val KEY = 5
-    /** Answers "OK package=pictures since the last time,…|last error". */
-    const val STATE = 6
+    /** package, number of the picture Monke has. Answers "OK number width height" and
+     *  the picture as RGB 565, or "same". */
+    const val PICTURE = 6
     const val STOP = 7
 
     private const val NAME = "--nice-name=monke_screens"
     private const val SYSTEM = 1000
+    /** A card is hardly wider than this on any phone. */
+    private const val PICTURE_WIDTH = 480
     private const val CALL_MS = 2_000L
     private const val GIVE_UP_MS = 12 * 3_600_000L
 
@@ -130,29 +133,84 @@ internal object ScreenHelper {
         send.invoke(am, *values.toTypedArray())
     }
 
+    /** A small copy of a picture. */
+    private class Small(val number: Int, val w: Int, val h: Int, val bytes: ByteArray)
+
     /**
-     * Takes the picture while nobody looks: Android puts a screen without one to
-     * sleep, and the game with it.
+     * Takes the pictures while the client is not open large: Android puts a screen
+     * without a surface to sleep, and the game with it. Keeps the newest one, for
+     * the cards.
      */
-    private class Spare(w: Int, h: Int, handler: Handler, frames: AtomicInteger) {
+    private class Spare(w: Int, h: Int, handler: Handler) {
+        private var newest: Image? = null
+        private var number = 0
+        private var closed = false
+
         private val reader = runCatching {
             ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3).apply {
                 setOnImageAvailableListener({ r ->
-                    runCatching { r.acquireLatestImage()?.close() }
-                    frames.incrementAndGet()
+                    synchronized(this@Spare) {
+                        val image = if (closed) null else runCatching { r.acquireLatestImage() }.getOrNull()
+                        if (image != null) {
+                            newest?.close()
+                            newest = image
+                            number = numbers.incrementAndGet()
+                        }
+                    }
                 }, handler)
             }
         }.getOrNull()
         private val texture = if (reader == null) SurfaceTexture(false).apply { setDefaultBufferSize(w, h) } else null
         val surface: Surface = reader?.surface ?: Surface(texture)
 
-        fun close() {
+        /** Null when there is none yet, or none newer than [seen]. */
+        fun small(seen: Int): Small? = synchronized(this) {
+            val image = newest?.takeIf { number != seen } ?: return@synchronized null
+            val plane = image.planes[0]
+            val from = plane.buffer
+            val step = (image.width + PICTURE_WIDTH - 1) / PICTURE_WIDTH
+            val w = image.width / step
+            val h = image.height / step
+            val row = ByteArray(w * step * 4)
+            val out = ByteArray(w * h * 2)
+            var o = 0
+            for (y in 0 until h) {
+                from.position((y * step + step / 2) * plane.rowStride)
+                from.get(row)
+                var i = 0
+                repeat(w) {
+                    var r = 0
+                    var g = 0
+                    var b = 0
+                    repeat(step) {
+                        r += row[i].toInt() and 255
+                        g += row[i + 1].toInt() and 255
+                        b += row[i + 2].toInt() and 255
+                        i += 4
+                    }
+                    val p = (r / step shr 3 shl 11) or (g / step shr 2 shl 5) or (b / step shr 3)
+                    out[o++] = p.toByte()
+                    out[o++] = (p shr 8).toByte()
+                }
+            }
+            Small(number, w, h, out)
+        }
+
+        fun close() = synchronized(this) {
+            closed = true
+            newest?.close()
+            newest = null
             reader?.close() ?: surface.release()
             texture?.release()
         }
+
+        companion object {
+            /** Counts across all screens, so no number ever means two pictures. */
+            private val numbers = java.util.concurrent.atomic.AtomicInteger()
+        }
     }
 
-    private class Screen(val display: VirtualDisplay, var w: Int, var h: Int, var spare: Spare, val frames: AtomicInteger) {
+    private class Screen(val display: VirtualDisplay, var w: Int, var h: Int, @Volatile var spare: Spare) {
         val number: Int = display.display.displayId
         var shown: Surface? = null
         var downAt = 0L
@@ -161,7 +219,6 @@ internal object ScreenHelper {
     private class Remote(private val monke: Int, private val build: String) : Binder() {
         private val screens = sortedMapOf<String, Screen>()
         private var owner: IBinder? = null
-        private var error = ""
 
         @Volatile
         var alone = true
@@ -186,14 +243,23 @@ internal object ScreenHelper {
             if (getCallingUid() != monke) return false
             // What follows is the helper's own doing, not Monke's.
             val caller = clearCallingIdentity()
+            var small: Small? = null
             val answer = try {
-                synchronized(this) { handle(code, data) }
+                if (code == PICTURE) {
+                    // Copying takes a few milliseconds; touches don't wait for it.
+                    val s = synchronized(this) { screen(data) }
+                    small = s.spare.small(data.readInt())
+                    small?.let { "OK ${it.number} ${it.w} ${it.h}" } ?: "same"
+                } else {
+                    synchronized(this) { handle(code, data) }
+                }
             } catch (e: Throwable) {
-                reason(e).also { error = it }.let { "ERR $it" }
+                "ERR ${reason(e)}"
             } finally {
                 restoreCallingIdentity(caller)
             }
             reply?.writeString(answer)
+            small?.let { reply?.writeByteArray(it.bytes) }
             return true
         }
 
@@ -212,11 +278,10 @@ internal object ScreenHelper {
                     val resize = data.readInt() == 1
                     val old = screens[pkg]
                     if (old == null) {
-                        val frames = AtomicInteger()
-                        val spare = Spare(w, h, handler, frames)
-                        screens[pkg] = Screen(create(w, h, dpi, spare.surface), w, h, spare, frames)
+                        val spare = Spare(w, h, handler)
+                        screens[pkg] = Screen(create(w, h, dpi, spare.surface), w, h, spare)
                     } else if (resize && (old.w != w || old.h != h)) {
-                        val spare = Spare(w, h, handler, old.frames)
+                        val spare = Spare(w, h, handler)
                         old.display.resize(w, h, dpi)
                         old.display.surface = spare.surface
                         old.shown = null
@@ -243,7 +308,6 @@ internal object ScreenHelper {
                         send(s, KeyEvent(now, now, action, key, 0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
                     }
                 }
-                STATE -> return "OK ${screens.entries.joinToString(",") { "${it.key}=${it.value.frames.getAndSet(0)}" }}|$error".also { error = "" }
                 STOP -> {
                     screens.values.forEach { it.display.release() }
                     screens.clear()
@@ -321,7 +385,7 @@ internal object ScreenHelper {
         private fun send(s: Screen, event: InputEvent) {
             setDisplay.invoke(event, s.number)
             // 0 = do not wait for the app to handle it.
-            if (inject.invoke(input, event, 0) != true) error = "Android refused a touch"
+            check(inject.invoke(input, event, 0) == true) { "Android refused the touch" }
         }
     }
 }

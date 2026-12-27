@@ -118,7 +118,7 @@ pub fn overview(cfg: &Config) -> Vec<Seen> {
     let all = installed(cfg);
     // Something was opened or closed since: the buttons must not lag behind.
     let now = device::client_changes();
-    let age = if SEEN.swap(now, Ordering::SeqCst) == now { Duration::from_millis(2500) } else { Duration::ZERO };
+    let age = if SEEN.swap(now, Ordering::SeqCst) == now { Duration::from_secs(5) } else { Duration::ZERO };
     let open = OPEN.get(age, || open_among(cfg, &all).ok()).unwrap_or_default();
     all.into_iter()
         .map(|pkg| {

@@ -41,19 +41,50 @@ import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
+
+/** Makes what is too wide smaller instead of cutting it off. */
+private fun Modifier.shrinkToFit() = layout { child, room ->
+    val c = child.measure(room.copy(minWidth = 0, maxWidth = Constraints.Infinity))
+    val fits = !room.hasBoundedWidth || c.width <= room.maxWidth
+    val scale = if (fits) 1f else room.maxWidth / c.width.toFloat()
+    layout((c.width * scale).roundToInt().coerceIn(room.minWidth, room.maxWidth), c.height) {
+        if (fits) c.place(0, 0) else c.placeWithLayer(0, 0) {
+            scaleX = scale
+            scaleY = scale
+            transformOrigin = TransformOrigin(0f, 0.5f)
+        }
+    }
+}
+
+/** One line that is always readable to its end: it shrinks when space is short. */
+@Composable
+internal fun FitText(
+    text: String, color: Color, fontSize: TextUnit, modifier: Modifier = Modifier,
+    fontWeight: FontWeight? = null, fontFamily: FontFamily? = null,
+) {
+    Text(
+        text, color = color, fontSize = fontSize, fontWeight = fontWeight, fontFamily = fontFamily,
+        maxLines = 1, softWrap = false, modifier = modifier.shrinkToFit(),
+    )
+}
 
 /** The yellow tile that stands for Monke. */
 @Composable
@@ -144,7 +175,7 @@ internal fun StateLabel(text: String, dot: Color, textColor: Color = Fg, modifie
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         Dot(dot, 8.dp)
         Spacer(Modifier.width(7.dp))
-        Text(text, color = textColor, fontSize = META, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        FitText(text, textColor, META)
     }
 }
 
@@ -177,7 +208,7 @@ internal fun PrimaryButton(
     ) {
         if (busy) Spinner(fg) else Icon(icon, fg, 16.dp)
         Spacer(Modifier.width(8.dp))
-        Text(text, color = fg, fontSize = BODY, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        FitText(text, fg, BODY, fontWeight = FontWeight.SemiBold)
     }
 }
 
@@ -209,16 +240,16 @@ internal fun GhostButton(
             Icon(icon, color, 15.dp)
             Spacer(Modifier.width(7.dp))
         }
-        Text(text, color = color, fontSize = BODY, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
+        FitText(text, color, BODY, fontWeight = FontWeight.Medium)
     }
 }
 
 /** A square button with only an icon; [label] is read out. */
 @Composable
-internal fun IconAction(icon: Ico, label: String, color: Color = Fg, enabled: Boolean = true, plain: Boolean = false, onClick: () -> Unit) {
+internal fun IconAction(icon: Ico, label: String, color: Color = Fg, enabled: Boolean = true, back: Color = Color.Transparent, onClick: () -> Unit) {
     Box(
         Modifier.size(32.dp).clip(RoundedCornerShape(RADIUS_SM))
-            .background(if (plain) Color.Transparent else Surface3)
+            .background(back)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = label }
             .alpha(if (enabled) 1f else 0.4f),
@@ -259,7 +290,7 @@ internal fun DotsMenu(label: String, items: List<MenuItem>, busy: Boolean = fals
     val (armed, confirm) = rememberConfirm()
     Box {
         if (busy) Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) { Spinner(Fg2) }
-        else IconAction(Ico.More, label, Fg2, plain = true) { open = true }
+        else IconAction(Ico.More, label, Fg2) { open = true }
         DropdownMenu(
             open, { open = false }, containerColor = Surface3, shape = RoundedCornerShape(RADIUS),
             border = BorderStroke(1.dp, LineStrong), tonalElevation = 0.dp, shadowElevation = 0.dp,
@@ -280,7 +311,7 @@ internal fun DotsMenu(label: String, items: List<MenuItem>, busy: Boolean = fals
                 ) {
                     Icon(i.icon, color, 15.dp)
                     Spacer(Modifier.width(10.dp))
-                    Text(if (sure) "Sure?" else i.label, color = color, fontSize = BODY, maxLines = 1)
+                    FitText(if (sure) "Sure?" else i.label, color, BODY)
                 }
             }
         }
@@ -421,7 +452,7 @@ internal fun InlineField(
             keyboardOptions = KeyboardOptions(keyboardType = if (number) KeyboardType.Number else KeyboardType.Text),
             modifier = Modifier.weight(1f),
             decorationBox = { inner ->
-                if (value.isEmpty()) Text(hint, color = Fg3, fontSize = BODY, maxLines = 1)
+                if (value.isEmpty()) FitText(hint, Fg3, BODY)
                 inner()
             },
         )

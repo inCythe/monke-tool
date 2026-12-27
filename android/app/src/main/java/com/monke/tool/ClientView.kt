@@ -1,96 +1,140 @@
 package com.monke.tool
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.round
 import androidx.compose.ui.viewinterop.AndroidView
 
 @Composable
-internal fun LiveView(pkg: String, screen: ClientScreen, touch: Boolean, modifier: Modifier) {
-    key(pkg, screen, touch) { AndroidView({ Screens.view(it, pkg, screen, touch) }, modifier) }
+internal fun LiveView(pkg: String, screen: ClientScreen, modifier: Modifier) {
+    key(pkg, screen) { AndroidView({ Screens.view(it, pkg, screen) }, modifier) }
 }
 
-/** One client, large and ready to use; the others stay in sight at the side. */
+/** Where the window is and how large; it stays so for the next client. */
+internal class WindowPlace {
+    var small by mutableStateOf(false)
+    /** The window's middle, null = the middle of the page. */
+    var middle by mutableStateOf<Offset?>(null)
+}
+
+private val TITLE_BAR = 38.dp
+private val STATE_BAR = 3.dp
+private val EDGE = 8.dp
+
+/** One client, live and ready to use, in a window over whatever page is open. */
 @Composable
-internal fun ClientPage(model: AppModel, c: Client, open: (String) -> Unit, leave: () -> Unit) {
+internal fun ClientWindow(model: AppModel, c: Client, place: WindowPlace, pageWidth: Dp, pageHeight: Dp, leave: () -> Unit) {
     BackHandler(onBack = leave)
-    if (LocalWidthClass.current == WidthClass.Compact) {
-        Column(Modifier.fillMaxSize().padding(8.dp)) {
-            key(c.pkg) { Picture(model, c, Modifier.fillMaxWidth(), touch = true) }
-            Side(model, c, open, leave, Modifier.fillMaxWidth().padding(top = 8.dp).weight(1f))
-        }
-    } else {
-        Row(Modifier.fillMaxSize().padding(8.dp)) {
-            Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                key(c.pkg) { Picture(model, c, Modifier, touch = true) }
+    val compact = LocalWidthClass.current == WidthClass.Compact
+    val room = pageWidth - EDGE * 2
+    val large = minOf(if (compact) room else pageWidth * 0.82f, (pageHeight - EDGE * 2 - TITLE_BAR - STATE_BAR) * (16f / 9f))
+    // Any smaller and the buttons leave no space for the name.
+    val width = if (place.small) maxOf(large * 0.55f, minOf(340.dp, large)) else large
+    val height = width * (9f / 16f) + TITLE_BAR + STATE_BAR
+
+    // Kept as the middle, so the window grows and shrinks on the spot.
+    val px = LocalDensity.current.density
+    fun inside(at: Offset): Offset {
+        val x = (width / 2 + EDGE).value * px
+        val y = (height / 2 + EDGE).value * px
+        return Offset(
+            at.x.coerceIn(x, maxOf(x, pageWidth.value * px - x)),
+            at.y.coerceIn(y, maxOf(y, pageHeight.value * px - y)),
+        )
+    }
+    fun now() = inside(place.middle ?: Offset(pageWidth.value * px / 2, pageHeight.value * px / 2))
+    val middle = now()
+    // Reads the place again: several moves can come between two drawings.
+    val move by rememberUpdatedState { by: Offset -> place.middle = now() + by }
+
+    val entry = remember { Animatable(0f) }
+    LaunchedEffect(Unit) { entry.animateTo(1f, tween(160)) }
+    val shape = RoundedCornerShape(RADIUS)
+    Column(
+        Modifier.offset { (middle - Offset((width / 2).value * px, (height / 2).value * px)).round() }
+            .width(width)
+            .graphicsLayer {
+                alpha = entry.value
+                scaleX = 0.94f + 0.06f * entry.value
+                scaleY = scaleX
             }
-            Side(model, c, open, leave, Modifier.width(176.dp).fillMaxHeight().padding(start = 8.dp))
+            .shadow(18.dp, shape).clip(shape).background(Surface3).border(1.dp, LineStrong, shape)
+            // The cards underneath must not get these touches.
+            .pointerInput(Unit) {},
+    ) {
+        val drag = Modifier.pointerInput(Unit) {
+            detectDragGestures { change, by ->
+                change.consume()
+                move(by)
+            }
         }
+        TitleBar(model, c, place, roomy = width >= 600.dp, drag, leave)
+        val look = model.lookOf(c)
+        StateBar(look)
+        key(c.pkg) { Picture(model, c, Modifier.fillMaxWidth(), live = true) }
     }
 }
 
 @Composable
-private fun Side(model: AppModel, c: Client, open: (String) -> Unit, leave: () -> Unit, modifier: Modifier) {
+private fun TitleBar(model: AppModel, c: Client, place: WindowPlace, roomy: Boolean, modifier: Modifier, leave: () -> Unit) {
     val look = model.lookOf(c)
     val free = model.pending[c.pkg] == null
-    val wide = Modifier.fillMaxWidth()
-    Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        GhostButton("All clients", Ico.Grid, modifier = wide, onClick = leave)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(c.letter, color = Fg3, fontSize = SUBTITLE, fontFamily = Display, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.width(8.dp))
-            Text(c.name, color = Fg, fontSize = BODY, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-            MoreMenu(model, c)
+    val state = listOf(look.word, look.time).filter { it.isNotEmpty() }.joinToString(", ")
+    val color = if (look.bad) Err else Fg2
+    Row(modifier.fillMaxWidth().height(TITLE_BAR).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Letter(c)
+        Spacer(Modifier.width(8.dp))
+        if (roomy) {
+            FitText(c.name, Fg, BODY, Modifier.weight(1f, fill = false), FontWeight.SemiBold)
+            Spacer(Modifier.width(12.dp))
+            FitText(state, color, META, Modifier.weight(1f))
+            if (look.more.isNotEmpty()) FitText(look.more, look.moreColor, META, Modifier.weight(1f))
+        } else {
+            Column(Modifier.weight(1f).padding(end = 6.dp)) {
+                FitText(c.name, Fg, META, Modifier.fillMaxWidth(), FontWeight.SemiBold)
+                FitText(state, color, MICRO, Modifier.fillMaxWidth())
+            }
         }
-        StateLabel(look.word, look.tone.color, if (look.tone == Tone.Bad) Err else Fg)
-        if (look.more.isNotEmpty()) Text(look.more, color = look.moreColor, fontSize = MICRO, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (c.open && !c.outside) IconAction(Ico.Back, "Back key") { Screens.back(c.pkg) }
         mainActions(c).forEach { a ->
-            GhostButton(a.label, a.icon, enabled = free, modifier = wide) { model.act(c.pkg, c.name, a.label, a.call) }
+            IconAction(a.icon, "${a.label}, ${c.name}", enabled = free) { model.act(c.pkg, c.name, a.label, a.call) }
         }
-        if (c.open && !c.outside) GhostButton("Back key", Ico.Back, modifier = wide) { Screens.back(c.pkg) }
-        model.clients.filter { it.pkg != c.pkg && it.open && !it.outside }.forEach { o -> key(o.pkg) { Small(model, o) { open(o.pkg) } } }
-    }
-}
-
-@Composable
-private fun Small(model: AppModel, c: Client, open: () -> Unit) {
-    val look = model.lookOf(c)
-    val shape = RoundedCornerShape(RADIUS_SM)
-    Column(
-        Modifier.fillMaxWidth().clip(shape).background(Surface2).border(1.dp, look.edge ?: Line, shape)
-            .clickable(role = Role.Button, onClick = open).semantics { contentDescription = "Switch to client ${c.letter}" },
-    ) {
-        Picture(model, c, Modifier.fillMaxWidth())
-        Row(Modifier.padding(horizontal = 8.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-            Dot(look.tone.color, 8.dp)
-            Spacer(Modifier.width(7.dp))
-            Text("${c.letter}  ${c.name}", color = Fg, fontSize = MICRO, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
+        MoreMenu(model, c)
+        Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(18.dp).background(LineStrong))
+        IconAction(if (place.small) Ico.Larger else Ico.Smaller, if (place.small) "Larger window" else "Smaller window") { place.small = !place.small }
+        IconAction(Ico.X, "Close the window, the client stays open") { leave() }
     }
 }

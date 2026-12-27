@@ -54,7 +54,7 @@ static STARTING: AtomicBool = AtomicBool::new(false);
 /// How often the Android engine rescans appStorage and reloads the config
 /// while monitoring. Kept in step with the poll interval so a manual logout or
 /// a fresh sign-in is picked up within one loop instead of after a delay.
-const SYNC_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+const SYNC_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Apply one sync pass to a config. Returns true when anything changed.
 /// - a package changed account (username / user_id) -> update that account
@@ -283,7 +283,7 @@ fn stopped_states(
     let now = crate::device::client_changes();
     let same = SEEN.swap(now, Ordering::SeqCst) == now;
     if let Some((at, key, states)) = cache.as_ref() {
-        if same && at.elapsed() < Duration::from_millis(1500) && *key == pkgs {
+        if same && at.elapsed() < Duration::from_secs(4) && *key == pkgs {
             return states.clone();
         }
     }
@@ -769,44 +769,7 @@ pub extern "system" fn Java_com_monke_tool_Native_accounts<'l>(
 /// (last_total, last_idle, last_good_pct)
 static CPU_LAST: std::sync::Mutex<(u64, u64, u64)> = std::sync::Mutex::new((0, 0, 0));
 
-static RAM_USED_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static RAM_SAMPLER: std::sync::Once = std::sync::Once::new();
-
-fn ensure_ram_sampler() {
-    RAM_SAMPLER.call_once(|| {
-        std::thread::spawn(|| loop {
-            let out = crate::device::shell_command(
-                crate::device::root_shell_name(),
-                "dumpsys meminfo | grep 'Used RAM:' | head -1",
-            )
-                .output();
-            if let Ok(o) = out {
-                let text = String::from_utf8_lossy(&o.stdout);
-                if let Some(line) = text.lines().next() {
-                    if let Some(pos) = line.find("Used RAM:") {
-                        let digits: String = line[pos + "Used RAM:".len()..]
-                            .chars()
-                            .skip_while(|c| c.is_whitespace())
-                            .take_while(|c| c.is_ascii_digit() || *c == ',')
-                            .filter(|c| *c != ',')
-                            .collect();
-                        if let Ok(kb) = digits.parse::<u64>() {
-                            if kb > 0 {
-                                RAM_USED_MB.store(
-                                    kb / 1024,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_secs(4));
-        });
-    });
-}
-
-/// Fast live phone metrics for the dashboard (polled every 0.5 s, no shell):
+/// Live phone metrics (polled every 3 s while Monke is on screen):
 /// "ram_used_mb|ram_total_mb|ram_pct|cpu_pct".
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_monke_tool_Native_liveTelemetry<'l>(
@@ -836,18 +799,10 @@ pub extern "system" fn Java_com_monke_tool_Native_liveTelemetry<'l>(
     if avail_kb == 0 {
         avail_kb = free_kb + buffers_kb + cached_kb;
     }
-    let fallback_used_kb = total_kb.saturating_sub(avail_kb);
-    // Android's own "Used RAM" (dumpsys meminfo, which includes app PSS and
-    // kernel) is sampled on a background thread every 4s; MemAvailable is the
-    // instant fallback until the first sample arrives.
-    ensure_ram_sampler();
-    let sampled_mb = RAM_USED_MB.load(std::sync::atomic::Ordering::Relaxed);
-    let used_mb = if sampled_mb > 0 {
-        sampled_mb
-    } else {
-        fallback_used_kb / 1024
-    };
-    let used_kb = used_mb.saturating_mul(1024);
+    // Not Android's own "Used RAM": `dumpsys meminfo` measures every process
+    // for that, which takes seconds of CPU time with several games open.
+    let used_kb = total_kb.saturating_sub(avail_kb);
+    let used_mb = used_kb / 1024;
     let total_mb = total_kb / 1024;
     // One-decimal percent so small memory changes are visible (stored as x10).
     let ram_pct10 = if total_kb > 0 {

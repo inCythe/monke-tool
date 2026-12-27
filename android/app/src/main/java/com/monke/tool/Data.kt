@@ -31,9 +31,9 @@ internal data class LogLine(val at: String, val level: String, val msg: String)
 
 internal data class LiveTel(val usedMb: Int = 0, val totalMb: Int = 0, val ramPct10: Int = 0, val cpuPct: Int = 0, val diskPct: Int = 0)
 
-/** Countdown anchored to the last timer value the engine sent; the UI ticks it
+/** [full] is what it counted from. Countdown anchored to the last timer value the engine sent; the UI ticks it
  *  locally so it counts down smoothly instead of jumping every poll. */
-internal data class TimerBase(val kind: String, val secs: Int, val at: Long)
+internal data class TimerBase(val kind: String, val secs: Int, val at: Long, val full: Int = secs)
 
 private const val RS = '\u001e'
 private const val US = '\u001f'
@@ -122,7 +122,11 @@ internal fun nextTimerBases(prev: Map<String, TimerBase>, accs: List<Acc>, now: 
         val old = prev[a.user]
         out[a.user] = if (old != null && old.kind == kind) {
             val remaining = ((old.at + old.secs * 1000L - now).coerceAtLeast(0L) / 1000L).toInt()
-            if (kotlin.math.abs(secs - remaining) <= 4) old else TimerBase(kind, secs, now)
+            when {
+                kotlin.math.abs(secs - remaining) <= 4 -> old
+                secs > remaining -> TimerBase(kind, secs, now)
+                else -> TimerBase(kind, secs, now, old.full)
+            }
         } else {
             TimerBase(kind, secs, now)
         }

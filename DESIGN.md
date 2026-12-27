@@ -5,20 +5,22 @@ How the Monke app looks, written so another project can copy it. Sizes are in
 Text sizes are `sp`, read the same way.
 
 Source: `android/app/src/main/java/com/monke/tool/Theme.kt` (values),
-`Widgets.kt` (parts), `ClientsUi.kt` (cards). The web dashboard's `style.css`
+`Widgets.kt` (parts), `ClientsUi.kt` (cards), `ClientView.kt` (window). The web dashboard's `style.css`
 uses the same colours. If this file and the code differ, the code is right.
 
 ## 1. The look in short
 
 - Dark, flat and dense: a control panel you glance at, not a marketing page.
-- Depth comes from slightly lighter greys and 1 px lines. No shadows on cards,
-  no gradients, no glass.
+- Depth comes from slightly lighter greys and 1 px lines. No shadows, except
+  under the floating window; no gradients, no glass.
 - One yellow. It means brand, main action, or "you are here". It never means a
   state.
-- State is a small coloured dot plus a plain word. No filled pills.
+- State is a coloured line under the picture (a small dot in lists) plus a plain
+  word. No filled pills.
 - Only problems get coloured text. When all is well, the screen is grey.
-- The thing itself comes first: a live picture of each client, with one or two
-  lines about it below.
+- The thing itself comes first: a picture of each client, with a few lines about
+  it below.
+- No text is ever cut off: a line that is too long gets smaller (`FitText`).
 
 ## 2. Colours
 
@@ -102,7 +104,7 @@ project keeps the tile and changes the letter.
 | Main | 40 | `Accent` | `OnAccent`, 13 / 600 | 16 | one per page |
 | Main, to stop | 40 | `Surface3` | `Err`, 13 / 600 | 16 | same button while running |
 | Normal | 36 | `Surface3` | `Fg`, 13 / 500 | 15 | page actions |
-| Icon | 32 × 32 | `Surface3`, or none for the three dots | none, read out | 15 | actions on a card |
+| Icon | 32 × 32 | none; on a picture `Ground` at 90 % | none, read out | 15 | actions on a card or window |
 
 - No border in the app. The web adds a 1 px `LineStrong` border and uses radius 7.
 - Icon + short verb: Open, Close, Rejoin, Recheck, Log out. Only an icon where
@@ -124,19 +126,33 @@ project keeps the tile and changes the letter.
 ```
 ┌──────────────────────────┐
 │                          │
-│      live picture 16:9   │
-│                  [24 fps]│
+│       picture 16:9       │
+│                  [r] [o] │
+│██████████████────────────│
 │ A  PlayerOne          ...│
-│ (o) In game      [r] [x] │
-│     1h 01m               │
+│ Teleporting, 164s left 2h│
+│ Executor loaded          │
 └──────────────────────────┘
 ```
 
-- The picture is the button: a tap opens it large.
-- Letter 15 in `Fg3`, name 13 / 600, cut with "…"; then state and one 11 line.
-- Nothing to show: `Ground` with an icon and one word in the middle.
-- The card's border is `Err`, or `Warn` for a detail, when it needs a look.
+- No border. The picture fills the top, its two actions sit in its corner.
+- The 3 high line under it has the state's colour; while a countdown runs it
+  drains to the left over 27 % of the same colour. `Warn` when the executor is
+  missing.
+- Letter 15 in `Fg3`, name 13 / 600; state 12 with the time in game at the right
+  in `Fg2`; one 11 line for the rest. Every line has the card's full width.
+- A problem tints the card 10 % `Err` and colours its words.
+- Nothing to show: `Ground` with one word in the middle.
+- The picture is refreshed about once a second and is a button: a tap opens the
+  client in the window.
 - While an action runs, a spinner and its name stand on the picture.
+
+**Floating window.** The opened client, live, over any page; the page stays
+usable around it and is not dimmed. `Surface3`, 1 px `LineStrong`, radius 10,
+shadow 18. Title bar 38: letter, name, state, then the client's actions, a line,
+smaller / larger, X. X closes the window, the power icon the client. Large is
+82 % of the page's width as far as the height allows, small 55 % of that. Drag
+it by the title bar; it stays 8 inside the page and where it was left.
 
 **List row.** For settings, versions and the log: text left, control right.
 
@@ -188,8 +204,7 @@ The web dashboard changes at 1240 (icon rail) and 720 (bottom bar).
 
 - The page title is the answer ("5 of 6 in game"), not the page's name.
 - Order: answer, warnings, meters, cards.
-- One client large: its picture takes the page, a 176 wide strip at the right has
-  its state and actions and the other clients as small live cards to switch to.
+- An opened client floats over the page; tapping another card switches to it.
 - Selected menu item: `Surface3` fill, `Accent` icon, `Fg` 600 text.
 - Settings: groups at one side, one group at a time; label and short
   description left, control right. Saves by itself 0.6 s after the last edit.
@@ -199,7 +214,8 @@ The web dashboard changes at 1240 (icon rail) and 720 (bottom bar).
 Only as an answer to something: colour change of a button, switch knob, meter,
 sidebar width, banner and toast coming in (fade and slide). The web uses
 0.12 s with `cubic-bezier(.2,.7,.3,1)` and turns motion off for
-`prefers-reduced-motion`. Nothing moves by itself except spinners.
+`prefers-reduced-motion`. The window comes in with
+a 0.16 s fade and grow. Nothing moves by itself except spinners and countdowns.
 
 ## 8. Words
 
@@ -281,4 +297,5 @@ Monke's state names. Change those.
 5. Things with a picture get a card each; plain lists share one card.
 6. Show only the buttons that work right now.
 7. Give destructive buttons `Err` text and a second tap.
-8. Look at it at 360, 720 and 1280 wide, and with the longest name.
+8. Look at it at 360, 720 and 1280 wide, and with the longest name:
+   nothing may be cut off.

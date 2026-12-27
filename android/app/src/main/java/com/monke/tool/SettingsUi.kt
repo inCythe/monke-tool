@@ -208,7 +208,7 @@ private fun GroupTab(group: Group, on: Boolean, modifier: Modifier = Modifier, o
     ) {
         Icon(group.icon, if (on) Accent else Fg3, 16.dp)
         Spacer(Modifier.width(9.dp))
-        Text(group.title, color = if (on) Fg else Fg2, fontSize = BODY, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
+        FitText(group.title, if (on) Fg else Fg2, BODY, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
     }
 }
 
@@ -278,8 +278,8 @@ internal fun SettingsPage(model: AppModel) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(720 to "1280 × 720", 540 to "960 × 540", 360 to "640 × 360").forEach { (h, text) ->
                                 val on = f.clientHeight == h
-                                Text(
-                                    text, color = if (on) Fg else Fg2, fontSize = META, maxLines = 1,
+                                FitText(
+                                    text, if (on) Fg else Fg2, META,
                                     fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
                                     modifier = Modifier.clip(RoundedCornerShape(RADIUS_SM)).background(if (on) Surface4 else Color.Transparent)
                                         .selectable(on, role = Role.RadioButton) { edit { f.clientHeight = h } }

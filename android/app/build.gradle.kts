@@ -12,12 +12,17 @@ android {
         applicationId = "com.monke.tool"
         minSdk = 26
         targetSdk = 34
-        versionCode = 38
-        versionName = "0.7.0"
+        versionCode = 39
+        versionName = "0.7.1"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
     buildTypes {
+        // What is published. Android runs a debuggable app much slower: it leaves
+        // out most optimisation and checks every call into Compose.
+        debug {
+            isDebuggable = false
+        }
         release {
             isMinifyEnabled = false
         }
