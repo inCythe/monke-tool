@@ -2,7 +2,7 @@ package com.monke.tool
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,7 +28,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -45,6 +44,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -86,16 +86,9 @@ internal fun FitText(
     )
 }
 
-/** The yellow tile that stands for Monke. */
+/** Monke's own icon. */
 @Composable
-internal fun Mark(size: Dp) {
-    Box(Modifier.size(size).background(Accent, RoundedCornerShape(size * 0.3f)), contentAlignment = Alignment.Center) {
-        Text(
-            "M", color = OnAccent, fontSize = (size.value * 0.58f).sp, lineHeight = (size.value * 0.7f).sp,
-            fontFamily = Display, fontWeight = FontWeight.Bold,
-        )
-    }
-}
+internal fun Mark(size: Dp) = Image(painterResource(R.mipmap.ic_launcher), null, Modifier.size(size))
 
 @Composable
 internal fun Brand(compact: Boolean = false) {
@@ -202,7 +195,7 @@ internal fun PrimaryButton(
             .clip(RoundedCornerShape(RADIUS_SM))
             .background(bg)
             .clickable(enabled = !busy, role = Role.Button) { onClick() }
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
@@ -244,6 +237,23 @@ internal fun GhostButton(
     }
 }
 
+/** One of several buttons that share a row; the word always shows. */
+@Composable
+internal fun RowButton(text: String, height: Dp, fontSize: TextUnit, modifier: Modifier, color: Color = Fg, enabled: Boolean = true, icon: Ico? = null, onClick: () -> Unit) {
+    Row(
+        modifier.height(height).clip(RoundedCornerShape(RADIUS_SM)).background(Surface3)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .alpha(if (enabled) 1f else 0.38f).padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
+    ) {
+        if (icon != null) {
+            Icon(icon, color, 15.dp)
+            Spacer(Modifier.width(7.dp))
+        }
+        FitText(text, color, fontSize, fontWeight = FontWeight.Medium)
+    }
+}
+
 /** A square button with only an icon; [label] is read out. */
 @Composable
 internal fun IconAction(icon: Ico, label: String, color: Color = Fg, enabled: Boolean = true, back: Color = Color.Transparent, onClick: () -> Unit) {
@@ -274,46 +284,6 @@ internal fun rememberConfirm(): Pair<String?, (String) -> Boolean> {
         } else {
             armed = key
             false
-        }
-    }
-}
-
-/** `ask`: the first tap turns the line into "Sure?". */
-internal class MenuItem(
-    val label: String, val icon: Ico, val ask: Boolean = false, val danger: Boolean = false, val enabled: Boolean = true, val onClick: () -> Unit,
-)
-
-/** Three dots that open a short list of actions. */
-@Composable
-internal fun DotsMenu(label: String, items: List<MenuItem>, busy: Boolean = false) {
-    var open by remember { mutableStateOf(false) }
-    val (armed, confirm) = rememberConfirm()
-    Box {
-        if (busy) Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) { Spinner(Fg2) }
-        else IconAction(Ico.More, label, Fg2) { open = true }
-        DropdownMenu(
-            open, { open = false }, containerColor = Surface3, shape = RoundedCornerShape(RADIUS),
-            border = BorderStroke(1.dp, LineStrong), tonalElevation = 0.dp, shadowElevation = 0.dp,
-        ) {
-            items.forEach { i ->
-                val sure = armed == i.label
-                val color = if (sure || i.danger) Err else Fg
-                Row(
-                    Modifier.widthIn(min = 150.dp).heightIn(min = 38.dp)
-                        .clickable(enabled = i.enabled, role = Role.Button) {
-                            if (!i.ask || confirm(i.label)) {
-                                open = false
-                                i.onClick()
-                            }
-                        }
-                        .alpha(if (i.enabled) 1f else 0.4f).padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(i.icon, color, 15.dp)
-                    Spacer(Modifier.width(10.dp))
-                    FitText(if (sure) "Sure?" else i.label, color, BODY)
-                }
-            }
         }
     }
 }

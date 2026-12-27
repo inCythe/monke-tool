@@ -320,7 +320,6 @@ private fun App() {
     val model = remember { AppModel.get(ctx) }
     var tab by remember { mutableStateOf(Tab.Clients) }
     var opened by remember { mutableStateOf<String?>(null) }
-    val place = remember { WindowPlace() }
     var navCollapsed by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
@@ -352,7 +351,8 @@ private fun App() {
     LaunchedEffect(tab) {
         if (tab == Tab.Clients) withContext(Dispatchers.IO) {
             while (true) {
-                if (MainActivity.shown) Screens.refresh(model.clients.filter { it.open && !it.outside }.map { it.pkg }.toSet())
+                // The dark page behind an opened client needs no new pictures.
+                if (MainActivity.shown && opened == null) Screens.refresh(model.clients.filter { it.open && !it.outside }.map { it.pkg }.toSet())
                 delay(1_000)
             }
         }
@@ -399,7 +399,7 @@ private fun App() {
                     PageFrame(Modifier.weight(1f), page)
                 }
             }
-            model.clients.find { it.pkg == opened }?.let { ClientWindow(model, it, place, maxWidth, maxHeight) { opened = null } }
+            model.clients.find { it.pkg == opened }?.let { ClientPreview(model, it, maxWidth, maxHeight, { p -> opened = p }) { opened = null } }
             NoticeHost(model, Modifier.align(Alignment.BottomCenter).padding(bottom = if (wc == WidthClass.Compact) 72.dp else 20.dp))
         }
     }
@@ -491,9 +491,7 @@ private fun Sidebar(
         ) {
             if (collapsed) {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(30.dp).background(Accent, RoundedCornerShape(9.dp)), contentAlignment = Alignment.Center) {
-                        Text("M", color = OnAccent, fontFamily = Display, fontWeight = FontWeight.Bold)
-                    }
+                    Mark(30.dp)
                 }
             } else {
                 Box(Modifier.padding(horizontal = 6.dp, vertical = 2.dp)) { Brand() }

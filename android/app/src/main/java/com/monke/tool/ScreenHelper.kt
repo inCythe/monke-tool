@@ -21,8 +21,6 @@ import android.os.SystemClock
 import android.system.Os
 import android.view.InputDevice
 import android.view.InputEvent
-import android.view.KeyCharacterMap
-import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import java.lang.reflect.InvocationTargetException
@@ -49,7 +47,6 @@ internal object ScreenHelper {
     /** package, 1 and a surface, or 0: nobody looks at it. */
     const val SHOW = 3
     const val TOUCH = 4
-    const val KEY = 5
     /** package, number of the picture Monke has. Answers "OK number width height" and
      *  the picture as RGB 565, or "same". */
     const val PICTURE = 6
@@ -57,10 +54,13 @@ internal object ScreenHelper {
 
     private const val NAME = "--nice-name=monke_screens"
     private const val SYSTEM = 1000
-    /** A card is hardly wider than this on any phone. */
-    private const val PICTURE_WIDTH = 480
+    /** The picture on a card is about 300 pixels wide on the phone. */
+    private const val PICTURE_WIDTH = 360
     private const val CALL_MS = 2_000L
     private const val GIVE_UP_MS = 12 * 3_600_000L
+
+    /** The clone's title bar: whatever a screen is higher than 16:9. */
+    fun bar(w: Int, h: Int): Int = (h - w * 9 / 16).coerceAtLeast(0)
 
     /** args: root|run, the secret Monke knows it by, Monke's user id, Monke's build. */
     @JvmStatic
@@ -170,12 +170,13 @@ internal object ScreenHelper {
             val from = plane.buffer
             val step = (image.width + PICTURE_WIDTH - 1) / PICTURE_WIDTH
             val w = image.width / step
-            val h = image.height / step
+            val top = bar(image.width, image.height)
+            val h = (image.height - top) / step
             val row = ByteArray(w * step * 4)
             val out = ByteArray(w * h * 2)
             var o = 0
             for (y in 0 until h) {
-                from.position((y * step + step / 2) * plane.rowStride)
+                from.position((top + y * step + step / 2) * plane.rowStride)
                 from.get(row)
                 var i = 0
                 repeat(w) {
@@ -300,14 +301,6 @@ internal object ScreenHelper {
                     s.shown = surface
                 }
                 TOUCH -> touch(screen(data), data)
-                KEY -> {
-                    val s = screen(data)
-                    val now = SystemClock.uptimeMillis()
-                    val key = data.readInt()
-                    for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
-                        send(s, KeyEvent(now, now, action, key, 0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
-                    }
-                }
                 STOP -> {
                     screens.values.forEach { it.display.release() }
                     screens.clear()

@@ -54,7 +54,8 @@ pub fn installed(cfg: &Config) -> Vec<String> {
 /// Shell step that makes a closed clone fill a `w` x `h` screen. AppCloner reads
 /// its window position from these settings when the client starts, and writes
 /// them back while it runs, so this only works between closing and opening it.
-/// It draws its title bar above the window, so that ends up off the screen.
+/// Its title bar takes the top of the window; Monke makes the screen that much
+/// higher and cuts it off (`ClientScreen.bar` in `Screens.kt`).
 fn fill_script(package: &str, w: i32, h: i32) -> String {
     let p = package.trim();
     format!(

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
+import android.hardware.display.DisplayManager
 import android.os.Binder
 import android.os.Handler
 import android.os.HandlerThread
@@ -14,7 +15,7 @@ import android.os.Looper
 import android.os.Parcel
 import android.os.Process
 import android.os.SystemClock
-import android.view.KeyEvent
+import android.util.DisplayMetrics
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
@@ -32,7 +33,10 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 /** A client's own screen. */
-internal data class ClientScreen(val number: Int, val w: Int, val h: Int)
+internal data class ClientScreen(val number: Int, val w: Int, val h: Int) {
+    /** Height of the clone's own title bar at the top, which is never shown. */
+    val bar: Int get() = ScreenHelper.bar(w, h)
+}
 
 /**
  * Every client runs on a screen of its own. The cards show a small picture of it
@@ -84,7 +88,7 @@ internal object Screens {
         val app = ctx.applicationContext
         listen(app)
         if (helper == null && !resize && !again && failedAt > 0 && SystemClock.elapsedRealtime() - failedAt < 60_000) return
-        val said = runCatching { connect(app); fill(resize) }.exceptionOrNull()
+        val said = runCatching { connect(app); fill(app, resize) }.exceptionOrNull()
         if (said == null) {
             failedAt = 0
             main.post { problem = "" }
@@ -148,7 +152,18 @@ internal object Screens {
         return true
     }
 
-    private fun fill(resize: Boolean) {
+    /**
+     * AppCloner draws its title bar 48 dp high, at the density of the phone's own
+     * screen (seen as 80 pixels on a 640 x 360 screen, phone density 267).
+     */
+    private fun titleBar(app: Context): Int {
+        val m = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        app.getSystemService(DisplayManager::class.java).getDisplay(android.view.Display.DEFAULT_DISPLAY).getRealMetrics(m)
+        return (48 * m.densityDpi + 80) / 160
+    }
+
+    private fun fill(app: Context, resize: Boolean) {
         val to = helper ?: error("no helper")
         val pkgs = Native.installedClients().split(',').filter { it.isNotBlank() }
         if (pkgs.isEmpty()) {
@@ -156,12 +171,14 @@ internal object Screens {
             return
         }
         val (w, h, dpi) = Native.screenSize().split('|').map { it.toInt() }
+        val bar = titleBar(app)
         var list = ""
         for (p in pkgs) {
             val out = ask(to, ScreenHelper.MAKE) {
                 writeString(p)
                 writeInt(w)
-                writeInt(h)
+                // The plain Roblox app has no title bar.
+                writeInt(if (p == "com.roblox.client") h else h + bar)
                 writeInt(dpi)
                 writeInt(if (resize) 1 else 0)
             }
@@ -303,16 +320,6 @@ internal object Screens {
                     writeFloat(at[i * 2])
                     writeFloat(at[i * 2 + 1])
                 }
-            }
-        }
-    }
-
-    fun back(pkg: String) {
-        val to = helper ?: return
-        calls.execute {
-            ask(to, ScreenHelper.KEY) {
-                writeString(pkg)
-                writeInt(KeyEvent.KEYCODE_BACK)
             }
         }
     }

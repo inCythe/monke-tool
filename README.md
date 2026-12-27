@@ -21,7 +21,7 @@ executor, using a native Rust engine and a Kotlin/Compose UI.
 - **Multi-account** — every logged-in client on the phone is detected
   automatically (account `Username` / `UserId` from `appStorage.json`).
 - **Clients inside Monke** — every client runs on a screen of its own (a virtual
-  display) and shows up as a card with its picture. Tap one to play in it in a floating window.
+  display) and shows up as a card with its picture. Tap one to play in it.
 - **Background service** — keeps monitoring alive
   (deviceidle whitelist + partial wake lock, no notification). If Android kills
   the process, monitoring resumes on its own and keeps the clients that are

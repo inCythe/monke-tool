@@ -5,14 +5,14 @@ How the Monke app looks, written so another project can copy it. Sizes are in
 Text sizes are `sp`, read the same way.
 
 Source: `android/app/src/main/java/com/monke/tool/Theme.kt` (values),
-`Widgets.kt` (parts), `ClientsUi.kt` (cards), `ClientView.kt` (window). The web dashboard's `style.css`
+`Widgets.kt` (parts), `ClientsUi.kt` (cards), `ClientView.kt` (opened client). The web dashboard's `style.css`
 uses the same colours. If this file and the code differ, the code is right.
 
 ## 1. The look in short
 
 - Dark, flat and dense: a control panel you glance at, not a marketing page.
-- Depth comes from slightly lighter greys and 1 px lines. No shadows, except
-  under the floating window; no gradients, no glass.
+- Depth comes from slightly lighter greys and 1 px lines. No shadows, no
+  gradients, no glass.
 - One yellow. It means brand, main action, or "you are here". It never means a
   state.
 - State is a coloured line under the picture (a small dot in lists) plus a plain
@@ -93,9 +93,8 @@ such as "No executor, 80s". Meters: `Ok`, from 75 % `Warn`, from 90 % `Err`.
 
 ## 5. Parts
 
-**Logo.** Yellow tile with a bold dark letter: radius 0.3 × size, letter 0.58 ×
-size. 26 in the sidebar with the name (18, bold) after a gap of 10. Another
-project keeps the tile and changes the letter.
+**Logo.** `icon.png`: the monkey with sunglasses over an M on a yellow tile, also
+the app's icon. 26 in the sidebar with the name (18, bold) after a gap of 10.
 
 **Buttons**
 
@@ -104,19 +103,21 @@ project keeps the tile and changes the letter.
 | Main | 40 | `Accent` | `OnAccent`, 13 / 600 | 16 | one per page |
 | Main, to stop | 40 | `Surface3` | `Err`, 13 / 600 | 16 | same button while running |
 | Normal | 36 | `Surface3` | `Fg`, 13 / 500 | 15 | page actions |
-| Icon | 32 × 32 | none; on a picture `Ground` at 90 % | none, read out | 15 | actions on a card or window |
+| Icon | 32 × 32 | `Surface4` | none, read out | 15 | only X, to go back |
 
 - No border in the app. The web adds a 1 px `LineStrong` border and uses radius 7.
 - Icon + short verb: Open, Close, Rejoin, Recheck, Log out. Only an icon where
   space is short, with the verb for screen readers and as a label elsewhere.
-- At most two actions on a card. The rest is behind three dots: `Surface3`, 1 px
-  `LineStrong`, radius 10, lines 38 high.
+- Nothing is hidden behind a menu. Every action is a button with its word, always
+  in the same place; one that is not possible right now is at 38 %.
+- Buttons in a row share its width: 30 high with 11 text on a card, 34 with an
+  icon under the opened client, 36 on the page. Gaps 4 to 6.
 - Destructive: same fill, text and icon in `Err`.
 - Busy: a spinner replaces the icon; the label stays, or says "Starting…".
 - Disabled: 40–45 % opacity.
 - **Ask twice:** the first tap turns the label into "Sure?" (large buttons: "Tap
   again") in `Err` for 3 seconds, the second tap does it. No dialog.
-- **Show what is possible now:** Open when closed, Close when open; never both.
+- **Show what is possible now:** Open when closed, Close when open, in one place.
 
 **Card.** `Surface2`, 1 px `Line`, radius 10. A list is one card with rows and
 1 px dividers, not a card per item.
@@ -124,35 +125,31 @@ project keeps the tile and changes the letter.
 **Picture card**
 
 ```
-┌──────────────────────────┐
-│                          │
-│       picture 16:9       │
-│                  [r] [o] │
-│██████████████────────────│
-│ A  PlayerOne          ...│
-│ Teleporting, 164s left 2h│
-│ Executor loaded          │
-└──────────────────────────┘
+┌─────────────────┬───────────────────────────┐
+│                 │ A PlayerOne               │
+│  picture 16:9   │ In game                   │
+│                 │ Executor not loaded, 120s │
+│                 │ 1m 25s in game            │
+│███████████████████████████████──────────────│
+│[Rejoin][Close][Kill][Recheck][Log out][Delete]│
+└─────────────────┴───────────────────────────┘
 ```
 
-- No border. The picture fills the top, its two actions sit in its corner.
-- The 3 high line under it has the state's colour; while a countdown runs it
-  drains to the left over 27 % of the same colour. `Warn` when the executor is
-  missing.
-- Letter 15 in `Fg3`, name 13 / 600; state 12 with the time in game at the right
-  in `Fg2`; one 11 line for the rest. Every line has the card's full width.
+- No border. Picture 96 high at the left (112 in a tall window), words beside it,
+  left-aligned and centred in height, all buttons underneath.
+- The 3 high line has the state's colour; while a countdown runs it drains to the
+  left over 27 % of the same colour. `Warn` when the executor is missing.
+- Letter 15 in `Fg3`, name 13 / 600, state 12, the rest 11.
 - A problem tints the card 10 % `Err` and colours its words.
 - Nothing to show: `Ground` with one word in the middle.
 - The picture is refreshed about once a second and is a button: a tap opens the
-  client in the window.
+  client large.
 - While an action runs, a spinner and its name stand on the picture.
 
-**Floating window.** The opened client, live, over any page; the page stays
-usable around it and is not dimmed. `Surface3`, 1 px `LineStrong`, radius 10,
-shadow 18. Title bar 38: letter, name, state, then the client's actions, a line,
-smaller / larger, X. X closes the window, the power icon the client. Large is
-82 % of the page's width as far as the height allows, small 55 % of that. Drag
-it by the title bar; it stays 8 inside the page and where it was left.
+**Opened client.** In the middle of the page, which is darkened with 80 % black. It
+does not move. Header 38: name, state and details from the left, then the letters
+of the open clients to switch (`Accent` = this one) and X. Under it the live
+picture as large as fits, then all buttons. A tap beside it goes back.
 
 **List row.** For settings, versions and the log: text left, control right.
 
@@ -183,28 +180,27 @@ colour. No emoji and no filled icons.
 
 | Width | Navigation | Cards |
 | --- | --- | --- |
-| under 600 | top bar + bottom bar (56) | as many as fit, 200 wide or more |
-| 600–899 | icon rail (64) | up to three in a row |
-| 900 and up | sidebar (200), can shrink to 64 | three in a row, six on one screen |
+| under 600 | top bar + bottom bar (56) | one below the other |
+| 600–899 | icon rail (64) | as many as fit, 320 wide or more |
+| 900 and up | sidebar (200), can shrink to 64 | two in a row, six on one screen; three when very wide |
 
 The web dashboard changes at 1240 (icon rail) and 720 (bottom bar).
 
 ```
 ┌──────────────┬──────────────────────────────────────────────────────┐
-│ [M] Monke    │ 5 of 6 in game      [Stop monitoring] [Open all] ... │
+│ [M] Monke    │ 5 of 6 in game           RAM 62%  CPU 48%  Disk 41%  │
 │              │ Monitoring for 1h 1m                                 │
-│ Clients      │ RAM 62% -------   CPU 48% -------   Disk 41% ------- │
-│ Activity     │ ┌──────────────┐ ┌──────────────┐ ┌──────────────┐   │
-│ Settings     │ │   picture    │ │   picture    │ │   picture    │   │
-│              │ │ A PlayerOne  │ │ B PlayerTwo  │ │ C PlayerThree│   │
-│              │ └──────────────┘ └──────────────┘ └──────────────┘   │
-│ (o) On 1h 1m │ ┌──────────────┐ ┌──────────────┐ ┌──────────────┐   │
+│ Clients      │ [Stop][Open all][Close all][Scan phone][Log out all] │
+│ Activity     │ ┌─────────┬──────────────┐ ┌─────────┬─────────────┐ │
+│ Settings     │ │ picture │ A PlayerOne  │ │ picture │ B PlayerTwo │ │
+│              │ ├─────────┴──────────────┤ ├─────────┴─────────────┤ │
+│              │ │ all buttons            │ │ all buttons           │ │
+│ (o) On 1h 1m │ └────────────────────────┘ └───────────────────────┘ │
 └──────────────┴──────────────────────────────────────────────────────┘
 ```
 
 - The page title is the answer ("5 of 6 in game"), not the page's name.
-- Order: answer, warnings, meters, cards.
-- An opened client floats over the page; tapping another card switches to it.
+- Order: answer with the meters beside it, buttons for all, warnings, cards.
 - Selected menu item: `Surface3` fill, `Accent` icon, `Fg` 600 text.
 - Settings: groups at one side, one group at a time; label and short
   description left, control right. Saves by itself 0.6 s after the last edit.
@@ -214,8 +210,8 @@ The web dashboard changes at 1240 (icon rail) and 720 (bottom bar).
 Only as an answer to something: colour change of a button, switch knob, meter,
 sidebar width, banner and toast coming in (fade and slide). The web uses
 0.12 s with `cubic-bezier(.2,.7,.3,1)` and turns motion off for
-`prefers-reduced-motion`. The window comes in with
-a 0.16 s fade and grow. Nothing moves by itself except spinners and countdowns.
+`prefers-reduced-motion`. An opened client fades
+in within 0.14 s. Nothing moves by itself except spinners and countdowns.
 
 ## 8. Words
 

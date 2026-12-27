@@ -82,6 +82,8 @@ class MonkeService : Service() {
             val installed = packageManager.getPackageInfo(packageName, 0).lastUpdateTime
             val updated = prefs.getLong(KEY_STARTED_BUILD, 0L) != installed
             val again = resume && !updated
+            // First: the clients' title bars, which are cut off, follow the phone's density.
+            runCatching { Native.ensureDisplay() }
             // Before the first launch. A clean start closes the clients anyway.
             runCatching { Screens.ensure(this, resize = !again) }
             val refusal = runCatching { Native.startEngine(again) }
@@ -94,7 +96,6 @@ class MonkeService : Service() {
                 stopSelf()
             } else {
                 prefs.edit().remove(KEY_LAST_ERROR).putLong(KEY_STARTED_BUILD, installed).apply()
-                runCatching { Native.ensureDisplay() }
                 runCatching { OrientationOverlay.applyFromConfig(this) }
             }
         }
