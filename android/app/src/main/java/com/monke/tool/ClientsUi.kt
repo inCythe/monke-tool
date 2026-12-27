@@ -2,6 +2,7 @@ package com.monke.tool
 
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
 import androidx.compose.animation.AnimatedVisibility
@@ -91,9 +92,9 @@ internal class Look(
         Tone.Bad -> Ico.Alert
         Tone.Idle -> Ico.Power
     }
-    /** The glowing edge of a card: in the game, or a problem. */
+    /** The glowing edge of a card: the state's own colour, for in the game or a problem. */
     val edge: Color? get() = when (tone) {
-        Tone.Ok -> Accent
+        Tone.Ok -> Ok
         Tone.Bad -> Err
         else -> null
     }
@@ -159,22 +160,16 @@ private fun ActionButton(model: AppModel, c: Client, a: Action, confirm: Pair<St
     ) { if (!a.ask || confirm.second(a.label)) model.act(c.pkg, c.name, a.label, a.call) }
 }
 
-/** All buttons of a client side by side, under the opened client. */
+/** All buttons of a client below each other, beside its picture. */
 @Composable
-internal fun ActionRow(model: AppModel, c: Client, fontSize: TextUnit, modifier: Modifier) {
-    val confirm = rememberConfirm()
-    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        actionsOf(c).forEach { ActionButton(model, c, it, confirm, fontSize, false, Modifier.weight(1f).height(34.dp)) }
-    }
-}
-
-/** All buttons of a client below each other, on its card. */
-@Composable
-private fun ActionColumn(model: AppModel, c: Client, modifier: Modifier) {
+internal fun ActionColumn(
+    model: AppModel, c: Client, modifier: Modifier,
+    fontSize: TextUnit = MICRO, height: Dp = 24.dp,
+) {
     val confirm = rememberConfirm()
     Column(modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
         actionsOf(c).forEach { a ->
-            ActionButton(model, c, a, confirm, MICRO, true, Modifier.fillMaxWidth().height(24.dp))
+            ActionButton(model, c, a, confirm, fontSize, true, Modifier.fillMaxWidth().height(height))
         }
     }
 }
@@ -228,7 +223,7 @@ private fun AppModel.headline(): Pair<String, String> {
 private fun Head(model: AppModel) {
     val (title, sub) = model.headline()
     PageHeader(title, sub) {
-        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) { model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.width(100.dp)) } }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.width(94.dp)) } }
     }
 }
 
@@ -241,7 +236,7 @@ private fun StartButton(model: AppModel, modifier: Modifier) {
             false -> "Stopping…"
             null -> if (running) "Stop monitoring" else "Start monitoring"
         },
-        icon = if (running) Ico.Square else Ico.Play,
+        icon = if (running) Ico.Stop else Ico.Start,
         danger = running,
         busy = model.transition != null,
         modifier = modifier,
@@ -316,13 +311,16 @@ private fun AppModel.loads() = listOf("RAM" to (live.ramPct10 + 5) / 10, "CPU" t
 
 @Composable
 private fun Meter(name: String, pct: Int, modifier: Modifier) {
-    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        FitText(name, Fg3, MICRO, Modifier.width(29.dp))
-        Box(Modifier.weight(1f).height(5.dp).background(Surface4, RoundedCornerShape(3.dp))) {
-            Box(Modifier.fillMaxWidth((pct / 100f).coerceIn(0f, 1f)).fillMaxHeight().background(loadColor(pct), RoundedCornerShape(3.dp)))
+    Column(modifier.background(Surface2, RoundedCornerShape(RADIUS_SM)).padding(horizontal = 9.dp, vertical = 6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(name, color = Fg3, fontSize = MICRO)
+            Spacer(Modifier.weight(1f))
+            Text("$pct%", color = Fg, fontSize = MICRO, fontWeight = FontWeight.SemiBold)
         }
-        Spacer(Modifier.width(7.dp))
-        FitText("$pct%", Fg, MICRO, Modifier.width(27.dp), FontWeight.SemiBold)
+        Spacer(Modifier.height(5.dp))
+        Box(Modifier.fillMaxWidth().height(4.dp).background(Surface4, RoundedCornerShape(2.dp))) {
+            Box(Modifier.fillMaxWidth((pct / 100f).coerceIn(0f, 1f)).fillMaxHeight().background(loadColor(pct), RoundedCornerShape(2.dp)))
+        }
     }
 }
 
@@ -401,7 +399,7 @@ private val CARD_PICTURE = 108.dp
 @Composable
 private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () -> Unit) {
     val look = model.lookOf(c)
-    Row(modifier.panel(look.edge).padding(9.dp)) {
+    Row(modifier.panel(look.edge, look.left).padding(9.dp)) {
         Column(Modifier.weight(1f)) {
             Box(Modifier.height(CARD_PICTURE).clip(RoundedCornerShape(RADIUS_SM))) {
                 Picture(

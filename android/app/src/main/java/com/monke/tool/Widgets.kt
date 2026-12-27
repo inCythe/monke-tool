@@ -67,28 +67,28 @@ import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 private val PanelFill = Brush.linearGradient(listOf(Color(0xFF181B21), Color(0xFF101216)))
-private val RaisedFill = Brush.verticalGradient(listOf(Color(0xFF252932), Color(0xFF1B1E25)))
-private val AccentFill = Brush.verticalGradient(listOf(Color(0xFFFFDA5C), Color(0xFFEFB92F)))
+private val RaisedFill = SolidColor(Surface3)
+private val AccentFill = SolidColor(Accent)
 
-/** The surface of a card. A coloured [edge] glows. */
-internal fun Modifier.panel(edge: Color? = null): Modifier {
+/** The surface of a card. A coloured [edge] glows, by [glow] of its strength. */
+internal fun Modifier.panel(edge: Color? = null, glow: Float = 1f): Modifier {
     val shape = RoundedCornerShape(RADIUS)
-    val glow = if (edge == null) this else drawBehind {
+    val rings = if (edge == null || glow <= 0f) this else drawBehind {
         // A few soft rings: far cheaper than a real blur on six cards.
         for (i in 1..4) {
             val d = i * 1.5.dp.toPx()
             drawRoundRect(
-                edge.copy(alpha = 0.16f / i), Offset(-d, -d), Size(size.width + 2 * d, size.height + 2 * d),
+                edge.copy(alpha = 0.16f * glow / i), Offset(-d, -d), Size(size.width + 2 * d, size.height + 2 * d),
                 CornerRadius(RADIUS.toPx() + d), Stroke(1.5.dp.toPx()),
             )
         }
     }
-    return glow.clip(shape).background(PanelFill).border(1.dp, edge ?: Line, shape)
+    return rings.clip(shape).background(PanelFill).border(1.dp, edge ?: Line, shape)
 }
 
-/** The surface of a button: lit from above. */
-private fun Modifier.raised(fill: Brush = RaisedFill): Modifier =
-    clip(RoundedCornerShape(RADIUS_SM)).background(fill).border(1.dp, Color.White.copy(alpha = 0.05f), RoundedCornerShape(RADIUS_SM))
+/** The surface of a button: one flat shade and a hairline. */
+private fun Modifier.raised(fill: Brush = RaisedFill, edge: Color = Line): Modifier =
+    clip(RoundedCornerShape(RADIUS_SM)).background(fill).border(1.dp, edge, RoundedCornerShape(RADIUS_SM))
 
 /** Makes what is too wide smaller instead of cutting it off. */
 private fun Modifier.shrinkToFit() = layout { child, room ->
@@ -125,7 +125,7 @@ internal fun Brand(compact: Boolean = false) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Mark(if (compact) 24.dp else 26.dp)
         Spacer(Modifier.width(10.dp))
-        Text("Monke", color = Fg, fontSize = 18.sp, fontFamily = Display, fontWeight = FontWeight.Bold)
+        Text("Monke Tool", color = Fg, fontSize = 18.sp, fontFamily = Display, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -274,7 +274,7 @@ internal fun GroupButton(
 ) {
     val fg = if (main) OnAccent else color
     Row(
-        modifier.raised(if (main) AccentFill else RaisedFill)
+        modifier.raised(if (main) AccentFill else RaisedFill, if (main) Accent else Line)
             .clickable(enabled = enabled && !busy, role = Role.Button, onClick = onClick)
             .alpha(if (enabled) 1f else 0.38f).padding(horizontal = if (start) 10.dp else 5.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = if (start) Arrangement.Start else Arrangement.Center,

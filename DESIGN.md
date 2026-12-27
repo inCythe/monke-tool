@@ -12,9 +12,12 @@ colours from before 0.7.3. If this file and the code differ, the code is right.
 
 - Nearly black, with raised parts and light at the edges: a control panel you
   glance at, not a marketing page.
-- Depth comes from soft gradients inside cards and buttons and 1 px lines. The only
-  glow is the edge of a card that is in the game (yellow) or has a problem (red).
-- One yellow. It means brand, main action, "you are here", or "in the game".
+- Depth comes from the surfaces and 1 px lines: cards keep their soft gradient,
+  buttons are one flat shade. The only glow is the edge of a card that is in the
+  game (green) or has a problem (red).
+- One yellow. It means brand, main action and "you are here" (the selected
+  tab, the current client's letter). A state wears its own colour: green in the
+  game, red for a problem.
 - State is an icon and a word in the state's colour. No filled pills.
 - The thing itself comes first: a picture of each client, with a few lines about
   below it and its buttons beside it.
@@ -92,30 +95,35 @@ such as "No executor, 80s". Meters: `Ok`, from 75 % `Warn`, from 90 % `Err`.
 ## 5. Parts
 
 **Logo.** `icon.png`: the monkey with sunglasses over an M on a yellow tile, also
-the app's icon. 26 in the sidebar with the name (18, bold) after a gap of 10.
+the app's icon. 26 in the sidebar with the name "Monke Tool" (18, bold) after a
+gap of 10.
 
 **Buttons**
 
 | Kind | Height | Fill | Text | Icon | Use |
 | --- | --- | --- | --- | --- | --- |
-| Main | 38 | `#FFDA5C` to `#EFB92F` | `OnAccent`, 13 / 600 | 16 | one per page |
+| Main | 38 | `Accent` flat | `OnAccent`, 13 / 600 | 16 | one per page |
 | Main, to stop | 38 | `Err` at 15 % | `Err`, 13 / 600 | 16 | same button while running |
-| Normal | 36 | `#252932` to `#1B1E25` | `Fg`, 13 / 600 | 15 | page actions |
-| Icon | 32 × 32 | `Surface4` | none, read out | 15 | only X, to go back |
+| Normal | 36 | `Surface3` flat | `Fg`, 13 / 600 | 15 | page actions |
+| Icon | 32 × 32 | `Surface3` | none, read out | 15 | only X, to go back |
 
-- Fills run from top to bottom, with a 1 px edge of white at 5 %. The web adds a 1 px `LineStrong` border and uses radius 7.
+- Buttons are flat: `SolidColor`, no gradient and no white top light, with a
+  1 px border — `Accent` on the main button, `Line` on the normal one. The web
+  adds a 1 px `LineStrong` border and uses radius 7.
 - Icon + short verb: Open, Close, Rejoin, Recheck, Log out. Only an icon where
   space is short, with the verb for screen readers and as a label elsewhere.
 - Nothing is hidden behind a menu. Every action is a button with its word, always
   in the same place; one that is not possible right now is at 38 %.
 - On a card they stand below each other, 98 wide, 24 high, text 11, icons and
-  words lined up at the left, gap 3. Under the opened client they share a row,
-  34 high.
+  words lined up at the left, gap 3. Under the opened client they are a stack
+  on the right (`ActionColumn`): 118 wide, 38 high, gap 3, 26 high and 11 sp in
+  the compact width class.
 - **Main on a card:** the first action (Rejoin / Join, or Open for a client with
-  no account) is yellow, `AccentFill` fill with `OnAccent` text and icon. When it
-  is armed for the second tap ("Sure?") it goes back to the normal raised fill
-  with `Err` text.
-- Destructive (Kill, Log out, Delete): same raised fill, text and icon in `Err`.
+  no account) is yellow, flat `Accent` fill with an `Accent` border and
+  `OnAccent` text and icon. When it is armed for the second tap ("Sure?") it goes
+  back to the normal flat `Surface3` fill with `Err` text.
+- Destructive (Kill, Log out, Delete): same flat `Surface3` fill with the `Line`
+  border, text and icon in `Err`.
 - Busy: a spinner replaces the icon; the label stays, or says "Starting…".
 - Disabled: 38 % opacity.
 - **Ask twice:** the first tap turns the label into "Sure?" (large buttons: "Tap
@@ -144,8 +152,10 @@ the app's icon. 26 in the sidebar with the name (18, bold) after a gap of 10.
   time in game and the detail, with an alert icon if it is a warning. A countdown
   takes the second line. Right column: all buttons, 98 wide, stacked, each 24
   high, 11 sp text, gap 3.
-- Edge: `Accent` in the game, `Err` for a problem, both with a soft glow made of
-  four fading rings; else `Line`.
+- Edge: the state's own colour — `Ok` green in the game, `Err` red for a
+  problem. The 1 px border stays; the glow is four fading rings around it and
+  follows the countdown (`ClientCard` passes `look.left` as the glow), so it
+  fades out as the time runs down. Else `Line`.
 - On the picture: the client's letter top left, a dot in the edge's colour top
   right, and while a countdown runs a 3 high line at the bottom that drains.
 - Nothing to show: black with a picture icon, or a spinner while it opens.
@@ -154,17 +164,21 @@ the app's icon. 26 in the sidebar with the name (18, bold) after a gap of 10.
 - While an action runs, a spinner and its name stand on the picture.
 
 **Opened client.** In the middle of the page, which is darkened with 80 % black. It
-does not move. Header 38: name, state and details from the left, then the letters
-of the open clients to switch (`Accent` = this one) and X. Under it the live
-picture as large as fits, then all buttons. A tap beside it goes back.
+does not move. The panel is the 16:9 live picture plus its button column on the
+right (`ActionColumn`, 118 wide, 38 high each, 26 high on compact). Header 38:
+name, state and details from the left, then the letters of the open clients to
+switch (`Accent` = this one), a 1 px `LineStrong` divider 18 high with a 6 gap,
+then X on a `Surface3` tile, so X cannot read as one more letter. On compact the
+letters sit under the picture. A tap beside it goes back.
 
 **List row.** For settings, versions and the log: text left, control right.
 
 **State label.** 8 dot, gap 7, text 12. Extra line under it: 11, indented 15 so
 it starts under the text.
 
-**Meters.** One line each: name 11 in `Fg3`, bar 5 high on `Surface4`, number
-11 / 600.
+**Meters.** Small `Surface2` tiles, 94 wide, radius 9, padding 9 and 6: name 11
+in `Fg3` left, value 11 / 600 right, a 4 high bar on `Surface4` under them,
+filled in the meter's colour (`Ok`, from 75 % `Warn`, from 90 % `Err`).
 
 **Switch.** 40 × 22, knob 16. On: `Accent` with an `OnAccent` knob. Off:
 `Surface4` with an `Fg2` knob. The whole row can be tapped.
@@ -181,7 +195,8 @@ sentence. 3.5 s, errors 6 s, tap to dismiss.
 **Dialog (web only).** `Surface2`, `LineStrong` border, radius 14, on 65 % black.
 
 **Icons.** [Lucide](https://lucide.dev), 24 grid, 2 px round strokes, one
-colour. No emoji and no filled icons.
+colour. No emoji and no filled icons. Start and Stop monitoring use Lucide
+circle-play (`Ico.Start`) and circle-stop (`Ico.Stop`), not Play / Square.
 
 ## 6. Layout
 
@@ -195,7 +210,7 @@ The web dashboard changes at 1240 (icon rail) and 720 (bottom bar).
 
 ```
 ┌──────────────┬──────────────────────────────────────────┐
-│ [M] Monke    │ 5 of 6 in game            RAM CPU Disk   │
+│ [M] Monke Tool│ 5 of 6 in game           [RAM][CPU][Disk]│
 │              │ Monitoring for 1h 02m   [====] [==] [==] │
 │ Clients      │ [Stop monitoring] [Open all][Close all]  │
 │ Activity     │                   [Scan phone][Log out all]│

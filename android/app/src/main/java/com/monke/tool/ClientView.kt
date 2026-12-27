@@ -52,7 +52,7 @@ internal fun LiveView(pkg: String, screen: ClientScreen, modifier: Modifier) {
 }
 
 private val HEADER = 38.dp
-private val BUTTONS = 46.dp
+private val BUTTONS = 118.dp
 private val EDGE = 8.dp
 
 /** One client, live and ready to use, in the middle of the darkened page. */
@@ -60,8 +60,9 @@ private val EDGE = 8.dp
 internal fun ClientPreview(model: AppModel, c: Client, pageWidth: Dp, pageHeight: Dp, open: (String) -> Unit, leave: () -> Unit) {
     BackHandler(onBack = leave)
     val compact = LocalWidthClass.current == WidthClass.Compact
-    val room = pageHeight - EDGE * 2 - HEADER - 3.dp - BUTTONS - if (compact) HEADER else 0.dp
-    val width = minOf(pageWidth - EDGE * 2, room * (16f / 9f))
+    val room = pageHeight - EDGE * 2 - HEADER - 3.dp - if (compact) HEADER else 0.dp
+    val picture = minOf(pageWidth - EDGE * 2 - BUTTONS - 8.dp, room * (16f / 9f))
+    val width = picture + BUTTONS + 8.dp
     val entry = remember { Animatable(0f) }
     LaunchedEffect(Unit) { entry.animateTo(1f, tween(140)) }
     val look = model.lookOf(c)
@@ -70,40 +71,51 @@ internal fun ClientPreview(model: AppModel, c: Client, pageWidth: Dp, pageHeight
             .clickable(interactionSource = null, indication = null, onClickLabel = "Back to all clients", onClick = leave),
         contentAlignment = Alignment.Center,
     ) {
-        Column(
+        Row(
             Modifier.width(width).panel()
                 // Only a tap beside the panel closes it.
                 .pointerInput(Unit) { detectTapGestures { } },
         ) {
-            Row(Modifier.fillMaxWidth().height(HEADER).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (compact) {
-                    Column(Modifier.weight(1f).padding(end = 8.dp)) {
-                        FitText(c.name, Fg, META, fontWeight = FontWeight.SemiBold)
-                        FitText(listOf(look.word, look.time, look.more).filter { it.isNotEmpty() }.joinToString(", "), if (look.bad) Err else Fg2, MICRO)
-                    }
-                } else {
-                    Row(Modifier.weight(1f).padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(c.name, color = Fg, fontSize = BODY, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
-                        Spacer(Modifier.width(12.dp))
-                        State(look)
-                        if (look.time.isNotEmpty()) {
-                            Spacer(Modifier.width(12.dp))
-                            Icon(Ico.Clock, Fg3, 13.dp)
-                            Spacer(Modifier.width(5.dp))
-                            Text(look.time, color = Fg2, fontSize = META, maxLines = 1, softWrap = false)
+            Column(Modifier.width(picture)) {
+                Row(Modifier.fillMaxWidth().height(HEADER).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (compact) {
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                            FitText(c.name, Fg, META, fontWeight = FontWeight.SemiBold)
+                            FitText(listOf(look.word, look.time, look.more).filter { it.isNotEmpty() }.joinToString(", "), if (look.bad) Err else Fg2, MICRO)
                         }
-                        Spacer(Modifier.width(12.dp))
-                        FitText(look.more, look.moreColor, META, Modifier.weight(1f))
+                    } else {
+                        Row(Modifier.weight(1f).padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(c.name, color = Fg, fontSize = BODY, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                            Spacer(Modifier.width(12.dp))
+                            State(look)
+                            if (look.time.isNotEmpty()) {
+                                Spacer(Modifier.width(12.dp))
+                                Icon(Ico.Clock, Fg3, 13.dp)
+                                Spacer(Modifier.width(5.dp))
+                                Text(look.time, color = Fg2, fontSize = META, maxLines = 1, softWrap = false)
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            FitText(look.more, look.moreColor, META, Modifier.weight(1f))
+                        }
+                        Others(model, c, open)
+                        Spacer(Modifier.width(10.dp))
+                        // A line keeps the X from reading as one more client letter.
+                        Box(Modifier.width(1.dp).height(18.dp).background(LineStrong))
+                        Spacer(Modifier.width(6.dp))
                     }
-                    Others(model, c, open)
-                    Spacer(Modifier.width(8.dp))
+                    IconAction(Ico.X, "Back to all clients, this one stays open", Fg, back = Surface3) { leave() }
                 }
-                IconAction(Ico.X, "Back to all clients, this one stays open", back = Surface4) { leave() }
+                StateBar(look)
+                key(c.pkg) { Picture(model, c, Modifier.fillMaxWidth(), live = true) }
+                if (compact) Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 6.dp)) { Others(model, c, open) }
             }
-            StateBar(look)
-            key(c.pkg) { Picture(model, c, Modifier.fillMaxWidth(), live = true) }
-            ActionRow(model, c, if (compact) MICRO else BODY, Modifier.padding(6.dp))
-            if (compact) Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 6.dp)) { Others(model, c, open) }
+            Spacer(Modifier.width(8.dp))
+            ActionColumn(
+                model, c,
+                Modifier.width(BUTTONS).padding(6.dp),
+                fontSize = if (compact) MICRO else BODY,
+                height = if (compact) 26.dp else 38.dp,
+            )
         }
     }
 }
