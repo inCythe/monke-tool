@@ -20,7 +20,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 // --- rejoin guard -----------------------------------------------------------
-const REJOIN_COOLDOWN: Duration = Duration::from_secs(15);
 const TELEMETRY_EVERY: Duration = Duration::from_secs(30);
 /// A running executor rewrites its heartbeat every 0.5s. If it goes silent
 /// longer than this while the client is in game, mark it Not Loaded.
@@ -219,9 +218,9 @@ impl Guard {
         }
     }
 
-    fn ready(&self, idx: usize, now: Instant) -> bool {
+    fn ready(&self, idx: usize, now: Instant, cooldown: Duration) -> bool {
         match self.last_rejoin.get(idx).copied().flatten() {
-            Some(t) => now.duration_since(t) >= REJOIN_COOLDOWN,
+            Some(t) => now.duration_since(t) >= cooldown,
             None => true,
         }
     }
@@ -1240,7 +1239,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                             let g = lock(&shared);
                             g.accounts.get(idx).map(|rt| rt.banned).unwrap_or(true)
                         };
-                        if !was_banned {
+                        if !was_banned && cfg.webhook_ban {
                             let ping = if cfg.webhook_ping.trim().is_empty() {
                                 None
                             } else {
@@ -1485,7 +1484,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                                 );
                             }
                             let urgent = exec_timed_out || force_reason.is_some();
-                            if urgent || guard.ready(idx, now) {
+                            let cooldown = Duration::from_secs(cfg.rejoin_cooldown_s);
+                            if urgent || guard.ready(idx, now, cooldown) {
                                 if !urgent {
                                     guard.mark(idx, now);
                                 }
@@ -1502,7 +1502,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                                             })
                                             .unwrap_or(1)
                                     };
-                                    if attempt == 1 {
+                                    if attempt == 1 && cfg.webhook_rejoin {
                                         send_event(
                                             &cfg,
                                             &shared,
@@ -2123,6 +2123,11 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
     let cfg = &cfg;
     let shared = &shared;
     let stop = &stop;
+    // A fresh start can be held back so the phone has time to settle.
+    let delay = if resume { 0 } else { cfg.start_delay_s.min(3600) };
+    if delay > 0 && !sleep_interruptible(stop, delay as f32) {
+        return;
+    }
     let accounts = snapshot(shared);
 
     // group by target device, preserving order

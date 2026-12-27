@@ -170,8 +170,11 @@ gap of 10.
   right, and while a countdown runs a 3 high line at the bottom that drains —
   the bar drawn inside the picture box so it matches its width.
 - Nothing to show: black with a picture icon, or a spinner while it opens.
-- The picture is refreshed about once a second and is a button: a tap opens the
-  client large.
+- The picture is refreshed at the rate of `card_refresh_ms` (default 1000, 0
+  turns it off) and is a button: a tap opens the client large. The picture and
+  the countdown bar can each be turned off in Settings (`show_card_pictures`,
+  `show_countdown_bar`).
+- A card whose client is not open is drawn at 55 % alpha (`dim_closed_cards`).
 - While an action runs, a spinner and its name stand on the picture.
 
 **Opened client.** In the middle of the page, which is darkened with 80 % black. It
@@ -196,6 +199,11 @@ filled in the meter's colour (`Ok`, from 75 % `Warn`, from 90 % `Err`).
 
 **Switch.** 40 × 22, knob 16. On: `Accent` with an `OnAccent` knob. Off:
 `Surface4` with an `Fg2` knob. The whole row can be tapped.
+
+**Choice row.** `ChoiceRow` in `SettingsUi.kt`: a segmented radio row of
+`Surface3` segments with the selected one in `Surface4` + `Accent` text; stacks
+into rows on the compact width class. Used for short fixed lists such as the
+card refresh rate.
 
 **Text field.** `Ground` fill, 1 px `LineStrong`, radius 8, 34 high, yellow
 cursor, unit at the right in `Fg3`. The hint shows the default value.

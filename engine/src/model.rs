@@ -261,6 +261,18 @@ pub struct Config {
     /// Delay before the next client is launched once the previous one is
     /// actually in a game (initial launch sequence).
     pub launch_in_game_delay_s: u64,
+    /// Order accounts are launched in: `listed`, `abc` or `reverse`.
+    pub launch_order: String,
+    /// Seconds to wait before the first launch of a fresh start.
+    pub start_delay_s: u64,
+    /// Seconds between a failed join and the next try of the same account.
+    pub rejoin_cooldown_s: u64,
+    /// Hold a partial wake lock while monitoring.
+    pub wake_lock: bool,
+    /// Send a webhook message when an account rejoins.
+    pub webhook_rejoin: bool,
+    /// Send a webhook message when an account is banned.
+    pub webhook_ban: bool,
     /// Force landscape through the app's transparent orientation overlay.
     pub landscape: bool,
     /// Logical landscape resolution applied with `wm size` / `wm density`
@@ -304,6 +316,12 @@ impl Default for Config {
             client_height: 720,
             defaults_rev: DEFAULTS_REV,
             launch_in_game_delay_s: 10,
+            launch_order: "listed".to_string(),
+            start_delay_s: 0,
+            rejoin_cooldown_s: 15,
+            wake_lock: true,
+            webhook_rejoin: true,
+            webhook_ban: true,
             landscape: true,
             // 1600x900 landscape at 540dp smallest width -> base 900x1600,
             // density 900 * 160 / 540 = 267.
@@ -422,6 +440,11 @@ impl Config {
     /// Accounts in the order of their clients, which is also the launch order.
     pub fn sort_accounts(&mut self) {
         self.accounts.sort_by(|a, b| a.package_or_default().cmp(b.package_or_default()));
+        match self.launch_order.as_str() {
+            "abc" => self.accounts.sort_by(|a, b| a.username.cmp(&b.username)),
+            "reverse" => self.accounts.reverse(),
+            _ => {}
+        }
     }
 
     /// Overlay every key of a settings JSON object onto this config, except

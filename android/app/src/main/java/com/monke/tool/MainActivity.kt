@@ -64,6 +64,11 @@ class MainActivity : ComponentActivity() {
         // Monitoring was left on but the process was killed and nothing
         // restarted the service: pick it back up without resetting clients.
         MonkeService.resume(this)
+        // And start it by itself when asked to, if it is not running yet.
+        val startOnOpen = runCatching {
+            org.json.JSONObject(Native.configJson()).optBoolean("start_on_open", false)
+        }.getOrDefault(false)
+        if (startOnOpen && !MonkeService.wantRunning(this)) MonkeService.start(this)
         setContent { MonkeTheme { App() } }
     }
 

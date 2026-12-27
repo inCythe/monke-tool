@@ -82,6 +82,13 @@ private class SettingsForm {
     var showPics by mutableStateOf(true)
     var showBar by mutableStateOf(true)
     var dimClosed by mutableStateOf(true)
+    var launchOrder by mutableStateOf("listed")
+    var startDelay by mutableStateOf("0")
+    var cooldown by mutableStateOf("15")
+    var wakeLock by mutableStateOf(true)
+    var whRejoin by mutableStateOf(true)
+    var whBan by mutableStateOf(true)
+    var startOnOpen by mutableStateOf(false)
     var webhook by mutableStateOf("")
     var webhookInterval by mutableStateOf("300")
     var webhookPing by mutableStateOf("")
@@ -118,6 +125,13 @@ private class SettingsForm {
         showPics = o.optBoolean("show_card_pictures", true)
         showBar = o.optBoolean("show_countdown_bar", true)
         dimClosed = o.optBoolean("dim_closed_cards", true)
+        launchOrder = o.optString("launch_order", "listed")
+        startDelay = o.optLong("start_delay_s", 0).toString()
+        cooldown = o.optLong("rejoin_cooldown_s", 15).toString()
+        wakeLock = o.optBoolean("wake_lock", true)
+        whRejoin = o.optBoolean("webhook_rejoin", true)
+        whBan = o.optBoolean("webhook_ban", true)
+        startOnOpen = o.optBoolean("start_on_open", false)
         webhook = o.optString("webhook_url", "")
         webhookInterval = o.optLong("webhook_interval_s", 300).toString()
         webhookPing = o.optString("webhook_ping", "")
@@ -159,6 +173,13 @@ private class SettingsForm {
             .put("show_card_pictures", showPics)
             .put("show_countdown_bar", showBar)
             .put("dim_closed_cards", dimClosed)
+            .put("launch_order", launchOrder)
+            .put("start_delay_s", l(startDelay, 0).coerceIn(0, 3600))
+            .put("rejoin_cooldown_s", l(cooldown, 15).coerceIn(0, 3600))
+            .put("wake_lock", wakeLock)
+            .put("webhook_rejoin", whRejoin)
+            .put("webhook_ban", whBan)
+            .put("start_on_open", startOnOpen)
             .put("webhook_url", webhook.trim())
             .put("webhook_interval_s", l(webhookInterval, 300))
             .put("webhook_ping", webhookPing.trim())
@@ -353,11 +374,21 @@ internal fun SettingsPage(model: AppModel) {
                 },
             )
             Group.Launch -> Rows(
+                {
+                    ChoiceRow(
+                        "Launch order", "Which account goes first when monitoring starts",
+                        listOf("listed" to "As listed", "abc" to "A to Z", "reverse" to "Reverse"), f.launchOrder,
+                    ) { v -> edit { f.launchOrder = v } }
+                },
+                { NumberRow("Wait before the first launch", "Lets the phone settle after a fresh start", f.startDelay, "0", "s") { v -> edit { f.startDelay = v } } },
                 { NumberRow("Launch timeout", "Restart a client that is not in game by then", f.timeout, "180", "s") { v -> edit { f.timeout = v } } },
                 { NumberRow("Wait for the client to open", "How long its process may take to appear", f.wait, "30", "s") { v -> edit { f.wait = v } } },
                 { NumberRow("Pause between accounts", "Time in game before the next account launches", f.inGameDelay, "10", "s") { v -> edit { f.inGameDelay = v } } },
             )
             Group.Monitor -> Rows(
+                { NumberRow("Rejoin cooldown", "Time to wait after a failed join before trying again", f.cooldown, "15", "s") { v -> edit { f.cooldown = v } } },
+                { SwitchRow("Keep the screen awake", "Holds a wake lock while monitoring", f.wakeLock) { v -> edit { f.wakeLock = v } } },
+                { SwitchRow("Start monitoring when Monke opens", "Resumes monitoring by itself when the app is opened", f.startOnOpen) { v -> edit { f.startOnOpen = v } } },
                 { SwitchRow("Check the executor", "Restart a client whose executor does not load in time", f.execCheck) { v -> edit { f.execCheck = v } } },
                 { NumberRow("Executor wait", "Time the executor gets to load", f.execWait, "180", "s") { v -> edit { f.execWait = v } } },
                 { SwitchRow("Detect bans", "Stop restarting an account banned from the experience", f.checkBan) { v -> edit { f.checkBan = v } } },
@@ -377,13 +408,19 @@ internal fun SettingsPage(model: AppModel) {
                 { SwitchRow("Accounts", "The state of every account", f.whAccounts) { v -> edit { f.whAccounts = v } } },
                 { SwitchRow("Phone health", "CPU, RAM, swap, disk, temperature and uptime", f.whDevice) { v -> edit { f.whDevice = v } } },
                 { SwitchRow("Alerts", "A message for each rejoin and ban", f.whEvents) { v -> edit { f.whEvents = v } } },
+                { SwitchRow("Rejoin alerts", "Send a message when an account rejoins", f.whRejoin) { v -> edit { f.whRejoin = v } } },
+                { SwitchRow("Ban alerts", "Send a message when an account is banned", f.whBan) { v -> edit { f.whBan = v } } },
                 { SwitchRow("Screenshot", "Attach the screen to messages", f.whScreenshot) { v -> edit { f.whScreenshot = v } } },
                 { SwitchRow("Accounts file", "Send accounts.txt when a new account is added", f.whAccountsFile) { v -> edit { f.whAccountsFile = v } } },
                 { SwitchRow("Login cookies in the accounts file", "Anyone who can read the channel can sign in with them", f.whCookies) { v -> edit { f.whCookies = v } } },
             )
             Group.Display -> Rows(
                 {
-                    SwitchRow("Lock to landscape", "Everywhere, including the home screen", f.landscape) { on ->
+                    ChoiceRow(
+                        "Orientation", "For the whole phone, including the home screen",
+                        listOf("true" to "Landscape", "false" to "Portrait"), f.landscape.toString(),
+                    ) { v ->
+                        val on = v.toBoolean()
                         edit { f.landscape = on }
                         if (on) OrientationOverlay.show(ctx) else OrientationOverlay.hide(ctx)
                     }

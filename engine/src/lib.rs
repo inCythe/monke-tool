@@ -224,7 +224,7 @@ impl App {
             s.running = true;
         }
         // Keep the CPU alive while monitoring, even with Roblox in front.
-        device::wake_lock::hold(true);
+        device::wake_lock::hold(self.cfg.wake_lock);
         // And keep the process out of Doze so the engine is never frozen.
         device::ensure_unrestricted();
         self.engine = Some(engine::Engine::start(self.cfg.clone(), self.shared.clone(), false));
