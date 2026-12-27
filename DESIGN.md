@@ -110,6 +110,11 @@ gap of 10.
 - Buttons are flat: `SolidColor`, no gradient and no white top light, with a
   1 px border — `Accent` on the main button, `Line` on the normal one. The web
   adds a 1 px `LineStrong` border and uses radius 7.
+- On Android the fill and hairline are drawn together in one `drawBehind` pass
+  (`Modifier.raised(fill, edge)`: `drawRoundRect` fill + `Stroke` 1 px), not
+  `clip` + `background` + `border`; the fills are plain `Color`s (`RaisedFill` =
+  `Surface3`, `AccentFill` = `Accent`), so a button can never keep an old dark
+  fill until it is touched.
 - Icon + short verb: Open, Close, Rejoin, Recheck, Log out. Only an icon where
   space is short, with the verb for screen readers and as a label elsewhere.
 - Nothing is hidden behind a menu. Every action is a button with its word, always
@@ -123,7 +128,8 @@ gap of 10.
   `OnAccent` text and icon. When it is armed for the second tap ("Sure?") it goes
   back to the normal flat `Surface3` fill with `Err` text.
 - Destructive (Kill, Log out, Delete): same flat `Surface3` fill with the `Line`
-  border, text and icon in `Err`.
+  border, text and icon in `Err`. A destructive *main* action (the same button
+  while it stops something) wears `Err` at 15 % fill with a 35 % `Err` border.
 - Busy: a spinner replaces the icon; the label stays, or says "Starting…".
 - Disabled: 38 % opacity.
 - **Ask twice:** the first tap turns the label into "Sure?" (large buttons: "Tap
@@ -140,36 +146,44 @@ gap of 10.
 │ ┌─────────────────┐ [Rejoin ] │
 │ │A               o│ [Close  ] │
 │ │  picture 16:9   │ [Kill   ] │
-│ └─────────────────┘ [Recheck] │
-│ PlayerOne  In game  [Log out] │
-│ 21s  Executor 160s  [Delete ] │
+│ │▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓│ [Recheck] │
+│ └─────────────────┘ [Log out] │
+│ PlayerOne  In game  [Delete ] │
+│ 21s  Executor 160s            │
 └───────────────────────────────┘
 ```
 
-- As tall as its content (about 175–180), padding 9. Left column: the picture
-  108 high, 16:9, clickable; a row with a person icon, the name 13 / 700 and the
-  state (icon + word in the state's colour); then a second row with a clock, the
-  time in game and the detail, with an alert icon if it is a warning. A countdown
-  takes the second line. Right column: all buttons, 98 wide, stacked, each 24
-  high, 11 sp text, gap 3.
+- As tall as its content, padding 9. Left column: the picture fills the whole
+  column (`BoxWithConstraints`, width capped at 240, height = width × 9 / 16),
+  clipped to radius 9 and clickable; the countdown bar and the status dot live
+  inside that same rounded box, so the bar lines up with the picture and no
+  empty strip is left beside the buttons. Under it a row with a person icon, the
+  name 13 / 700 and the state (icon + word in the state's colour); then a second
+  row with a clock, the time in game and the detail, with an alert icon if it is
+  a warning. A countdown takes the second line. Right column: all buttons, 98
+  wide, stacked, each 24 high, 11 sp text, gap 3.
 - Edge: the state's own colour — `Ok` green in the game, `Err` red for a
   problem. The 1 px border stays; the glow is four fading rings around it and
   follows the countdown (`ClientCard` passes `look.left` as the glow), so it
   fades out as the time runs down. Else `Line`.
 - On the picture: the client's letter top left, a dot in the edge's colour top
-  right, and while a countdown runs a 3 high line at the bottom that drains.
+  right, and while a countdown runs a 3 high line at the bottom that drains —
+  the bar drawn inside the picture box so it matches its width.
 - Nothing to show: black with a picture icon, or a spinner while it opens.
 - The picture is refreshed about once a second and is a button: a tap opens the
   client large.
 - While an action runs, a spinner and its name stand on the picture.
 
 **Opened client.** In the middle of the page, which is darkened with 80 % black. It
-does not move. The panel is the 16:9 live picture plus its button column on the
-right (`ActionColumn`, 118 wide, 38 high each, 26 high on compact). Header 38:
-name, state and details from the left, then the letters of the open clients to
-switch (`Accent` = this one), a 1 px `LineStrong` divider 18 high with a 6 gap,
-then X on a `Surface3` tile, so X cannot read as one more letter. On compact the
-letters sit under the picture. A tap beside it goes back.
+does not move. `EDGE` 26 around the panel, `PAD` 10 inside it, `GAP` 10 between
+the picture column and the 118 wide button stack (`ActionColumn`, 38 high each,
+26 high on compact). The panel is the 16:9 live picture clipped to radius 9 with
+the countdown bar overlaid at its bottom, plus the button column on the right.
+Header 38, with no side padding of its own: name, state and details from the
+left, then the letters of the open clients to switch (`Accent` = this one), a
+1 px `LineStrong` divider 18 high with a 6 gap, then X on a `Surface3` tile, so X
+cannot read as one more letter. On compact the letters sit under the picture. A
+tap on the dark backdrop still goes back.
 
 **List row.** For settings, versions and the log: text left, control right.
 

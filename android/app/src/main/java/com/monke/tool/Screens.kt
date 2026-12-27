@@ -279,6 +279,14 @@ internal object Screens {
     private val pairs = HashMap<String, Pair>()
 
     /** New pictures of these clients, off the main thread; the others' are dropped. */
+    /** Width the card pictures are scaled to, set from the settings. */
+    @Volatile
+    var pictureWidth = 360
+
+    /** Frame rate the opened client asks the display for, from the settings. */
+    @Volatile
+    var liveFps = 30
+
     fun refresh(pkgs: Set<String>) = synchronized(pairs) {
         val to = helper
         if (to == null) pairs.clear() else pairs.keys.retainAll(pkgs)
@@ -289,6 +297,7 @@ internal object Screens {
             val out = ask(to!!, ScreenHelper.PICTURE, { bytes = it.createByteArray() }) {
                 writeString(pkg)
                 writeInt(old?.number ?: 0)
+                writeInt(pictureWidth)
             }
             val (number, w, h) = out.removePrefix("OK ").split(' ').mapNotNull { it.toIntOrNull() }.takeIf { it.size == 3 } ?: continue
             val data = bytes?.takeIf { it.size == w * h * 2 } ?: continue
@@ -331,7 +340,12 @@ internal object Screens {
         view.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
                 texture.setDefaultBufferSize(screen.w, screen.h)
-                out = Surface(texture).also { show(pkg, it) }
+                out = Surface(texture).also {
+                    if (android.os.Build.VERSION.SDK_INT >= 30) {
+                        runCatching { it.setFrameRate(liveFps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
+                    }
+                    show(pkg, it)
+                }
             }
 
             override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {

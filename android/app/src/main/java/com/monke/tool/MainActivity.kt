@@ -130,6 +130,15 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
     var logs by mutableStateOf<List<LogLine>>(emptyList())
     var live by mutableStateOf(LiveTel())
     var execCheck by mutableStateOf(true)
+    /** How often the card pictures are asked for, 0 = never. */
+    var cardRefreshMs by mutableStateOf(1000L)
+    /** Width the card pictures are scaled to. */
+    var cardPicturePx by mutableStateOf(360)
+    /** Frame rate asked of the opened client's display. */
+    var liveFps by mutableStateOf(30)
+    var showPictures by mutableStateOf(true)
+    var showBar by mutableStateOf(true)
+    var dimClosed by mutableStateOf(true)
     var timerBases by mutableStateOf<Map<String, TimerBase>>(emptyMap())
     var now by mutableLongStateOf(SystemClock.elapsedRealtime())
 
@@ -283,13 +292,20 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
         val a = readAccounts()
         val o = readOthers()
         val l = readLogs()
-        val ec = runCatching {
-            org.json.JSONObject(Native.configJson()).optBoolean("exec_check", true)
-        }.getOrDefault(true)
+        val cfg = runCatching { org.json.JSONObject(Native.configJson()) }.getOrNull()
+        val ec = cfg?.optBoolean("exec_check", true) ?: true
         val err = MonkeService.lastError(ctx)
         withContext(Dispatchers.Main) {
             logs = l
             execCheck = ec
+            cardRefreshMs = cfg?.optLong("card_refresh_ms", 1000L)?.coerceIn(0L, 60_000L) ?: 1000L
+            cardPicturePx = cfg?.optInt("card_picture_px", 360)?.coerceIn(160, 640) ?: 360
+            liveFps = cfg?.optInt("live_fps", 30)?.coerceIn(1, 60) ?: 30
+            showPictures = cfg?.optBoolean("show_card_pictures", true) ?: true
+            showBar = cfg?.optBoolean("show_countdown_bar", true) ?: true
+            dimClosed = cfg?.optBoolean("dim_closed_cards", true) ?: true
+            Screens.pictureWidth = cardPicturePx
+            Screens.liveFps = liveFps
             publish(s, a, o, err)
         }
     }
@@ -352,8 +368,13 @@ private fun App() {
         if (tab == Tab.Clients) withContext(Dispatchers.IO) {
             while (true) {
                 // The dark page behind an opened client needs no new pictures.
-                if (MainActivity.shown && opened == null) Screens.refresh(model.clients.filter { it.open && !it.outside }.map { it.pkg }.toSet())
-                delay(1_000)
+                val every = model.cardRefreshMs
+                if (every > 0 && MainActivity.shown && opened == null) {
+                    Screens.refresh(model.clients.filter { it.open && !it.outside }.map { it.pkg }.toSet())
+                    delay(every)
+                } else {
+                    delay(500)
+                }
             }
         }
     }

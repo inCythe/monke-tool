@@ -76,6 +76,12 @@ private class SettingsForm {
     var checkBan by mutableStateOf(false)
     var checkLocked by mutableStateOf(true)
     var clientHeight by mutableStateOf(720)
+    var cardRefresh by mutableStateOf("1000")
+    var liveFps by mutableStateOf("30")
+    var cardPx by mutableStateOf("360")
+    var showPics by mutableStateOf(true)
+    var showBar by mutableStateOf(true)
+    var dimClosed by mutableStateOf(true)
     var webhook by mutableStateOf("")
     var webhookInterval by mutableStateOf("300")
     var webhookPing by mutableStateOf("")
@@ -106,6 +112,12 @@ private class SettingsForm {
         checkBan = o.optBoolean("check_ban", false)
         checkLocked = o.optBoolean("check_locked", true)
         clientHeight = o.optInt("client_height", 720)
+        cardRefresh = o.optLong("card_refresh_ms", 1000).toString()
+        liveFps = o.optInt("live_fps", 30).toString()
+        cardPx = o.optInt("card_picture_px", 360).toString()
+        showPics = o.optBoolean("show_card_pictures", true)
+        showBar = o.optBoolean("show_countdown_bar", true)
+        dimClosed = o.optBoolean("dim_closed_cards", true)
         webhook = o.optString("webhook_url", "")
         webhookInterval = o.optLong("webhook_interval_s", 300).toString()
         webhookPing = o.optString("webhook_ping", "")
@@ -141,6 +153,12 @@ private class SettingsForm {
             .put("check_ban", checkBan)
             .put("check_locked", checkLocked)
             .put("client_height", clientHeight)
+            .put("card_refresh_ms", l(cardRefresh, 1000).coerceIn(0, 60_000))
+            .put("live_fps", i(liveFps, 30).coerceIn(1, 60))
+            .put("card_picture_px", i(cardPx, 360).coerceIn(160, 640))
+            .put("show_card_pictures", showPics)
+            .put("show_countdown_bar", showBar)
+            .put("dim_closed_cards", dimClosed)
             .put("webhook_url", webhook.trim())
             .put("webhook_interval_s", l(webhookInterval, 300))
             .put("webhook_ping", webhookPing.trim())
@@ -184,6 +202,30 @@ private fun TextRow(label: String, description: String, value: String, hint: Str
 @Composable
 private fun SwitchRow(label: String, description: String, on: Boolean, onChange: (Boolean) -> Unit) {
     SettingRow(label, description, checked = on, onChange = onChange) { Switch(on) }
+}
+
+/** A row of equal choices; the picked one is lit. */
+@Composable
+private fun ChoiceRow(
+    label: String, description: String, options: List<Pair<String, String>>, current: String,
+    onPick: (String) -> Unit,
+) {
+    val compact = LocalWidthClass.current == WidthClass.Compact
+    SettingRow(label, description, stack = compact) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            options.forEach { (value, text) ->
+                val on = current == value
+                FitText(
+                    text, if (on) Fg else Fg2, META,
+                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                    modifier = Modifier.clip(RoundedCornerShape(RADIUS_SM))
+                        .background(if (on) Surface4 else Color.Transparent)
+                        .selectable(on, role = Role.RadioButton) { onPick(value) }
+                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                )
+            }
+        }
+    }
 }
 
 /** Setting lines in one card, separated by hairlines. */
@@ -273,6 +315,26 @@ internal fun SettingsPage(model: AppModel) {
                 { SwitchRow("Close clients before the first launch", "Gives monitoring a clean start", f.kills) { v -> edit { f.kills = v } } },
             )
             Group.Clients -> Rows(
+                {
+                    ChoiceRow(
+                        "Live update speed", "How often the pictures on the cards are refreshed. Paused stops them.",
+                        listOf("500" to "Fast", "1000" to "Normal", "2000" to "Slow", "0" to "Paused"), f.cardRefresh,
+                    ) { v -> edit { f.cardRefresh = v } }
+                },
+                {
+                    SettingRow("Live view frame rate", "Frames per second for the opened client. 1 to 60.") {
+                        InlineField(f.liveFps, "30", suffix = "fps") { v -> edit { f.liveFps = v.take(2) } }
+                    }
+                },
+                {
+                    ChoiceRow(
+                        "Picture sharpness", "Width the card pictures are scaled to. Wider is sharper and heavier.",
+                        listOf("240" to "240", "360" to "360", "480" to "480"), f.cardPx,
+                    ) { v -> edit { f.cardPx = v } }
+                },
+                { SwitchRow("Show pictures on cards", "Off draws the cards as text only", f.showPics) { v -> edit { f.showPics = v } } },
+                { SwitchRow("Show the countdown bar", "The line across the picture that drains", f.showBar) { v -> edit { f.showBar = v } } },
+                { SwitchRow("Dim closed clients", "Cards of clients that are closed sit back", f.dimClosed) { v -> edit { f.dimClosed = v } } },
                 {
                     SettingRow("Picture size", "Of each client. Smaller is lighter for the phone. Used from the next start of monitoring.", stack = compact) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

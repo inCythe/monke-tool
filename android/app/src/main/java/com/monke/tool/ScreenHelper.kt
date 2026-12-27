@@ -164,11 +164,11 @@ internal object ScreenHelper {
         val surface: Surface = reader?.surface ?: Surface(texture)
 
         /** Null when there is none yet, or none newer than [seen]. */
-        fun small(seen: Int): Small? = synchronized(this) {
+        fun small(seen: Int, want: Int = PICTURE_WIDTH): Small? = synchronized(this) {
             val image = newest?.takeIf { number != seen } ?: return@synchronized null
             val plane = image.planes[0]
             val from = plane.buffer
-            val step = (image.width + PICTURE_WIDTH - 1) / PICTURE_WIDTH
+            val step = ((image.width + want - 1) / want).coerceAtLeast(1)
             val w = image.width / step
             val top = bar(image.width, image.height)
             val h = (image.height - top) / step
@@ -249,7 +249,7 @@ internal object ScreenHelper {
                 if (code == PICTURE) {
                     // Copying takes a few milliseconds; touches don't wait for it.
                     val s = synchronized(this) { screen(data) }
-                    small = s.spare.small(data.readInt())
+                    small = s.spare.small(data.readInt(), data.readInt().coerceIn(160, 640))
                     small?.let { "OK ${it.number} ${it.w} ${it.h}" } ?: "same"
                 } else {
                     synchronized(this) { handle(code, data) }
