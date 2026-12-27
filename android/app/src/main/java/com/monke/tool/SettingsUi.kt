@@ -58,7 +58,7 @@ private class SettingsForm {
     fun changes(): JSONObject {
         val now = toJson()
         val out = JSONObject()
-        now.keys().forEach { k -> if (now.get(k) != saved.opt(k)) out.put(k, now.get(k)) }
+        now.keys().forEach { k -> if (now.get(k).toString() != saved.opt(k).toString()) out.put(k, now.get(k)) }
         return out
     }
 
@@ -313,12 +313,17 @@ internal fun SettingsPage(model: AppModel) {
     }
     LaunchedEffect(edits) {
         if (!loaded || edits == 0) return@LaunchedEffect
-        delay(600)
-        val now = f.toJson()
-        val json = f.changes().toString()
-        val err = withContext(Dispatchers.IO) { runCatching { Native.saveSettings(json) }.getOrElse { it.message ?: "failed" } }
-        if (err.isEmpty()) f.markSaved(now)
-        state = if (err.isEmpty()) "Saved" else err
+        delay(400)
+        val sent = f.toJson()
+        val changed = f.changes()
+        val err = withContext(Dispatchers.IO) { runCatching { Native.saveSettings(changed.toString()) }.getOrElse { it.message ?: "failed" } }
+        if (err.isEmpty()) {
+            // Read back, so a value the engine refused shows up at once.
+            val back = withContext(Dispatchers.IO) { runCatching { JSONObject(Native.configJson()) }.getOrNull() }
+            val kept = back == null || changed.keys().asSequence().all { k -> back.opt(k).toString() == sent.opt(k).toString() }
+            f.markSaved(sent)
+            state = if (kept) "Saved" else "Not saved"
+        } else state = err
     }
 
     // Leaving the page within those 600 ms must not lose the edit.
@@ -337,12 +342,7 @@ internal fun SettingsPage(model: AppModel) {
                 { SwitchRow("Close clients before the first launch", "Gives monitoring a clean start", f.kills) { v -> edit { f.kills = v } } },
             )
             Group.Clients -> Rows(
-                {
-                    ChoiceRow(
-                        "Live update speed", "How often the pictures on the cards are refreshed. Paused stops them.",
-                        listOf("500" to "Fast", "1000" to "Normal", "2000" to "Slow", "0" to "Paused"), f.cardRefresh,
-                    ) { v -> edit { f.cardRefresh = v } }
-                },
+                { NumberRow("Live update speed", "Milliseconds between card picture updates. 0 stops them.", f.cardRefresh, "1000", "ms") { v -> edit { f.cardRefresh = v } } },
                 {
                     SettingRow("Live view frame rate", "Frames per second for the opened client. 1 to 60.") {
                         InlineField(f.liveFps, "30", suffix = "fps") { v -> edit { f.liveFps = v.take(2) } }
@@ -482,7 +482,7 @@ internal fun SettingsPage(model: AppModel) {
         }
     }
     val defaults: @Composable () -> Unit = {
-        GhostButton(if (armed == "defaults") "Tap again to restore" else "Restore defaults", Ico.Refresh, color = if (armed == "defaults") Err else Fg) {
+        GhostButton(if (armed == "defaults") "Tap again to restore" else "Restore defaults", Ico.Refresh, color = if (armed == "defaults") Err else Fg, modifier = Modifier.fillMaxWidth()) {
             if (!confirm("defaults")) return@GhostButton
             val d = runCatching { JSONObject(Native.defaultConfig()) }.getOrNull() ?: return@GhostButton
             val keepPlace = f.place

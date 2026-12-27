@@ -223,8 +223,19 @@ private fun AppModel.headline(): Pair<String, String> {
 @Composable
 private fun Head(model: AppModel) {
     val (title, sub) = model.headline()
-    PageHeader(title, sub) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.width(94.dp)) } }
+    if (LocalWidthClass.current == WidthClass.Compact) {
+        Column(Modifier.fillMaxWidth()) {
+            Text(title, color = Fg, fontSize = TITLE, fontFamily = Display, fontWeight = FontWeight.Bold)
+            Text(sub, color = Fg3, fontSize = META)
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.weight(1f)) }
+            }
+        }
+    } else {
+        PageHeader(title, sub) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.width(94.dp)) } }
+        }
     }
 }
 
@@ -439,6 +450,11 @@ private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () 
                     Icon(Ico.Clock, Fg3, 12.dp)
                     Spacer(Modifier.width(5.dp))
                     FitText(if (warn) look.time else "${look.time} in game", Fg2, MICRO)
+                }
+                val fps = model.fps[c.pkg] ?: 0
+                if (fps > 0 && c.open) {
+                    if (below || look.time.isNotEmpty()) Spacer(Modifier.width(9.dp))
+                    FitText("$fps fps", if (fps >= 24) Ok else if (fps >= 12) Warn else Err, MICRO, fontWeight = FontWeight.Medium)
                 }
                 if (look.more.isNotEmpty() && (!below || warn)) {
                     if (below || look.time.isNotEmpty()) Spacer(Modifier.width(9.dp))

@@ -144,6 +144,8 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
     var showPictures by mutableStateOf(true)
     var showBar by mutableStateOf(true)
     var dimClosed by mutableStateOf(true)
+    /** Frames per second each client draws, as measured from its pictures. */
+    var fps by mutableStateOf<Map<String, Int>>(emptyMap())
     var timerBases by mutableStateOf<Map<String, TimerBase>>(emptyMap())
     var now by mutableLongStateOf(SystemClock.elapsedRealtime())
 
@@ -375,7 +377,9 @@ private fun App() {
                 // The dark page behind an opened client needs no new pictures.
                 val every = model.cardRefreshMs
                 if (every > 0 && MainActivity.shown && opened == null) {
-                    Screens.refresh(model.clients.filter { it.open && !it.outside }.map { it.pkg }.toSet())
+                    val live = model.clients.filter { it.open && !it.outside }
+                    Screens.refresh(live.map { it.pkg }.toSet())
+                    withContext(Dispatchers.Main) { model.fps = live.associate { it.pkg to Screens.fpsOf(it.pkg) } }
                     delay(every)
                 } else {
                     delay(500)
@@ -465,13 +469,23 @@ private fun StatusLine(model: AppModel) {
 
 @Composable
 private fun TopBar(model: AppModel) {
+    val label = when {
+        model.transition == true -> "Starting…"
+        model.transition == false -> "Stopping…"
+        model.running -> "Monitoring ${fmtSession(model.stat.uptimeSecs)}"
+        else -> "Off"
+    }
     Row(
-        Modifier.fillMaxWidth().background(Surface1).padding(horizontal = 14.dp, vertical = 10.dp),
+        Modifier.fillMaxWidth().background(Surface1).padding(horizontal = 12.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Brand(compact = true)
+        Mark(20.dp)
+        Spacer(Modifier.width(8.dp))
+        Text("Monke Tool", color = Fg, fontSize = BODY, fontFamily = Display, fontWeight = FontWeight.Bold)
         Spacer(Modifier.weight(1f))
-        StatusLine(model)
+        Dot(if (model.transition != null) Info else if (model.running) Ok else Fg3, 7.dp)
+        Spacer(Modifier.width(6.dp))
+        Text(label, color = Fg3, fontSize = MICRO, maxLines = 1)
     }
     Divider()
 }
