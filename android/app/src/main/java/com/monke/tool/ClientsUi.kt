@@ -224,18 +224,16 @@ private fun AppModel.headline(): Pair<String, String> {
 @Composable
 private fun Head(model: AppModel) {
     val (title, sub) = model.headline()
-    if (LocalWidthClass.current == WidthClass.Compact) {
-        Column(Modifier.fillMaxWidth()) {
-            Text(title, color = Fg, fontSize = TITLE, fontFamily = Display, fontWeight = FontWeight.Bold)
-            Text(sub, color = Fg3, fontSize = META)
-            Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.weight(1f)) }
-            }
-        }
-    } else {
-        PageHeader(title, sub) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.width(94.dp)) } }
+    // One line: answer, since when, then the phone's three numbers.
+    Row(Modifier.fillMaxWidth().heightIn(min = 30.dp), verticalAlignment = Alignment.CenterVertically) {
+        FitText(title, Fg, TITLE, fontWeight = FontWeight.Bold, fontFamily = Display)
+        Spacer(Modifier.width(10.dp))
+        Box(Modifier.width(1.dp).height(16.dp).background(Line))
+        Spacer(Modifier.width(10.dp))
+        FitText(sub, Fg3, META, Modifier.weight(1f, fill = false))
+        Spacer(Modifier.weight(1f))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.width(94.dp)) }
         }
     }
 }
@@ -375,8 +373,10 @@ internal fun Picture(model: AppModel, c: Client, modifier: Modifier, live: Boole
     val still = Screens.pictures[c.pkg]
     // A client that is starting or has not joined yet shows the phone's own
     // home screen on its display; leave the card blank until it is in game.
-    val inGame = model.lookOf(c).tone == Tone.Ok
-    val inside = c.open && !c.outside && inGame
+    // A closed client or one that failed shows nothing; one that is opening or
+    // joining shows its screen, so the load can be watched.
+    val tone = model.lookOf(c).tone
+    val inside = c.open && !c.outside && tone != Tone.Idle && tone != Tone.Bad
     Box(modifier.aspectRatio(16f / 9f).clipToBounds().background(Color.Black), contentAlignment = Alignment.Center) {
         if (inside && still != null) Image(still, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
         if (inside && live && screen != null) LiveView(c.pkg, screen, Modifier.fillMaxSize())

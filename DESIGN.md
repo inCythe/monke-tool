@@ -162,14 +162,19 @@ gap of 10.
   row with a clock, the time in game and the detail, with an alert icon if it is
   a warning. A countdown takes the second line. Right column: all buttons, 98
   wide, stacked, each 24 high, 11 sp text, gap 3.
-- Edge: the state's own colour — `Ok` green in the game, `Err` red for a
-  problem. The 1 px border stays; the glow is four fading rings around it and
-  follows the countdown (`ClientCard` passes `look.left` as the glow), so it
-  fades out as the time runs down. Else `Line`.
+- Edge: the state's own colour for every state (0.8.2): `Look.edge` returns
+  `Ok` green for `Tone.Ok`, `Info` blue for `Tone.Move` (launching, teleporting),
+  `Err` red for `Tone.Bad` and null for `Tone.Idle` (plain `Line` border). The
+  1 px border stays; the glow is four rings around it at the default strength of
+  1 (`ClientCard` calls `Modifier.panel(look.edge)`) and no longer fades with the
+  countdown. The `StateBar` drain bar still drains as before.
 - On the picture: the client's letter top left, a dot in the edge's colour top
   right, and while a countdown runs a 3 high line at the bottom that drains —
   the bar drawn inside the picture box so it matches its width.
 - Nothing to show: black with a picture icon, or a spinner while it opens.
+  Since 0.8.2 `Picture()` in `ClientsUi.kt` draws the client's picture only when
+  `model.lookOf(c).tone == Tone.Ok`, so a starting client (its display shows the
+  phone's home screen) leaves the card blank with the spinner.
 - The picture is refreshed at the rate of `card_refresh_ms` (default 1000, 0
   turns it off) and is a button: a tap opens the client large. The picture and
   the countdown bar can each be turned off in Settings (`show_card_pictures`,

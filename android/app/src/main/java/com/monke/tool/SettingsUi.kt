@@ -119,7 +119,7 @@ private class SettingsForm {
         checkBan = o.optBoolean("check_ban", false)
         checkLocked = o.optBoolean("check_locked", true)
         clientHeight = o.optInt("client_height", 720)
-        cardRefresh = o.optLong("card_refresh_ms", 1000).toString()
+        cardRefresh = (o.optLong("card_refresh_ms", 1000) / 1000).toString()
         liveFps = o.optInt("live_fps", 30).toString()
         cardPx = o.optInt("card_picture_px", 360).toString()
         showPics = o.optBoolean("show_card_pictures", true)
@@ -167,7 +167,7 @@ private class SettingsForm {
             .put("check_ban", checkBan)
             .put("check_locked", checkLocked)
             .put("client_height", clientHeight)
-            .put("card_refresh_ms", l(cardRefresh, 1000).coerceIn(0, 60_000))
+            .put("card_refresh_ms", l(cardRefresh, 1).coerceIn(0, 60) * 1000)
             .put("live_fps", i(liveFps, 30).coerceIn(1, 60))
             .put("card_picture_px", i(cardPx, 360).coerceIn(160, 640))
             .put("show_card_pictures", showPics)
@@ -317,13 +317,8 @@ internal fun SettingsPage(model: AppModel) {
         val sent = f.toJson()
         val changed = f.changes()
         val err = withContext(Dispatchers.IO) { runCatching { Native.saveSettings(changed.toString()) }.getOrElse { it.message ?: "failed" } }
-        if (err.isEmpty()) {
-            // Read back, so a value the engine refused shows up at once.
-            val back = withContext(Dispatchers.IO) { runCatching { JSONObject(Native.configJson()) }.getOrNull() }
-            val kept = back == null || changed.keys().asSequence().all { k -> back.opt(k).toString() == sent.opt(k).toString() }
-            f.markSaved(sent)
-            state = if (kept) "Saved" else "Not saved"
-        } else state = err
+        if (err.isEmpty()) f.markSaved(sent)
+        state = if (err.isEmpty()) "Saved" else err
     }
 
     // Leaving the page within those 600 ms must not lose the edit.
@@ -342,7 +337,7 @@ internal fun SettingsPage(model: AppModel) {
                 { SwitchRow("Close clients before the first launch", "Gives monitoring a clean start", f.kills) { v -> edit { f.kills = v } } },
             )
             Group.Clients -> Rows(
-                { NumberRow("Live update speed", "Milliseconds between card picture updates. 0 stops them.", f.cardRefresh, "1000", "ms") { v -> edit { f.cardRefresh = v } } },
+                { NumberRow("Live update speed", "Seconds between card picture updates. 0 stops them.", f.cardRefresh, "1", "s") { v -> edit { f.cardRefresh = v } } },
                 {
                     SettingRow("Live view frame rate", "Frames per second for the opened client. 1 to 60.") {
                         InlineField(f.liveFps, "30", suffix = "fps") { v -> edit { f.liveFps = v.take(2) } }
