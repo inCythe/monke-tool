@@ -64,9 +64,6 @@ internal fun widthClassOf(width: Dp): WidthClass = when {
 
 internal val LocalWidthClass = compositionLocalOf { WidthClass.Expanded }
 
-/** The sidebar shows the overview and the buttons for all clients, so the page need not. */
-internal val LocalSide = compositionLocalOf { false }
-
 /** Short windows (landscape phones are ~540 dp tall) get tighter spacing. */
 internal val LocalShort = compositionLocalOf { false }
 

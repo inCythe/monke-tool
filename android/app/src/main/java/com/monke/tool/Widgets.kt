@@ -262,21 +262,27 @@ internal fun GhostButton(
     }
 }
 
-/** One of a group of buttons; the word always shows. [start]: icons and words line up at the left. */
+/**
+ * One of a group of buttons; the word always shows. [start]: icons and words
+ * line up at the left. [main]: the page's one yellow action.
+ */
 @Composable
 internal fun GroupButton(
     text: String, icon: Ico, fontSize: TextUnit, modifier: Modifier,
-    color: Color = Fg, enabled: Boolean = true, busy: Boolean = false, start: Boolean = false, onClick: () -> Unit,
+    color: Color = Fg, enabled: Boolean = true, busy: Boolean = false,
+    start: Boolean = false, main: Boolean = false, onClick: () -> Unit,
 ) {
+    val fg = if (main) OnAccent else color
     Row(
-        modifier.raised().clickable(enabled = enabled && !busy, role = Role.Button, onClick = onClick)
+        modifier.raised(if (main) AccentFill else RaisedFill)
+            .clickable(enabled = enabled && !busy, role = Role.Button, onClick = onClick)
             .alpha(if (enabled) 1f else 0.38f).padding(horizontal = if (start) 10.dp else 5.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = if (start) Arrangement.Start else Arrangement.Center,
     ) {
         val size = if (fontSize == MICRO) 13.dp else 15.dp
-        if (busy) Spinner(color, size) else Icon(icon, color, size)
+        if (busy) Spinner(fg, size) else Icon(icon, fg, size)
         Spacer(Modifier.width(if (start) 9.dp else 6.dp))
-        FitText(text, color, fontSize, fontWeight = FontWeight.SemiBold)
+        FitText(text, fg, fontSize, fontWeight = FontWeight.SemiBold)
     }
 }
 

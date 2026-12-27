@@ -128,18 +128,19 @@ internal fun AppModel.lookOf(c: Client): Look {
 
 /** [ask]: the first tap turns the button into "Sure?". */
 internal class Action(
-    val label: String, val icon: Ico, val ask: Boolean = false, val danger: Boolean = false, val enabled: Boolean = true, val call: () -> String,
+    val label: String, val icon: Ico, val ask: Boolean = false, val danger: Boolean = false,
+    val enabled: Boolean = true, val main: Boolean = false, val call: () -> String,
 )
 
 /** Every action of a client, always all of them and in the same places. */
 private fun actionsOf(c: Client): List<Action> {
     val user = c.user ?: return listOf(
-        Action("Open", Ico.Play, enabled = !c.isOpen) { Native.openClient(c.pkg) },
+        Action("Open", Ico.Play, enabled = !c.isOpen, main = true) { Native.openClient(c.pkg) },
         Action("Restart", Ico.Rotate, enabled = c.isOpen) { Native.openClient(c.pkg) },
         Action("Close", Ico.X, enabled = c.isOpen) { Native.closeClient(c.pkg) },
     )
     return listOf(
-        Action(if (c.isOpen) c.joinLabel else "Join", Ico.Rotate, enabled = c.mode != ClientMode.Blocked) { Native.rejoinAccount(user) },
+        Action(if (c.isOpen) c.joinLabel else "Join", Ico.Rotate, enabled = c.mode != ClientMode.Blocked, main = true) { Native.rejoinAccount(user) },
         if (c.isOpen) Action("Close", Ico.X) { Native.stopAccount(user) } else Action("Open", Ico.Play) { Native.openAccount(user) },
         Action("Kill", Ico.Skull, ask = true, danger = true, enabled = c.isOpen) { Native.killAccount(user) },
         Action("Recheck", Ico.Refresh) { Native.checkAccount(user) },
@@ -153,7 +154,8 @@ private fun ActionButton(model: AppModel, c: Client, a: Action, confirm: Pair<St
     val armed = confirm.first == a.label
     GroupButton(
         if (armed) "Sure?" else a.label, a.icon, fontSize, modifier,
-        if (a.danger || armed) Err else Fg, model.pending[c.pkg] == null && a.enabled, start = start,
+        if (a.danger || armed) Err else Fg, model.pending[c.pkg] == null && a.enabled,
+        start = start, main = a.main && !armed,
     ) { if (!a.ask || confirm.second(a.label)) model.act(c.pkg, c.name, a.label, a.call) }
 }
 
@@ -166,17 +168,14 @@ internal fun ActionRow(model: AppModel, c: Client, fontSize: TextUnit, modifier:
     }
 }
 
-private const val MOST_ACTIONS = 6
-
 /** All buttons of a client below each other, on its card. */
 @Composable
 private fun ActionColumn(model: AppModel, c: Client, modifier: Modifier) {
     val confirm = rememberConfirm()
-    val actions = actionsOf(c)
     Column(modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        actions.forEach { ActionButton(model, c, it, confirm, MICRO, true, Modifier.fillMaxWidth().weight(1f)) }
-        // Fewer buttons are not bigger ones.
-        repeat(MOST_ACTIONS - actions.size) { Spacer(Modifier.weight(1f)) }
+        actionsOf(c).forEach { a ->
+            ActionButton(model, c, a, confirm, MICRO, true, Modifier.fillMaxWidth().height(24.dp))
+        }
     }
 }
 
@@ -185,12 +184,10 @@ private fun ActionColumn(model: AppModel, c: Client, modifier: Modifier) {
 @Composable
 internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        if (!LocalSide.current) {
-            Head(model)
-            Spacer(Modifier.height(8.dp))
-            PageActions(model)
-            Spacer(Modifier.height(10.dp))
-        }
+        Head(model)
+        Spacer(Modifier.height(8.dp))
+        PageActions(model)
+        Spacer(Modifier.height(10.dp))
         Problems(model)
         Found(model)
         val clients = model.clients
@@ -281,30 +278,6 @@ private fun PageActions(model: AppModel) {
             StartButton(model, Modifier.weight(1.35f).height(38.dp))
             all.forEach { it(Modifier.weight(1f).height(38.dp)) }
         }
-    }
-}
-
-/** Top of the sidebar: the answer to "is everything running?" and the main switch. */
-@Composable
-internal fun SideOverview(model: AppModel) {
-    val (title, sub) = model.headline()
-    Card(Modifier.fillMaxWidth(), 11.dp) {
-        FitText(title, Fg, TITLE, fontWeight = FontWeight.Bold, fontFamily = Display)
-        Text(sub, color = Fg3, fontSize = MICRO, lineHeight = 14.sp, modifier = Modifier.padding(top = 1.dp, bottom = 9.dp))
-        StartButton(model, Modifier.fillMaxWidth())
-    }
-}
-
-/** Bottom of the sidebar: the phone, and the buttons for all clients. */
-@Composable
-internal fun SideControls(model: AppModel) {
-    Card(Modifier.fillMaxWidth(), 11.dp) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) { model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.fillMaxWidth()) } }
-    }
-    Spacer(Modifier.height(8.dp))
-    allActions(model, MICRO).chunked(2).forEachIndexed { i, pair ->
-        if (i > 0) Spacer(Modifier.height(5.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) { pair.forEach { it(Modifier.weight(1f).height(32.dp)) } }
     }
 }
 
@@ -422,16 +395,15 @@ internal fun StateBar(look: Look) {
     })
 }
 
-private val CARD = 168.dp
 private val CARD_PICTURE = 108.dp
 
 /** Picture and words left, every button at the right. */
 @Composable
 private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () -> Unit) {
     val look = model.lookOf(c)
-    Row(modifier.height(CARD).panel(look.edge).padding(9.dp)) {
-        Column(Modifier.weight(1f).fillMaxHeight()) {
-            Box(Modifier.heightIn(max = CARD_PICTURE).clip(RoundedCornerShape(RADIUS_SM))) {
+    Row(modifier.panel(look.edge).padding(9.dp)) {
+        Column(Modifier.weight(1f)) {
+            Box(Modifier.height(CARD_PICTURE).clip(RoundedCornerShape(RADIUS_SM))) {
                 Picture(
                     model, c,
                     Modifier.clickable(enabled = c.open && !c.outside, role = Role.Button, onClick = open)
@@ -475,7 +447,7 @@ private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () 
             }
         }
         Spacer(Modifier.width(8.dp))
-        ActionColumn(model, c, Modifier.width(98.dp).fillMaxHeight())
+        ActionColumn(model, c, Modifier.width(98.dp))
     }
 }
 

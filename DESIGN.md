@@ -108,11 +108,16 @@ the app's icon. 26 in the sidebar with the name (18, bold) after a gap of 10.
   space is short, with the verb for screen readers and as a label elsewhere.
 - Nothing is hidden behind a menu. Every action is a button with its word, always
   in the same place; one that is not possible right now is at 38 %.
-- On a card they stand below each other, about 22 high, text 11, icons and words
-  lined up at the left, gap 3. Under the opened client they share a row, 34 high.
-- Destructive: same fill, text and icon in `Err`.
+- On a card they stand below each other, 98 wide, 24 high, text 11, icons and
+  words lined up at the left, gap 3. Under the opened client they share a row,
+  34 high.
+- **Main on a card:** the first action (Rejoin / Join, or Open for a client with
+  no account) is yellow, `AccentFill` fill with `OnAccent` text and icon. When it
+  is armed for the second tap ("Sure?") it goes back to the normal raised fill
+  with `Err` text.
+- Destructive (Kill, Log out, Delete): same raised fill, text and icon in `Err`.
 - Busy: a spinner replaces the icon; the label stays, or says "Starting…".
-- Disabled: 40–45 % opacity.
+- Disabled: 38 % opacity.
 - **Ask twice:** the first tap turns the label into "Sure?" (large buttons: "Tap
   again") in `Err` for 3 seconds, the second tap does it. No dialog.
 - **Show what is possible now:** Open when closed, Close when open, in one place.
@@ -133,10 +138,12 @@ the app's icon. 26 in the sidebar with the name (18, bold) after a gap of 10.
 └───────────────────────────────┘
 ```
 
-- 168 high, padding 9. Picture at most 108 high, radius 9; buttons 98 wide.
-- Name 13 / 700 with a person icon, the state beside it. Second line, 11: time in
-  game with a clock, then the detail, with an alert icon if it is a warning. A
-  countdown takes the second line.
+- As tall as its content (about 175–180), padding 9. Left column: the picture
+  108 high, 16:9, clickable; a row with a person icon, the name 13 / 700 and the
+  state (icon + word in the state's colour); then a second row with a clock, the
+  time in game and the detail, with an alert icon if it is a warning. A countdown
+  takes the second line. Right column: all buttons, 98 wide, stacked, each 24
+  high, 11 sp text, gap 3.
 - Edge: `Accent` in the game, `Err` for a problem, both with a soft glow made of
   four fading rings; else `Line`.
 - On the picture: the client's letter top left, a dot in the edge's colour top
@@ -182,29 +189,36 @@ colour. No emoji and no filled icons.
 | --- | --- | --- |
 | under 600 | top bar + bottom bar (56) | one below the other |
 | 600–899 | icon rail (58) | as many as fit, 330 wide or more |
-| 900 and up | sidebar (206), can shrink to 58 | two in a row, six on one screen; three when very wide |
+| 900 and up | sidebar (200), can shrink to 58 | two in a row, six on one screen; three when very wide |
 
 The web dashboard changes at 1240 (icon rail) and 720 (bottom bar).
 
 ```
 ┌──────────────┬──────────────────────────────────────────┐
-│ [M] Monke    │ ┌─────────┬────────┐ ┌─────────┬───────┐ │
-│ 5 of 6       │ │ picture │buttons │ │ picture │buttons│ │
-│ [Stop]       │ │ A name  │        │ │ B name  │       │ │
-│ Clients      │ └─────────┴────────┘ └─────────┴───────┘ │
-│ Activity     │ ┌─────────┬────────┐ ┌─────────┬───────┐ │
-│ Settings     │ │ picture │buttons │ │ picture │buttons│ │
-│              │ │ C name  │        │ │ D name  │       │ │
-│ RAM CPU Disk │ └─────────┴────────┘ └─────────┴───────┘ │
-│ [all][all]   │                                          │
+│ [M] Monke    │ 5 of 6 in game            RAM CPU Disk   │
+│              │ Monitoring for 1h 02m   [====] [==] [==] │
+│ Clients      │ [Stop monitoring] [Open all][Close all]  │
+│ Activity     │                   [Scan phone][Log out all]│
+│ Settings     │ ┌─────────┬────────┐ ┌─────────┬───────┐ │
+│              │ │ picture │buttons │ │ picture │buttons│ │
+│              │ │ A name  │        │ │ B name  │       │ │
+│              │ └─────────┴────────┘ └─────────┴───────┘ │
+│ ● Monitoring │                                          │
+│ [≡]          │                                          │
 └──────────────┴──────────────────────────────────────────┘
 ```
 
 - The page title is the answer ("5 of 6 in game"), not the page's name.
-- With the full sidebar, answer, main button, meters and the buttons for all
-  clients are in it, on every page, and the page is only warnings and cards.
-  Otherwise they are on top of the page.
-- Selected menu item: `Accent` fading from 18 % to 3 %, `Accent` icon, `Fg` 600 text.
+- The sidebar is the plain one: `Surface1` background, brand at the top, three
+  tabs (Clients, Activity, Settings, 38 high, selected = `Surface3` fill and
+  `Accent` icon), then the monitoring status line at the bottom, then the
+  collapse toggle (34 high, `Surface2`). It holds no overview, main switch,
+  meters or buttons for all clients.
+- The overview ("N of M in game" + subtitle), the Start/Stop button, the
+  RAM/CPU/Disk meters (beside the title) and the buttons for all clients
+  (Open all, Close all, Scan phone, Log out all) sit on the Clients page header,
+  in every width class, never in the sidebar.
+- Selected menu item: `Surface3` fill, `Accent` icon, `Fg` 600 text.
 - Settings: groups at one side, one group at a time; label and short
   description left, control right. Saves by itself 0.6 s after the last edit.
 
