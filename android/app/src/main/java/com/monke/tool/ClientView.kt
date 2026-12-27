@@ -53,16 +53,19 @@ internal fun LiveView(pkg: String, screen: ClientScreen, modifier: Modifier) {
 
 private val HEADER = 38.dp
 private val BUTTONS = 118.dp
-private val EDGE = 8.dp
+private val EDGE = 26.dp
+private val PAD = 10.dp
+private val GAP = 10.dp
 
 /** One client, live and ready to use, in the middle of the darkened page. */
 @Composable
 internal fun ClientPreview(model: AppModel, c: Client, pageWidth: Dp, pageHeight: Dp, open: (String) -> Unit, leave: () -> Unit) {
     BackHandler(onBack = leave)
     val compact = LocalWidthClass.current == WidthClass.Compact
-    val room = pageHeight - EDGE * 2 - HEADER - 3.dp - if (compact) HEADER else 0.dp
-    val picture = minOf(pageWidth - EDGE * 2 - BUTTONS - 8.dp, room * (16f / 9f))
-    val width = picture + BUTTONS + 8.dp
+    val chromeW = EDGE * 2 + PAD * 2 + BUTTONS + GAP
+    val chromeH = EDGE * 2 + PAD * 2 + HEADER + 6.dp + if (compact) HEADER else 0.dp
+    val picture = minOf(pageWidth - chromeW, (pageHeight - chromeH) * (16f / 9f))
+    val width = picture + BUTTONS + GAP + PAD * 2
     val entry = remember { Animatable(0f) }
     LaunchedEffect(Unit) { entry.animateTo(1f, tween(140)) }
     val look = model.lookOf(c)
@@ -72,12 +75,12 @@ internal fun ClientPreview(model: AppModel, c: Client, pageWidth: Dp, pageHeight
         contentAlignment = Alignment.Center,
     ) {
         Row(
-            Modifier.width(width).panel()
+            Modifier.width(width).panel().padding(PAD)
                 // Only a tap beside the panel closes it.
                 .pointerInput(Unit) { detectTapGestures { } },
         ) {
             Column(Modifier.width(picture)) {
-                Row(Modifier.fillMaxWidth().height(HEADER).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().height(HEADER), verticalAlignment = Alignment.CenterVertically) {
                     if (compact) {
                         Column(Modifier.weight(1f).padding(end = 8.dp)) {
                             FitText(c.name, Fg, META, fontWeight = FontWeight.SemiBold)
@@ -105,14 +108,20 @@ internal fun ClientPreview(model: AppModel, c: Client, pageWidth: Dp, pageHeight
                     }
                     IconAction(Ico.X, "Back to all clients, this one stays open", Fg, back = Surface3) { leave() }
                 }
-                StateBar(look)
-                key(c.pkg) { Picture(model, c, Modifier.fillMaxWidth(), live = true) }
-                if (compact) Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, bottom = 6.dp)) { Others(model, c, open) }
+                Spacer(Modifier.height(6.dp))
+                Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(RADIUS_SM))) {
+                    key(c.pkg) { Picture(model, c, Modifier.fillMaxWidth(), live = true) }
+                    if (look.left < 1f) Box(Modifier.align(Alignment.BottomStart).matchParentSize(), contentAlignment = Alignment.BottomStart) { StateBar(look) }
+                }
+                if (compact) {
+                    Spacer(Modifier.height(6.dp))
+                    Others(model, c, open)
+                }
             }
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(GAP))
             ActionColumn(
                 model, c,
-                Modifier.width(BUTTONS).padding(6.dp),
+                Modifier.width(BUTTONS),
                 fontSize = if (compact) MICRO else BODY,
                 height = if (compact) 26.dp else 38.dp,
             )

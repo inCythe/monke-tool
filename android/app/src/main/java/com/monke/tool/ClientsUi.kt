@@ -393,7 +393,7 @@ internal fun StateBar(look: Look) {
     })
 }
 
-private val CARD_PICTURE = 108.dp
+private val CARD_PICTURE = 240.dp
 
 /** Picture and words left, every button at the right. */
 @Composable
@@ -401,18 +401,23 @@ private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () 
     val look = model.lookOf(c)
     Row(modifier.panel(look.edge, look.left).padding(9.dp)) {
         Column(Modifier.weight(1f)) {
-            Box(Modifier.height(CARD_PICTURE).clip(RoundedCornerShape(RADIUS_SM))) {
-                Picture(
-                    model, c,
-                    Modifier.clickable(enabled = c.open && !c.outside, role = Role.Button, onClick = open)
-                        .semantics { contentDescription = "Open client ${c.letter} large" },
-                )
-                Box(
-                    Modifier.padding(5.dp).size(19.dp).background(Ground.copy(alpha = 0.8f), RoundedCornerShape(6.dp)),
-                    contentAlignment = Alignment.Center,
-                ) { Text(c.letter, color = Fg, fontSize = META, lineHeight = 14.sp, fontFamily = Display, fontWeight = FontWeight.Bold) }
-                if (look.edge != null) Box(Modifier.align(Alignment.TopEnd).padding(7.dp)) { Dot(look.edge ?: Fg3, 8.dp) }
-                if (look.left < 1f) Box(Modifier.align(Alignment.BottomStart).matchParentSize(), contentAlignment = Alignment.BottomStart) { StateBar(look) }
+            // The picture takes the whole column, up to a width that keeps the card short;
+            // the countdown bar lives in the same box so the two line up.
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val w = minOf(maxWidth, CARD_PICTURE)
+                Box(Modifier.width(w).height(w * 9f / 16f).clip(RoundedCornerShape(RADIUS_SM))) {
+                    Picture(
+                        model, c,
+                        Modifier.clickable(enabled = c.open && !c.outside, role = Role.Button, onClick = open)
+                            .semantics { contentDescription = "Open client ${c.letter} large" },
+                    )
+                    Box(
+                        Modifier.padding(5.dp).size(19.dp).background(Ground.copy(alpha = 0.8f), RoundedCornerShape(6.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) { Text(c.letter, color = Fg, fontSize = META, lineHeight = 14.sp, fontFamily = Display, fontWeight = FontWeight.Bold) }
+                    look.edge?.let { e -> Box(Modifier.align(Alignment.TopEnd).padding(7.dp)) { Dot(e, 8.dp) } }
+                    if (look.left < 1f) Box(Modifier.align(Alignment.BottomStart).matchParentSize(), contentAlignment = Alignment.BottomStart) { StateBar(look) }
+                }
             }
             Spacer(Modifier.height(5.dp))
             // A countdown, or a state with nothing else to say, gets the second line.

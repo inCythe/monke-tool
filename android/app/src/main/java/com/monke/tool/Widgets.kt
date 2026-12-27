@@ -67,8 +67,9 @@ import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 private val PanelFill = Brush.linearGradient(listOf(Color(0xFF181B21), Color(0xFF101216)))
-private val RaisedFill = SolidColor(Surface3)
-private val AccentFill = SolidColor(Accent)
+/** Fill of a normal button and of the main one. */
+private val RaisedFill = Surface3
+private val AccentFill = Accent
 
 /** The surface of a card. A coloured [edge] glows, by [glow] of its strength. */
 internal fun Modifier.panel(edge: Color? = null, glow: Float = 1f): Modifier {
@@ -86,9 +87,15 @@ internal fun Modifier.panel(edge: Color? = null, glow: Float = 1f): Modifier {
     return rings.clip(shape).background(PanelFill).border(1.dp, edge ?: Line, shape)
 }
 
-/** The surface of a button: one flat shade and a hairline. */
-private fun Modifier.raised(fill: Brush = RaisedFill, edge: Color = Line): Modifier =
-    clip(RoundedCornerShape(RADIUS_SM)).background(fill).border(1.dp, edge, RoundedCornerShape(RADIUS_SM))
+/**
+ * The surface of a button: one flat shade and a hairline. Drawn in one pass
+ * behind the content, so the fill can never miss an invalidation.
+ */
+private fun Modifier.raised(fill: Color = RaisedFill, edge: Color = Line): Modifier = drawBehind {
+    val r = CornerRadius(RADIUS_SM.toPx())
+    drawRoundRect(fill, cornerRadius = r)
+    drawRoundRect(edge, cornerRadius = r, style = Stroke(1.dp.toPx()))
+}
 
 /** Makes what is too wide smaller instead of cutting it off. */
 private fun Modifier.shrinkToFit() = layout { child, room ->
@@ -219,7 +226,7 @@ internal fun PrimaryButton(
     Row(
         modifier
             .heightIn(min = 38.dp)
-            .raised(if (danger) SolidColor(Err.copy(alpha = 0.15f)) else AccentFill)
+            .raised(if (danger) Err.copy(alpha = 0.15f) else AccentFill, if (danger) Err.copy(alpha = 0.35f) else Accent)
             .clickable(enabled = !busy, role = Role.Button) { onClick() }
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
