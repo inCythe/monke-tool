@@ -373,16 +373,19 @@ internal fun Picture(model: AppModel, c: Client, modifier: Modifier, live: Boole
     val still = Screens.pictures[c.pkg]
     // A client that is starting or has not joined yet shows the phone's own
     // home screen on its display; leave the card blank until it is in game.
-    // A closed client or one that failed shows nothing; one that is opening or
-    // joining shows its screen, so the load can be watched.
-    val tone = model.lookOf(c).tone
-    val inside = c.open && !c.outside && tone != Tone.Idle && tone != Tone.Bad
+    // Only a client that is in game gets its picture: while it opens, the
+    // display still shows the phone's home screen.
+    val inside = c.open && !c.outside && model.lookOf(c).tone == Tone.Ok
     Box(modifier.aspectRatio(16f / 9f).clipToBounds().background(Color.Black), contentAlignment = Alignment.Center) {
         if (inside && still != null) Image(still, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
         if (inside && live && screen != null) LiveView(c.pkg, screen, Modifier.fillMaxSize())
         if (doing == null && (!inside || still == null && !live)) when {
             c.outside -> Text("On the phone’s own screen", color = Fg3, fontSize = META, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 12.dp))
-            c.isOpen -> Spinner(Fg3, 26.dp)
+            c.isOpen -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Spinner(Fg3, 22.dp)
+                Spacer(Modifier.height(5.dp))
+                FitText(model.lookOf(c).word, Fg3, MICRO)
+            }
             else -> Icon(Ico.Picture, LineStrong, 28.dp)
         }
         if (doing != null) {
