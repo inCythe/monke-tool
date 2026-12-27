@@ -350,38 +350,46 @@ internal object Screens {
         }
     }
 
-    /** A client's screen, live and ready to use. */
-    fun view(ctx: Context, pkg: String, screen: ClientScreen): TextureView {
-        val view = TextureView(ctx)
-        var out: Surface? = null
-        view.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
-                texture.setDefaultBufferSize(screen.w, screen.h)
-                out = Surface(texture).also {
-                    if (android.os.Build.VERSION.SDK_INT >= 30) {
-                        runCatching { it.setFrameRate(liveFps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
-                    }
-                    show(pkg, it)
-                }
+    /**
+     * A client's screen, live and ready to use. Frames come through an
+     * ImageReader, so the asked frame rate is a real cap: a frame that arrives
+     * too early is dropped instead of being drawn.
+     */
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    fun view(ctx: Context, pkg: String, screen: ClientScreen): android.view.View {
+        val view = android.widget.ImageView(ctx)
+        view.scaleType = android.widget.ImageView.ScaleType.FIT_XY
+        view.setBackgroundColor(android.graphics.Color.BLACK)
+        val reader = android.media.ImageReader.newInstance(
+            screen.w, screen.h, android.graphics.PixelFormat.RGBA_8888, 2,
+        )
+        var last = 0L
+        reader.setOnImageAvailableListener({ r ->
+            val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+            try {
+                val gap = 1000L / liveFps.coerceIn(1, 60)
+                val now = SystemClock.elapsedRealtime()
+                if (now - last < gap) return@setOnImageAvailableListener
+                last = now
+                val plane = img.planes[0]
+                val w = img.width
+                val h = img.height
+                val padded = ByteArray(plane.rowStride * h)
+                plane.buffer.rewind()
+                plane.buffer.get(padded)
+                val bytes = ByteArray(w * 4 * h)
+                for (y in 0 until h) System.arraycopy(padded, y * plane.rowStride, bytes, y * w * 4, w * 4)
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                bmp.copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
+                main.post { view.setImageBitmap(bmp) }
+            } finally {
+                runCatching { img.close() }
             }
-
-            override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {
-                // TextureView sets the buffer to the view's size.
-                texture.setDefaultBufferSize(screen.w, screen.h)
-            }
-
-            override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-                out?.let {
-                    hide(pkg, it)
-                    it.release()
-                }
-                out = null
-                return true
-            }
-
-            override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
-        }
-        @android.annotation.SuppressLint("ClickableViewAccessibility")
+        }, main)
+        view.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: android.view.View) { show(pkg, reader.surface) }
+            override fun onViewDetachedFromWindow(v: android.view.View) { hide(pkg, reader.surface) }
+        })
         view.setOnTouchListener { v, e ->
             touch(pkg, e, v.width, v.height)
             true
