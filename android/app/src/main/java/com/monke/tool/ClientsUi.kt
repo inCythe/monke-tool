@@ -226,14 +226,14 @@ private fun Head(model: AppModel) {
     val (title, sub) = model.headline()
     // One line: answer, since when, then the phone's three numbers.
     Row(Modifier.fillMaxWidth().heightIn(min = 30.dp), verticalAlignment = Alignment.CenterVertically) {
-        FitText(title, Fg, TITLE, fontWeight = FontWeight.Bold, fontFamily = Display)
-        Spacer(Modifier.width(10.dp))
-        Box(Modifier.width(1.dp).height(16.dp).background(Line))
-        Spacer(Modifier.width(10.dp))
-        FitText(sub, Fg3, META, Modifier.weight(1f, fill = false))
+        FitText(title, Fg, BODY, fontWeight = FontWeight.Bold, fontFamily = Display)
+        Spacer(Modifier.width(9.dp))
+        Box(Modifier.width(1.dp).height(13.dp).background(Line))
+        Spacer(Modifier.width(9.dp))
+        FitText(sub, Fg3, MICRO, Modifier.weight(1f, fill = false))
         Spacer(Modifier.weight(1f))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.width(94.dp)) }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            model.loads().forEach { (name, pct) -> Meter(name, pct, Modifier.width(78.dp)) }
         }
     }
 }
@@ -322,14 +322,14 @@ private fun AppModel.loads() = listOf("RAM" to (live.ramPct10 + 5) / 10, "CPU" t
 
 @Composable
 private fun Meter(name: String, pct: Int, modifier: Modifier) {
-    Column(modifier.background(Surface2, RoundedCornerShape(RADIUS_SM)).padding(horizontal = 9.dp, vertical = 6.dp)) {
+    Column(modifier.padding(horizontal = 4.dp, vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(name, color = Fg3, fontSize = MICRO)
             Spacer(Modifier.weight(1f))
             Text("$pct%", color = Fg, fontSize = MICRO, fontWeight = FontWeight.SemiBold)
         }
-        Spacer(Modifier.height(5.dp))
-        Box(Modifier.fillMaxWidth().height(4.dp).background(Surface4, RoundedCornerShape(2.dp))) {
+        Spacer(Modifier.height(3.dp))
+        Box(Modifier.fillMaxWidth().height(3.dp).background(Surface4, RoundedCornerShape(2.dp))) {
             Box(Modifier.fillMaxWidth((pct / 100f).coerceIn(0f, 1f)).fillMaxHeight().background(loadColor(pct), RoundedCornerShape(2.dp)))
         }
     }

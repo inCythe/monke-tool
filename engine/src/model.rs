@@ -261,6 +261,15 @@ pub struct Config {
     /// Delay before the next client is launched once the previous one is
     /// actually in a game (initial launch sequence).
     pub launch_in_game_delay_s: u64,
+    /// Milliseconds between card picture updates; 0 stops them.
+    pub card_refresh_ms: u64,
+    /// Frames per second asked of the opened client's display (1-60).
+    pub live_fps: u32,
+    /// Width the card pictures are scaled to (240 / 360 / 480).
+    pub card_picture_px: u32,
+    pub show_card_pictures: bool,
+    pub show_countdown_bar: bool,
+    pub dim_closed_cards: bool,
     /// Order accounts are launched in: `listed`, `abc` or `reverse`.
     pub launch_order: String,
     /// Seconds to wait before the first launch of a fresh start.
@@ -316,6 +325,12 @@ impl Default for Config {
             client_height: 720,
             defaults_rev: DEFAULTS_REV,
             launch_in_game_delay_s: 10,
+            card_refresh_ms: 1000,
+            live_fps: 30,
+            card_picture_px: 360,
+            show_card_pictures: true,
+            show_countdown_bar: true,
+            dim_closed_cards: true,
             launch_order: "listed".to_string(),
             start_delay_s: 0,
             rejoin_cooldown_s: 15,
