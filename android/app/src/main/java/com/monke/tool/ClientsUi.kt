@@ -373,9 +373,8 @@ internal fun Picture(model: AppModel, c: Client, modifier: Modifier, live: Boole
     val still = Screens.pictures[c.pkg]
     // A client that is starting or has not joined yet shows the phone's own
     // home screen on its display; leave the card blank until it is in game.
-    // Only a client that is in game gets its picture: while it opens, the
-    // display still shows the phone's home screen.
-    val inside = c.open && !c.outside && model.lookOf(c).tone == Tone.Ok
+    // A client that runs shows its screen; a closed one gets the dark placeholder.
+    val inside = c.open && !c.outside
     Box(modifier.aspectRatio(16f / 9f).clipToBounds().background(Color.Black), contentAlignment = Alignment.Center) {
         if (inside && still != null) Image(still, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
         if (inside && live && screen != null) LiveView(c.pkg, screen, Modifier.fillMaxSize())
