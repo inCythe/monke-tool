@@ -1888,7 +1888,7 @@ fn tone_for(detail: &str, status: Status) -> apis::Tone {
     apis::Tone::Bad
 }
 
-fn status_snapshot(
+pub fn status_snapshot(
     shared: &SharedRef,
     headline: Option<&str>,
     note: Option<&str>,

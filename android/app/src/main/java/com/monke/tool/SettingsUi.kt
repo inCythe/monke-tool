@@ -286,6 +286,7 @@ internal fun SettingsPage(model: AppModel) {
     var state by remember { mutableStateOf("") }
     var edits by remember { mutableIntStateOf(0) }
     var displayBusy by remember { mutableStateOf(false) }
+    var testing by remember { mutableStateOf(false) }
     var group by rememberSaveable { mutableStateOf(Group.Game) }
     val (armed, confirm) = rememberConfirm()
 
@@ -413,6 +414,20 @@ internal fun SettingsPage(model: AppModel) {
                 { SwitchRow("Screenshot", "Attach the screen to messages", f.whScreenshot) { v -> edit { f.whScreenshot = v } } },
                 { SwitchRow("Accounts file", "Send accounts.txt when a new account is added", f.whAccountsFile) { v -> edit { f.whAccountsFile = v } } },
                 { SwitchRow("Login cookies in the accounts file", "Anyone who can read the channel can sign in with them", f.whCookies) { v -> edit { f.whCookies = v } } },
+                {
+                    SettingRow("Send a test message", "Posts one status message to the webhook above") {
+                        GhostButton("Send test", Ico.Bell, busy = testing) {
+                            testing = true
+                            scope.launch(Dispatchers.IO) {
+                                val err = runCatching { Native.testWebhook() }.getOrElse { it.message ?: "failed" }
+                                withContext(Dispatchers.Main) {
+                                    testing = false
+                                    model.toast(if (err.isEmpty()) "Test message sent" else "Webhook: $err", error = err.isNotEmpty())
+                                }
+                            }
+                        }
+                    }
+                },
             )
             Group.Display -> Rows(
                 {

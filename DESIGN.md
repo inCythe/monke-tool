@@ -203,7 +203,7 @@ filled in the meter's colour (`Ok`, from 75 % `Warn`, from 90 % `Err`).
 **Choice row.** `ChoiceRow` in `SettingsUi.kt`: a segmented radio row of
 `Surface3` segments with the selected one in `Surface4` + `Accent` text; stacks
 into rows on the compact width class. Used for short fixed lists such as the
-card refresh rate.
+card refresh rate, the launch order and the display orientation.
 
 **Text field.** `Ground` fill, 1 px `LineStrong`, radius 8, 34 high, yellow
 cursor, unit at the right in `Fg3`. The hint shows the default value.
