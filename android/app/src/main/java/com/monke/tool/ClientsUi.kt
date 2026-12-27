@@ -93,11 +93,12 @@ internal class Look(
         Tone.Bad -> Ico.Alert
         Tone.Idle -> Ico.Power
     }
-    /** The glowing edge of a card: the state's own colour, for in the game or a problem. */
+    /** The glowing edge of a card: the state's own colour, at full strength. */
     val edge: Color? get() = when (tone) {
         Tone.Ok -> Ok
+        Tone.Move -> Info
         Tone.Bad -> Err
-        else -> null
+        Tone.Idle -> null
     }
 }
 
@@ -372,7 +373,10 @@ internal fun Picture(model: AppModel, c: Client, modifier: Modifier, live: Boole
     val screen = Screens.all[c.pkg]
     val doing = model.pending[c.pkg]
     val still = Screens.pictures[c.pkg]
-    val inside = c.open && !c.outside
+    // A client that is starting or has not joined yet shows the phone's own
+    // home screen on its display; leave the card blank until it is in game.
+    val inGame = model.lookOf(c).tone == Tone.Ok
+    val inside = c.open && !c.outside && inGame
     Box(modifier.aspectRatio(16f / 9f).clipToBounds().background(Color.Black), contentAlignment = Alignment.Center) {
         if (inside && still != null) Image(still, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
         if (inside && live && screen != null) LiveView(c.pkg, screen, Modifier.fillMaxSize())
@@ -411,7 +415,7 @@ private val CARD_PICTURE = 240.dp
 @Composable
 private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () -> Unit) {
     val look = model.lookOf(c)
-    Row(modifier.panel(look.edge, look.left).padding(9.dp)) {
+    Row(modifier.panel(look.edge).padding(9.dp)) {
         Column(Modifier.weight(1f)) {
             // The picture takes the whole column, up to a width that keeps the card short;
             // the countdown bar lives in the same box so the two line up.
