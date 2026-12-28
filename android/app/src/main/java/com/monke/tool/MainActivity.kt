@@ -366,6 +366,14 @@ private fun App() {
         // Clients that are open already show up as soon as Monke does.
         if (model.rootOk) withContext(Dispatchers.IO) { runCatching { Screens.ensure(ctx) } }
     }
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            while (true) {
+                if (MainActivity.shown) runCatching { Screens.look(model.clients.filter { it.open && !it.outside }.map { it.pkg }.toSet()) }
+                delay(5_000)
+            }
+        }
+    }
     LaunchedEffect(tab) {
         if (tab == Tab.Clients) withContext(Dispatchers.IO) {
             while (true) {

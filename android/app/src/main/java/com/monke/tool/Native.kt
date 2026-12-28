@@ -32,8 +32,10 @@ object Native {
     external fun setScreens(spec: String)
     /** "width|height|density" from the settings. */
     external fun screenSize(): String
-    /** "package=1,…"; 1 = has AppCloner's title bar, 0 = has none. */
+    /** "package=kind,…"; 0 = fills its screen, 1 = AppCloner's title bar, 2 = a floating Astral clone. */
     external fun installedClients(): String
+    /** "package=l,t,r,b;…": where the clients' windows are on their screens. Runs a root command. */
+    external fun clientWindows(): String
     /** Adds a line to Activity. */
     external fun note(text: String, bad: Boolean)
 

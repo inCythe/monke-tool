@@ -33,10 +33,13 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 /** A client's own screen. */
-internal data class ClientScreen(val number: Int, val w: Int, val h: Int) {
-    /** Height of the clone's own title bar at the top, which is never shown. */
-    val bar: Int get() = ScreenHelper.bar(w, h)
+internal data class ClientScreen(val number: Int, val w: Int, val h: Int, val seen: Area? = null) {
+    /** The game without the clone's title bar; only this part is ever shown. */
+    val game: Area get() = seen ?: ScreenHelper.gameOn(w, h)
 }
+
+/** Close enough to 16:9 to fill a picture; anything else would look squeezed. */
+internal fun wide(w: Int, h: Int): Boolean = h > 0 && w * 9f / (h * 16f) in 0.95f..1.05f
 
 /**
  * Every client runs on a screen of its own. The cards show a small picture of it
@@ -156,12 +159,29 @@ internal object Screens {
      * AppCloner draws its title bar 48 dp high, at the density of the phone's own
      * screen (seen as 80 pixels on a 640 x 360 screen, phone density 267).
      */
-    private fun titleBar(app: Context): Int {
+    private fun appClonerBar(app: Context): Int {
         val m = DisplayMetrics()
         @Suppress("DEPRECATION")
         app.getSystemService(DisplayManager::class.java).getDisplay(android.view.Display.DEFAULT_DISPLAY).getRealMetrics(m)
         return (48 * m.densityDpi + 80) / 160
     }
+
+    /**
+     * An Astral clone in its full screen leaves the status bar's strip and its
+     * title bar, 34 dp at the density of its own screen, free at the top.
+     */
+    private fun astralBar(app: Context, dpi: Int): Int {
+        @android.annotation.SuppressLint("InternalInsetResource", "DiscouragedApi")
+        val id = app.resources.getIdentifier("status_bar_height", "dimen", "android")
+        val strip = if (id == 0) 0 else app.resources.getDimensionPixelSize(id)
+        return strip + Math.round(34 * dpi / 160f)
+    }
+
+    /** package -> what [Native.installedClients] says about its window. */
+    @Volatile
+    private var kinds = emptyMap<String, String>()
+    /** package -> the strip its window was seen to leave free at the top, for its next screen. */
+    private val gaps = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     private fun fill(app: Context, resize: Boolean) {
         val to = helper ?: error("no helper")
@@ -171,15 +191,19 @@ internal object Screens {
             return
         }
         val (w, h, dpi) = Native.screenSize().split('|').map { it.toInt() }
-        val bar = titleBar(app)
+        kinds = pkgs.associate { it.substringBefore('=') to it.substringAfter('=') }
         var list = ""
         for (entry in pkgs) {
             val p = entry.substringBefore('=')
             val out = ask(to, ScreenHelper.MAKE) {
                 writeString(p)
                 writeInt(w)
-                // Only clones made with AppCloner have a title bar.
-                writeInt(if (entry.endsWith("=0")) h else h + bar)
+                // Higher by what the clone puts above the game, which is cut off again.
+                writeInt(h + when (kinds[p]) {
+                    "1" -> appClonerBar(app)
+                    "2" -> gaps[p] ?: astralBar(app, dpi)
+                    else -> gaps[p] ?: 0
+                })
                 writeInt(dpi)
                 writeInt(if (resize) 1 else 0)
             }
@@ -193,10 +217,51 @@ internal object Screens {
             p to ClientScreen(n.toInt(), sw.toInt(), sh.toInt())
         }.toMap()
         main.post {
-            val changed = map != all
-            all = map
+            val old = all
+            val changed = map != old.mapValues { it.value.copy(seen = null) }
+            all = map.mapValues { (p, s) -> old[p]?.takeIf { it.copy(seen = null) == s } ?: s }
             // A new or resized screen starts without Monke's picture.
             if (changed) views.toMap().forEach { (p, v) -> output(p, v) }
+        }
+    }
+
+    /** How often in a row a window was seen at the same place. */
+    private val steady = HashMap<String, Int>()
+    private var looks = 0
+
+    /**
+     * Asks the phone where the windows of these open clients are and shows only
+     * that part, whatever made the clone. Every few seconds after a client was
+     * opened, then once a minute. AppCloner's title bar is inside its window, so
+     * there the window says nothing. Never on the main thread.
+     */
+    fun look(open: Set<String>) {
+        val to = helper ?: return
+        steady.keys.retainAll(open)
+        val now = all
+        val ask = open.filter { it in now && kinds[it].let { k -> k != null && k != "1" } }
+        if (ask.isEmpty() || looks++ % 12 != 0 && ask.all { (steady[it] ?: 0) >= 3 }) return
+        for (entry in Native.clientWindows().split(';')) {
+            val p = entry.substringBefore('=')
+            val s = now[p]?.takeIf { p in ask } ?: continue
+            val (l, t, r, b) = entry.substringAfter('=').split(',').mapNotNull { it.toIntOrNull() }.takeIf { it.size == 4 } ?: continue
+            val a = Area(l.coerceIn(0, s.w), t.coerceIn(0, s.h), r.coerceIn(0, s.w), b.coerceIn(0, s.h))
+            // Something small, or moved out of the way, is not the game to look at.
+            if (a.w < s.w / 4 || a.h < s.h / 4) continue
+            if (a.w == s.w && a.bottom == s.h && a.top < s.h / 4) gaps[p] = a.top
+            if (a == s.game) {
+                steady[p] = (steady[p] ?: 0) + 1
+                continue
+            }
+            steady[p] = 0
+            val out = ask(to, ScreenHelper.AREA) {
+                writeString(p)
+                listOf(a.left, a.top, a.right, a.bottom).forEach { writeInt(it) }
+            }
+            if (out == "OK") main.post {
+                // Unless it got another screen meanwhile.
+                if (all[p] == s) all = all + (p to s.copy(seen = a))
+            }
         }
     }
 

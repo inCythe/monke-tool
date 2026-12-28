@@ -26,6 +26,12 @@ import android.view.Surface
 import java.lang.reflect.InvocationTargetException
 import kotlin.system.exitProcess
 
+/** A part of a client's screen, in its pixels. */
+internal data class Area(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    val w: Int get() = right - left
+    val h: Int get() = bottom - top
+}
+
 /**
  * Owns the clients' screens for [Screens] and passes touches on to them. Not
  * part of the app's process: a root shell starts it with `app_process`, and it
@@ -47,6 +53,8 @@ internal object ScreenHelper {
     /** package, 1 and a surface, or 0: nobody looks at it. */
     const val SHOW = 3
     const val TOUCH = 4
+    /** package, left, top, right, bottom: the part of the screen that is the game. */
+    const val AREA = 5
     /** package, number of the picture Monke has. Answers "OK number width height" and
      *  the picture as RGB 565, or "same". */
     const val PICTURE = 6
@@ -54,13 +62,12 @@ internal object ScreenHelper {
 
     private const val NAME = "--nice-name=monke_screens"
     private const val SYSTEM = 1000
-    /** The picture on a card is about 300 pixels wide on the phone. */
-    private const val PICTURE_WIDTH = 360
     private const val CALL_MS = 2_000L
     private const val GIVE_UP_MS = 12 * 3_600_000L
 
-    /** The clone's title bar: whatever a screen is higher than 16:9. */
-    fun bar(w: Int, h: Int): Int = (h - w * 9 / 16).coerceAtLeast(0)
+    /** The game's part, unless the phone says otherwise: whatever a screen is higher
+     *  than 16:9 is the clone's title bar. */
+    fun gameOn(w: Int, h: Int) = Area(0, (h - w * 9 / 16).coerceAtLeast(0), w, h)
 
     /** args: root|run, the secret Monke knows it by, Monke's user id, Monke's build. */
     @JvmStatic
@@ -164,19 +171,19 @@ internal object ScreenHelper {
         val surface: Surface = reader?.surface ?: Surface(texture)
 
         /** Null when there is none yet, or none newer than [seen]. */
-        fun small(seen: Int, want: Int = PICTURE_WIDTH): Small? = synchronized(this) {
+        fun small(seen: Int, want: Int, game: Area?): Small? = synchronized(this) {
             val image = newest?.takeIf { number != seen } ?: return@synchronized null
             val plane = image.planes[0]
             val from = plane.buffer
-            val step = ((image.width + want - 1) / want).coerceAtLeast(1)
-            val w = image.width / step
-            val top = bar(image.width, image.height)
-            val h = (image.height - top) / step
+            val part = game?.takeIf { it.right <= image.width && it.bottom <= image.height } ?: gameOn(image.width, image.height)
+            val step = ((part.w + want - 1) / want).coerceAtLeast(1)
+            val w = part.w / step
+            val h = part.h / step
             val row = ByteArray(w * step * 4)
             val out = ByteArray(w * h * 2)
             var o = 0
             for (y in 0 until h) {
-                from.position((top + y * step + step / 2) * plane.rowStride)
+                from.position((part.top + y * step + step / 2) * plane.rowStride + part.left * 4)
                 from.get(row)
                 var i = 0
                 repeat(w) {
@@ -215,6 +222,8 @@ internal object ScreenHelper {
         val number: Int = display.display.displayId
         var shown: Surface? = null
         var downAt = 0L
+        @Volatile
+        var game: Area? = null
     }
 
     private class Remote(private val monke: Int, private val build: String) : Binder() {
@@ -249,7 +258,7 @@ internal object ScreenHelper {
                 if (code == PICTURE) {
                     // Copying takes a few milliseconds; touches don't wait for it.
                     val s = synchronized(this) { screen(data) }
-                    small = s.spare.small(data.readInt(), data.readInt().coerceIn(160, 640))
+                    small = s.spare.small(data.readInt(), data.readInt().coerceIn(160, 640), s.game)
                     small?.let { "OK ${it.number} ${it.w} ${it.h}" } ?: "same"
                 } else {
                     synchronized(this) { handle(code, data) }
@@ -288,6 +297,7 @@ internal object ScreenHelper {
                         old.shown = null
                         old.spare.close()
                         old.spare = spare
+                        old.game = null
                         old.w = w
                         old.h = h
                     }
@@ -301,6 +311,7 @@ internal object ScreenHelper {
                     s.shown = surface
                 }
                 TOUCH -> touch(screen(data), data)
+                AREA -> screen(data).game = List(4) { data.readInt() }.let { (l, t, r, b) -> Area(l, t, r, b) }
                 STOP -> {
                     screens.values.forEach { it.display.release() }
                     screens.clear()

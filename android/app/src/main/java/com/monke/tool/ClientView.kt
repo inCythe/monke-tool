@@ -26,6 +26,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -38,16 +39,32 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.ceil
+import kotlin.math.roundToInt
 
-/** The client's screen without its title bar: that part is above the edge, where the caller cuts it off. */
+/** The game on the client's screen, as large as fits; its title bar and what else is around it is cut off. */
 @Composable
 internal fun LiveView(pkg: String, screen: ClientScreen, modifier: Modifier) {
-    key(pkg, screen) {
-        AndroidView({ Screens.view(it, pkg, screen) }, modifier.layout { view, room ->
-            val full = room.maxHeight * screen.h / (screen.h - screen.bar)
-            val v = view.measure(Constraints.fixed(room.maxWidth, full))
-            layout(room.maxWidth, room.maxHeight) { v.place(0, room.maxHeight - full) }
-        })
+    val game = screen.game
+    Box(modifier, contentAlignment = Alignment.Center) {
+        // Only another screen needs a new view, not another part of it.
+        key(pkg, screen.number, screen.w, screen.h) {
+            AndroidView(
+                { Screens.view(it, pkg, screen) },
+                Modifier.layout { view, room ->
+                    val fill = wide(game.w, game.h)
+                    val w = if (fill) room.maxWidth else minOf(room.maxWidth, room.maxHeight * game.w / game.h)
+                    val h = if (fill) room.maxHeight else minOf(room.maxHeight, room.maxWidth * game.h / game.w)
+                    val v = view.measure(Constraints.fixed(w, h))
+                    layout(w, h) { v.place(0, 0) }
+                }.clipToBounds().layout { view, room ->
+                    val sx = room.maxWidth / game.w.toFloat()
+                    val sy = room.maxHeight / game.h.toFloat()
+                    val v = view.measure(Constraints.fixed(ceil(screen.w * sx).toInt(), ceil(screen.h * sy).toInt()))
+                    layout(room.maxWidth, room.maxHeight) { v.place(-(game.left * sx).roundToInt(), -(game.top * sy).roundToInt()) }
+                },
+            )
+        }
     }
 }
 

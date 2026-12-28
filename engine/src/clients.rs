@@ -26,10 +26,11 @@ impl<T: Clone> Cached<T> {
 }
 
 /// Every app that opens Roblox links the way the Roblox client does. Then a line
-/// `PLAIN <package>` for each one that is certainly not made with AppCloner: only
-/// those clones carry its classes, and only they draw a title bar. What can't be
-/// read gets no line and counts as having one.
-const FIND: &str = r#"L=$( { cmd package query-activities --brief -a android.intent.action.VIEW -d roblox://placeId=1 2>/dev/null | grep -oE '[A-Za-z0-9_.]+/[A-Za-z0-9_.]*ActivityProtocolLaunch' | cut -d/ -f1; pm list packages 2>/dev/null | sed 's/^package://' | grep -E '^(free\.noka[A-Z]|com\.roblox\.client)$'; } | sort -u); echo "$L"; for p in $L; do D=$(dumpsys package $p 2>/dev/null); case "$D" in *com.applisto.appcloner*) ;; *"Package [$p]"*) echo "PLAIN $p";; esac; done; true"#;
+/// for each one that is certainly not made with AppCloner, whose classes only its
+/// clones carry: `ASTRAL <package>` for our own floating clones (the AppCloner project),
+/// `PLAIN <package>` for the rest. What can't be read gets no line and counts as
+/// AppCloner's.
+const FIND: &str = r#"L=$( { cmd package query-activities --brief -a android.intent.action.VIEW -d roblox://placeId=1 2>/dev/null | grep -oE '[A-Za-z0-9_.]+/[A-Za-z0-9_.]*ActivityProtocolLaunch' | cut -d/ -f1; pm list packages 2>/dev/null | sed 's/^package://' | grep -E '^(free\.noka[A-Z]|com\.roblox\.client)$'; } | sort -u); echo "$L"; for p in $L; do D=$(dumpsys package $p 2>/dev/null); case "$D" in *com.applisto.appcloner*) ;; *astral.floating.FloatingWindow*) echo "ASTRAL $p";; *"Package [$p]"*) echo "PLAIN $p";; esac; done; true"#;
 
 fn packages_in(out: &str) -> Vec<String> {
     let ok = |p: &str| p.contains('.') && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'));
@@ -39,18 +40,37 @@ fn packages_in(out: &str) -> Vec<String> {
     v
 }
 
-/// The packages without a title bar, from the output of [`FIND`].
-fn plain_in(out: &str) -> Vec<String> {
-    out.lines().filter_map(|l| l.trim().strip_prefix("PLAIN ")).map(String::from).collect()
+/// Who decides where a client's window is on its screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Window {
+    /// The client fills its screen by itself.
+    Plain = 0,
+    /// AppCloner, with its title bar inside the window.
+    AppCloner = 1,
+    /// Our own floating clone, with its title bar above the window.
+    Astral = 2,
 }
 
-/// The packages [`FIND`] last saw without a title bar.
-static PLAIN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The kinds [`FIND`] told apart.
+fn kinds_in(out: &str) -> Vec<(String, Window)> {
+    out.lines()
+        .filter_map(|l| match l.trim().split_once(' ')? {
+            ("PLAIN", p) => Some((p.to_string(), Window::Plain)),
+            ("ASTRAL", p) => Some((p.to_string(), Window::Astral)),
+            _ => None,
+        })
+        .collect()
+}
 
-/// Whether this client draws AppCloner's title bar. Yes until the phone was asked.
-pub fn has_title_bar(package: &str) -> bool {
+static KINDS: Mutex<Vec<(String, Window)>> = Mutex::new(Vec::new());
+
+/// AppCloner's until the phone was asked.
+pub fn window_of(package: &str) -> Window {
     let p = package.trim();
-    p != "com.roblox.client" && !PLAIN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|x| x == p)
+    if p == "com.roblox.client" {
+        return Window::Plain;
+    }
+    KINDS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(x, _)| x == p).map_or(Window::AppCloner, |(_, w)| *w)
 }
 
 /// Installed clients, sorted, so each keeps its place.
@@ -63,7 +83,7 @@ pub fn installed(cfg: &Config) -> Vec<String> {
             if v.is_empty() {
                 return None;
             }
-            *PLAIN.lock().unwrap_or_else(|e| e.into_inner()) = plain_in(&out);
+            *KINDS.lock().unwrap_or_else(|e| e.into_inner()) = kinds_in(&out);
             Some(v)
         })
         .unwrap_or_default();
@@ -73,28 +93,73 @@ pub fn installed(cfg: &Config) -> Vec<String> {
     all
 }
 
-/// Shell step that makes a closed clone fill a `w` x `h` screen. AppCloner reads
-/// its window position from these settings when the client starts, and writes
-/// them back while it runs, so this only works between closing and opening it.
-/// Its title bar takes the top of the window; Monke makes the screen that much
-/// higher and cuts it off (`ClientScreen.bar` in `Screens.kt`).
-fn fill_script(package: &str, w: i32, h: i32) -> String {
+/// Shell step that rewrites a settings file of a closed client: without the lines
+/// that match `drop`, with those that the shell code `add` prints. `first` runs
+/// before it and can read the old file `$F`.
+fn set_prefs(package: &str, file: &str, first: &str, drop: &str, add: &str) -> String {
     let p = package.trim();
     format!(
-        r#"D=/data/data/{p}/shared_prefs; F=$D/{p}_preferences.xml; if [ -d /data/data/{p} ] && [ -z "$(pidof {p})" ]; then O=$(stat -c %u:%g /data/data/{p}); [ -d $D ] || {{ mkdir $D; chown $O $D; chmod 771 $D; }}; [ -f $F.bak ] && mv -f $F.bak $F; T=$(grep -oE '<[a-z]+ name="app_cloner_current_window_left"' $F 2>/dev/null | head -1 | cut -d' ' -f1 | tr -d '<'); [ -z "$T" ] && T=int; N=$F.monke; {{ echo "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>"; echo '<map>'; [ -f $F ] && grep -vE 'name="app_cloner_(current|original)_window_(left|top|right|bottom)"|^<\?xml|^ *<map */?>$|^ *</map>$' $F; for w in current original; do for v in left=0 top=0 right={w} bottom={h}; do echo "    <$T name=\"app_cloner_${{w}}_window_${{v%=*}}\" value=\"${{v#*=}}\" />"; done; done; echo '</map>'; }} > $N; if [ -f $F ]; then cat $N > $F; rm -f $N; else mv $N $F; chown $O $F; chmod 660 $F; restorecon -R $D 2>/dev/null; fi; fi; true"#
+        r#"D=/data/data/{p}/shared_prefs; F=$D/{file}.xml; if [ -d /data/data/{p} ] && [ -z "$(pidof {p})" ]; then O=$(stat -c %u:%g /data/data/{p}); [ -d $D ] || {{ mkdir $D; chown $O $D; chmod 771 $D; }}; [ -f $F.bak ] && mv -f $F.bak $F; {first} N=$F.monke; {{ echo "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>"; echo '<map>'; [ -f $F ] && grep -vE '{drop}|^<\?xml|^ *<map */?>$|^ *</map>$' $F; {add} echo '</map>'; }} > $N; if [ -f $F ]; then cat $N > $F; rm -f $N; else mv $N $F; chown $O $F; chmod 660 $F; restorecon -R $D 2>/dev/null; fi; fi; true"#
     )
 }
 
-/// [`fill_script`] for a client with its own screen, else nothing to do. It
+/// Makes a closed AppCloner clone fill a `w` x `h` screen. It reads its window
+/// position from these settings when the client starts, and writes them back
+/// while it runs, so this only works between closing and opening it. Its title
+/// bar takes the top of the window; Monke makes the screen that much higher and
+/// cuts it off (`ClientScreen` in `Screens.kt`).
+fn fill_script(package: &str, w: i32, h: i32) -> String {
+    set_prefs(
+        package,
+        &format!("{}_preferences", package.trim()),
+        r#"T=$(grep -oE '<[a-z]+ name="app_cloner_current_window_left"' $F 2>/dev/null | head -1 | cut -d' ' -f1 | tr -d '<'); [ -z "$T" ] && T=int;"#,
+        r#"name="app_cloner_(current|original)_window_(left|top|right|bottom)""#,
+        &format!(r#"for w in current original; do for v in left=0 top=0 right={w} bottom={h}; do echo "    <$T name=\"app_cloner_${{w}}_window_${{v%=*}}\" value=\"${{v#*=}}\" />"; done; done;"#),
+    )
+}
+
+/// The same for a floating Astral clone: its own full screen, which leaves only
+/// its title bar at the top.
+fn full_script(package: &str) -> String {
+    set_prefs(package, "astral_floating", "", r#"name="full""#, r#"echo '    <boolean name="full" value="true" />';"#)
+}
+
+/// Makes a client with its own screen fill it, else nothing to do. It
 /// runs right after the client was closed, so it first waits (max 3 s) for the
 /// process to end: a client that still runs is not changed.
 pub fn place_step(package: &str) -> String {
     let p = package.trim();
-    // Clients without AppCloner's window fill their screen by themselves.
-    let Some(s) = crate::screens::of(p).filter(|_| has_title_bar(p)) else {
+    let Some(s) = crate::screens::of(p) else {
         return "true".into();
     };
-    format!(r#"i=0; while [ $i -lt 15 ] && [ -n "$(pidof {p})" ]; do sleep 0.2; i=$((i+1)); done; [ -n "$(pidof {p})" ] && echo "NOT_PLACED {p}"; {}"#, fill_script(p, s.w, s.h))
+    let fill = match window_of(p) {
+        Window::Plain => return "true".into(),
+        Window::AppCloner => fill_script(p, s.w, s.h),
+        Window::Astral => full_script(p),
+    };
+    format!(r#"i=0; while [ $i -lt 15 ] && [ -n "$(pidof {p})" ]; do sleep 0.2; i=$((i+1)); done; [ -n "$(pidof {p})" ] && echo "NOT_PLACED {p}"; {fill}"#)
+}
+
+/// Every app's own windows, the front one first: `WIN package screen l,t,r,b`.
+/// Title bars and menus are windows of another type and left out.
+const WINDOWS: &str = r#"dumpsys window windows 2>/dev/null | awk 'function out() { if (base && !hid && p != "" && n != "" && f != "") print "WIN " p " " n " " f; base = hid = 0; p = n = f = "" } /^ *Window #/ { out() } { if (match($0, / mDisplayId=[0-9]+/)) n = substr($0, RSTART + 12, RLENGTH - 12); if (match($0, / package=[A-Za-z0-9_.]+/)) p = substr($0, RSTART + 9, RLENGTH - 9); if ($0 ~ /ty=BASE_APPLICATION/) base = 1; if ($0 ~ /mHasSurface=false/) hid = 1; if (f == "" && match($0, / (mFrame|frame)=\[-?[0-9]+,-?[0-9]+\]\[-?[0-9]+,-?[0-9]+\]/)) { f = substr($0, RSTART, RLENGTH); sub(/^[^\[]*\[/, "", f); sub(/\]\[/, ",", f); sub(/\]/, "", f) } } END { out() }'"#;
+
+fn windows_in(out: &str, screen: impl Fn(&str) -> Option<i32>) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = Vec::new();
+    for l in out.lines() {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        let ["WIN", p, n, frame] = w[..] else { continue };
+        if screen(p).is_some_and(|s| n == s.to_string()) && !v.iter().any(|(x, _)| x == p) {
+            v.push((p.to_string(), frame.to_string()));
+        }
+    }
+    v
+}
+
+/// Where the clients' windows really are on their screens: (package, "l,t,r,b").
+pub fn windows(cfg: &Config) -> Vec<(String, String)> {
+    let out = run_script(cfg, &cfg.pad_code, WINDOWS).unwrap_or_default();
+    windows_in(&out, |p| crate::screens::of(p).map(|s| s.number))
 }
 
 /// Which clients are on the phone as a real app, not only as a leftover
@@ -162,18 +227,19 @@ mod tests {
     fn only_appcloner_clones_have_a_title_bar() {
         let out = "com.roblox.client\nfree.nokaA\nfree.nokaB\nPLAIN com.roblox.client\nPLAIN free.nokaB\n";
         assert_eq!(packages_in(out), ["com.roblox.client", "free.nokaA", "free.nokaB"]);
-        assert_eq!(plain_in(out), ["com.roblox.client", "free.nokaB"]);
-        assert!(has_title_bar("free.neverAsked") && !has_title_bar("com.roblox.client"));
+        assert_eq!(kinds_in(out), [("com.roblox.client".to_string(), Window::Plain), ("free.nokaB".to_string(), Window::Plain)]);
+        assert_eq!((window_of("free.neverAsked"), window_of("com.roblox.client")), (Window::AppCloner, Window::Plain));
     }
 
-    /// Runs the real script with a made-up phone: A is from AppCloner, B is not, C can't be read.
+    /// Runs the real script with a made-up phone: A is from AppCloner, B is not, C can't be read,
+    /// and one is our own floating clone.
     #[test]
     fn find_script_tells_the_clones_apart() {
-        let phone = r#"cmd() { echo "  free.nokaA/com.roblox.client.ActivityProtocolLaunch"; }; pm() { printf 'package:free.nokaA\npackage:free.nokaB\npackage:free.nokaC\npackage:other.app\n'; }; dumpsys() { case $2 in free.nokaA) echo "Package [free.nokaA] (1)"; echo "free.nokaA/com.applisto.appcloner.classes.DefaultProvider";; free.nokaB) echo "Package [free.nokaB] (2)";; esac; }; "#;
+        let phone = r#"cmd() { echo "  free.nokaA/com.roblox.client.ActivityProtocolLaunch"; echo "  astral.floatA/com.roblox.client.ActivityProtocolLaunch"; }; pm() { printf 'package:free.nokaA\npackage:free.nokaB\npackage:free.nokaC\npackage:other.app\n'; }; dumpsys() { case $2 in free.nokaA) echo "Package [free.nokaA] (1)"; echo "free.nokaA/com.applisto.appcloner.classes.DefaultProvider";; free.nokaB) echo "Package [free.nokaB] (2)";; astral.floatA) echo "astral.floatA/astral.floating.FloatingWindow:"; echo "Package [astral.floatA] (3)";; esac; }; "#;
         let Ok(o) = std::process::Command::new("sh").arg("-c").arg(format!("{phone}{FIND}")).output() else { return };
         let out = String::from_utf8_lossy(&o.stdout).to_string();
-        assert_eq!(packages_in(&out), ["free.nokaA", "free.nokaB", "free.nokaC"], "{out}");
-        assert_eq!(plain_in(&out), ["free.nokaB"], "{out}");
+        assert_eq!(packages_in(&out), ["astral.floatA", "free.nokaA", "free.nokaB", "free.nokaC"], "{out}");
+        assert_eq!(kinds_in(&out), [("astral.floatA".to_string(), Window::Astral), ("free.nokaB".to_string(), Window::Plain)], "{out}");
     }
 
     #[test]
@@ -194,6 +260,56 @@ mod tests {
         let out = String::from_utf8_lossy(&out.stdout).to_string();
         assert!(out.contains("DONE"));
         assert_eq!(open_in(&out), [("free.nokaA".to_string(), false), ("free.nokaB".to_string(), true)]);
+    }
+
+    /// Runs the real script on Android 10's and on a newer way to write it.
+    #[test]
+    fn the_games_own_window_is_found() {
+        let win = |n: u32, id: u32, p: &str, title: &str, ty: &str, frame: &str, surface: bool| {
+            format!("  Window #{n} Window{{ab{n} u0 {title}}}:\n    mDisplayId={id} stackId=7 mSession=Session{{1}}\n    mOwnerUid=10101 mShowToOwnerOnly=true package={p} appop=NONE\n    mAttrs={{(0,85)(1280x720) gr=TOP LEFT ty={ty} fmt=TRANSLUCENT}}\n    Requested w=1280 h=720 mLayoutSeq=9\n    mHasSurface={surface} isReadyForDisplay()=true\n{frame}\n")
+        };
+        let old = |f: &str| format!("    Frames: containing=[0,0][1280,805] parent=[0,0][1280,805]\n        display=[1,1][9,9]\n    mFrame={f} last=[3,3][4,4]");
+        let new = |f: &str| format!("    Frames: parent=[0,0][1280,805] display=[1,1][9,9] frame={f} last=[3,3][4,4] insetsChanged=false");
+        let dump = [
+            "WINDOW MANAGER WINDOWS (dumpsys window windows)\n".to_string(),
+            win(9, 12, "astral.floatA", "Title bar", "APPLICATION", &old("[0,0][1280,85]"), true),
+            win(8, 12, "astral.floatA", "astral.floatA/x.Splash", "BASE_APPLICATION", &old("[5,5][6,6]"), false),
+            win(7, 12, "astral.floatA", "astral.floatA/x.Game", "BASE_APPLICATION", &old("[0,85][1280,805]"), true),
+            win(6, 13, "free.other", "free.other/x.Game", "BASE_APPLICATION", &new("[-4,30][700,400]"), true),
+            win(5, 0, "free.outside", "free.outside/x.Game", "BASE_APPLICATION", &new("[0,0][1600,900]"), true),
+            "\n  mGlobalConfiguration={1.0 ?mcc}\n".to_string(),
+        ]
+        .concat();
+        let script = format!("dumpsys() {{ cat <<'END'\n{dump}\nEND\n}}; {WINDOWS}");
+        let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+        assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = String::from_utf8_lossy(&out.stdout).to_string();
+        let on = |p: &str| match p {
+            "astral.floatA" => Some(12),
+            "free.other" => Some(13),
+            _ => Some(14),
+        };
+        assert_eq!(windows_in(&out, on), [("astral.floatA".to_string(), "0,85,1280,805".to_string()), ("free.other".to_string(), "-4,30,700,400".to_string())], "{out}");
+    }
+
+    #[test]
+    fn an_astral_clone_is_set_to_its_full_screen() {
+        let dir = std::env::temp_dir().join(format!("monke-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("astral.floatA/shared_prefs/astral_floating.xml");
+        std::fs::create_dir_all(dir.join("astral.floatA")).unwrap();
+        let run = || {
+            let script = full_script("astral.floatA").replace("/data/data", &dir.to_string_lossy().replace('\\', "/")).replace("$(pidof astral.floatA)", "");
+            let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            std::fs::read_to_string(&file).unwrap()
+        };
+        let head = "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n";
+        let full = "    <boolean name=\"full\" value=\"true\" />\n</map>\n";
+        assert_eq!(run(), format!("{head}{full}"), "never opened before");
+        std::fs::write(&file, format!("{head}    <int name=\"x\" value=\"16\" />\n    <boolean name=\"full\" value=\"false\" />\n</map>\n")).unwrap();
+        assert_eq!(run(), format!("{head}    <int name=\"x\" value=\"16\" />\n{full}"), "its window keeps its place");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Runs the real script on a folder that looks like the phone's.

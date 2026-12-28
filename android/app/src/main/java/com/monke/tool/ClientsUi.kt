@@ -382,7 +382,7 @@ internal fun Picture(model: AppModel, c: Client, modifier: Modifier, live: Boole
     // A client that runs shows its screen; a closed one gets the dark placeholder.
     val inside = c.open && !c.outside
     Box(modifier.aspectRatio(16f / 9f).clipToBounds().background(Color.Black), contentAlignment = Alignment.Center) {
-        if (inside && still != null) Image(still, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+        if (inside && still != null) Image(still, null, Modifier.fillMaxSize(), contentScale = if (wide(still.width, still.height)) ContentScale.FillBounds else ContentScale.Fit)
         if (inside && live && screen != null) LiveView(c.pkg, screen, Modifier.fillMaxSize())
         if (doing == null && (!inside || still == null && !live)) when {
             c.outside -> Text("On the phone’s own screen", color = Fg3, fontSize = META, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 12.dp))

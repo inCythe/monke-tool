@@ -1610,15 +1610,23 @@ pub extern "system" fn Java_com_monke_tool_Native_screenSize<'l>(mut env: JNIEnv
     jstring_out(&mut env, &format!("{w}|{h}|{dpi}"))
 }
 
-/// "package=1,…" for every client on this phone; 1 = has AppCloner's title bar.
+/// "package=kind,…" for every client on this phone, see [`crate::clients::Window`].
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_monke_tool_Native_installedClients<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
     init_logging();
     let list: Vec<String> = crate::clients::installed(&Config::load())
         .into_iter()
-        .map(|p| format!("{p}={}", crate::clients::has_title_bar(&p) as u8))
+        .map(|p| format!("{p}={}", crate::clients::window_of(&p) as u8))
         .collect();
     jstring_out(&mut env, &list.join(","))
+}
+
+/// "package=l,t,r,b;…": where the clients' windows are on their screens.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_clientWindows<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
+    init_logging();
+    let list: Vec<String> = crate::clients::windows(&Config::load()).into_iter().map(|(p, f)| format!("{p}={f}")).collect();
+    jstring_out(&mut env, &list.join(";"))
 }
 
 /// A line in Activity from the Kotlin side.
