@@ -61,10 +61,8 @@ class MainActivity : ComponentActivity() {
         Native.load()
         OrientationOverlay.applyFromConfig(this)
         Thread { runCatching { Native.ensureDisplay() } }.apply { isDaemon = true }.start()
-        // Monitoring was left on but the process was killed and nothing
-        // restarted the service: pick it back up without resetting clients.
-        MonkeService.resume(this)
-        // And start it by itself when asked to, if it is not running yet.
+        // Monitoring only starts when asked to: opening the app never picks a
+        // leftover session back up on its own.
         val startOnOpen = runCatching {
             org.json.JSONObject(Native.configJson()).optBoolean("start_on_open", false)
         }.getOrDefault(false)

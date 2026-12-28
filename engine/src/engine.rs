@@ -2334,6 +2334,10 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                 "{}; i=0; while [ $i -lt {ticks} ]; do P=$(pidof {pkg}); [ -n \"$P\" ] && break; sleep 0.2; i=$((i+1)); done; pidof {pkg}",
                 launch_sequence(pkg, server)
             );
+            if cfg.client_fps_cap > 0 {
+                let line = crate::device::apply_client_fps(pkg, cfg.client_fps_cap);
+                log(shared, Level::Info, format!("{}: {line}", acc.username));
+            }
             let launched = crate::device::run_client_script(cfg, &pad, &script);
             drop(turn);
             drop(launch);
@@ -2560,6 +2564,9 @@ fn restart(
     // Whoever closes a client marks it first and then waits for launches.
     if stop.load(Ordering::Relaxed) || LOGOUT_IN_PROGRESS.load(Ordering::Relaxed) || wanted_row(shared, account).is_none() {
         return;
+    }
+    if cfg.client_fps_cap > 0 {
+        crate::device::apply_client_fps(&package, cfg.client_fps_cap);
     }
     let launched = crate::device::run_client_script(cfg, &pad, &launch_sequence(&package, server));
     drop(turn);

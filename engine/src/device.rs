@@ -1561,6 +1561,41 @@ pub fn launcher_step(pkg: &str) -> String {
     )
 }
 
+/// Cap the client's own frame rate through Roblox's task scheduler flag.
+///
+/// Roblox reads `ClientAppSettings.json` on start, so the file is rewritten
+/// before every launch; the existing flags are kept. Root only, and the same
+/// path on Android 10 and up. Returns a line for the log.
+pub fn apply_client_fps(package: &str, fps: u32) -> String {
+    let pkg = package.trim();
+    if fps == 0 {
+        return "client fps cap off".into();
+    }
+    let path = format!("/data/data/{pkg}/files/ClientAppSettings.json");
+    let mut flags: serde_json::Map<String, serde_json::Value> = run_local(&format!("cat {path}"))
+        .ok()
+        .and_then(|t| serde_json::from_str(t.trim()).ok())
+        .unwrap_or_default();
+    let before = flags.get("DFIntTaskSchedulerTargetFps").cloned();
+    let want = serde_json::Value::from(fps);
+    if before.as_ref() == Some(&want) {
+        return format!("client fps cap {fps} already set");
+    }
+    flags.insert("DFIntTaskSchedulerTargetFps".into(), want.clone());
+    let body = serde_json::Value::Object(flags).to_string().replace('\'', "'\\''");
+    let dir = format!("/data/data/{pkg}/files");
+    let cmd = format!(
+        "mkdir -p {dir} 2>/dev/null; printf '%s' '{body}' > {path} 2>/dev/null; chmod 660 {path} 2>/dev/null; grep -c DFIntTaskSchedulerTargetFps {path} 2>/dev/null"
+    );
+    match run_local(&cmd) {
+        Ok(out) if out.trim().parse::<u32>().unwrap_or(0) > 0 => {
+            format!("client fps cap {fps} written to {pkg}")
+        }
+        Ok(_) => format!("client fps cap: {path} could not be read back"),
+        Err(e) => format!("client fps cap: {e}"),
+    }
+}
+
 /// Open a logged-out client the way its launcher icon does, so it lands on
 /// Roblox's sign-up / log-in page (the place deep link would not). The clones
 /// use `LauncherAliasMain`, the plain Roblox app another activity, so the
