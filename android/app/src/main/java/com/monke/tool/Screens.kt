@@ -368,7 +368,11 @@ internal object Screens {
         // not allocate a megabyte a frame and stutter on the collector.
         var padded = ByteArray(0)
         var pixels = ByteArray(0)
-        var frame: Bitmap? = null
+        // Three bitmaps in rotation: the view may still be drawing the last one
+        // when the next arrives, and writing a bitmap being drawn is a native
+        // crash.
+        val pool = arrayOfNulls<Bitmap>(3)
+        var slot = 0
         // Conversion runs on its own thread; only the swap to the view is on main.
         val worker = HandlerThread("monke-frame").apply { start() }
         val frames = Handler(worker.looper)
@@ -393,9 +397,13 @@ internal object Screens {
             frames.post {
                 val w = screen.w
                 val h = screen.h
-                val bmp = frame ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { frame = it }
-                bmp.copyPixelsFromBuffer(ByteBuffer.wrap(pixels))
-                main.post { view.setImageBitmap(bmp) }
+                slot = (slot + 1) % pool.size
+                val bmp = pool[slot]?.takeIf { it.width == w && it.height == h }
+                    ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { pool[slot] = it }
+                runCatching { bmp.copyPixelsFromBuffer(ByteBuffer.wrap(pixels)) }
+                main.post {
+                    if (view.isAttachedToWindow) view.setImageBitmap(bmp)
+                }
             }
         }, frames)
         view.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
