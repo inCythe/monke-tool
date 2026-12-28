@@ -1337,56 +1337,31 @@ fn parse_autoexec(out: &str) -> Result<Vec<String>, String> {
     }
 }
 
-/// Root commands on cloud phones may be cut or refused above 4096 characters.
-#[cfg(test)]
-const MAX_COMMAND: usize = 4096;
-const UPLOAD_CHUNK: usize = 2400;
-const UPLOAD: &str = "/data/local/tmp/monke_heartbeat";
-
-/// The commands that put `text` on the phone in pieces. Each prints `ok`.
-fn upload_scripts(text: &str) -> Vec<String> {
-    let coded = b64(text);
-    let mut scripts: Vec<String> = coded
-        .as_bytes()
-        .chunks(UPLOAD_CHUNK)
-        .enumerate()
-        .map(|(i, part)| {
-            let to = if i == 0 { ">" } else { ">>" };
-            format!("echo {} {to} {UPLOAD}.b64 && echo ok", String::from_utf8_lossy(part))
-        })
-        .collect();
-    scripts.push(format!(
-        "base64 -d < {UPLOAD}.b64 > {UPLOAD}.lua; rm -f {UPLOAD}.b64; [ $(wc -c < {UPLOAD}.lua) -eq {} ] && echo ok",
-        text.len()
-    ));
-    scripts
-}
-
-/// Copies the uploaded script into one folder and compares the sizes.
-fn place_script(dir: &str) -> String {
+/// Copies the file `from` into one autoexec folder and compares the sizes.
+fn place_script(from: &str, dir: &str) -> String {
     let dir = dir.replace('\'', r"'\''");
     // monke_prompt.lua: versions 0.6.4 to 0.6.24 put it there.
-    format!("cd '{dir}' && rm -f monke_prompt.lua && cat {UPLOAD}.lua > monke_heartbeat.lua && [ $(wc -c < monke_heartbeat.lua) -eq $(wc -c < {UPLOAD}.lua) ] && echo ok")
+    format!("cd '{dir}' && rm -f monke_prompt.lua && cat '{from}' > monke_heartbeat.lua && [ $(wc -c < monke_heartbeat.lua) -eq $(wc -c < '{from}') ] && echo ok")
 }
 
-/// Drop the heartbeat script into every autoexec folder found: how many have
-/// it now, or why none has.
+/// Copy the heartbeat script into every autoexec folder found: how many have
+/// it now, or why none has. Monke writes it as a file of its own first (the FPS
+/// cap is part of it); as text in a root command it was too long.
 pub fn install_heartbeat_script(cfg: &Config, pad_code: &str) -> Result<usize, String> {
-    let dirs = parse_autoexec(&run_script(cfg, pad_code, FIND_AUTOEXEC)?)?;
-    let run = |script: &str| match run_script(cfg, pad_code, script) {
-        Ok(out) if out.lines().any(|l| l.trim() == "ok") => Ok(()),
-        Ok(out) => Err(truncate(out.trim(), 80)),
-        Err(e) => Err(e),
-    };
-    for script in upload_scripts(&queued_on_teleport("monke_heartbeat", &heartbeat_lua(cfg.client_fps_cap))) {
-        run(&script).map_err(|e| format!("the script could not be sent to the phone: {e}"))?;
+    if cfg.device_mode != DeviceMode::LocalShell {
+        return Err("only Monke on the phone itself can install the script".into());
     }
+    let dirs = parse_autoexec(&run_script(cfg, pad_code, FIND_AUTOEXEC)?)?;
+    let file = Config::data_dir().join("monke_heartbeat.lua");
+    std::fs::write(&file, queued_on_teleport("monke_heartbeat", &heartbeat_lua(cfg.client_fps_cap)))
+        .map_err(|e| format!("Monke could not save the script: {e}"))?;
     let mut failed = String::new();
     let mut installed = 0;
     for dir in &dirs {
-        match run(&place_script(dir)) {
-            Ok(()) => installed += 1,
-            Err(e) => failed = format!("could not write into {dir}: {e}"),
+        match run_script(cfg, pad_code, &place_script(&file.to_string_lossy(), dir)) {
+            Ok(out) if out.lines().any(|l| l.trim() == "ok") => installed += 1,
+            Ok(out) => failed = format!("could not copy the script into {dir}: {}", truncate(out.trim(), 80)),
+            Err(e) => failed = format!("could not copy the script into {dir}: {e}"),
         }
     }
     if installed > 0 { Ok(installed) } else { Err(failed) }
@@ -2132,8 +2107,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("monke-auto-{}", std::process::id()));
         let root = dir.to_string_lossy().replace('\\', "/");
         let run = |script: &str| {
-            assert!(script.len() < super::MAX_COMMAND, "{} characters", script.len());
-            let script = script.replace("/storage/emulated/0", &format!("{root}/st")).replace("/data/local/tmp", &root).replace("/sdcard/", "/nowhere/");
+            let script = script.replace("/storage/emulated/0", &format!("{root}/st")).replace("/sdcard/", "/nowhere/");
             let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
@@ -2148,14 +2122,13 @@ mod tests {
         let dirs = super::parse_autoexec(&run(super::FIND_AUTOEXEC)).unwrap();
         assert_eq!(dirs.len(), 3, "{dirs:?}");
         let text = super::queued_on_teleport("monke_heartbeat", &super::heartbeat_lua(15));
-        for script in super::upload_scripts(&text) {
-            assert_eq!(run(&script).trim(), "ok");
-        }
+        let file = format!("{root}/own.lua");
+        std::fs::write(&file, &text).unwrap();
         for d in &dirs {
-            assert_eq!(run(&super::place_script(d)).trim(), "ok", "{d}");
+            assert_eq!(run(&super::place_script(&file, d)).trim(), "ok", "{d}");
             assert_eq!(std::fs::read_to_string(format!("{d}/monke_heartbeat.lua")).unwrap(), text);
         }
-        assert_eq!(run(&super::place_script("/storage/emulated/0/gone")).trim(), "");
+        assert_eq!(run(&super::place_script(&file, "/storage/emulated/0/gone")).trim(), "");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
