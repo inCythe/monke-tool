@@ -15,10 +15,12 @@ pub enum EventKind {
     Join { session: String, place: String },
     /// `Server RobloxGitHash` or `setStage: (stage:UGCGame)` after a join.
     Ready,
-    /// Any teleport handshake marker (doTeleport, Teleported., ...).
+    /// Any teleport handshake marker (doTeleport, ...).
     Teleport,
-    /// Old or new connection cleanup (Client:Disconnect, MegaReplicator).
-    Teardown,
+    /// `Teleported.`: the old server is left for good.
+    Teleported,
+    /// A connection goes away: this one, or the old server's after a teleport.
+    Teardown(Teardown),
     /// Explicit connection failure or a counted disconnect code.
     Disconnect { code: Option<u32>, text: String },
     /// Permanently banned from the experience.
@@ -27,6 +29,20 @@ pub enum EventKind {
     Background,
     /// Teleport could not start or could not complete.
     TeleportFail,
+}
+
+/// Seen in every log of 2026-12: leaving a server logs `Client:Disconnect` and
+/// `Time to disconnect replication data`. Seconds later, for a teleport after the
+/// new server's join line, its remains log `Client:Disconnect` again and
+/// `Destroying MegaReplicator`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Teardown {
+    /// `Time to disconnect replication data`: the connection in use ended.
+    Live,
+    /// `Client:Disconnect`: either of the two.
+    Client,
+    /// `Destroying MegaReplicator`: the remains are gone.
+    Gone,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -43,28 +59,34 @@ pub struct LogEvent {
 pub enum CodeClass {
     /// Clean client-side disconnect (`reason: 0`).
     Clean,
-    /// Roblox kick/disconnect code (2xx: 267 kicked, 277, ...).
+    /// Roblox closed the game (267 kicked, 277 connection lost, ...).
     Kick,
+    /// The client left by itself, as in every teleport (285).
+    Left,
     /// HTTP 4xx noise (asset/API failures).
     Transport,
     /// HTTP 500-509 server noise (one failed request).
     Server,
-    /// Join failure (510-599, e.g. 529).
+    /// Join failure (e.g. 529).
     JoinError,
     /// Anything else: not a disconnect signal.
     Other,
 }
 
+/// Numbers from Roblox's own list, `Enum.ConnectionError`. 769-775 (a teleport
+/// that did not work) are `Other`: the player stays in the server they are in.
 pub fn classify_code(code: u32) -> CodeClass {
     if code == 0 {
         CodeClass::Clean
-    } else if code / 100 == 2 {
+    } else if matches!(code, 276 | 285 | 301) {
+        CodeClass::Left
+    } else if (256..=314).contains(&code) {
         CodeClass::Kick
     } else if (400..500).contains(&code) {
         CodeClass::Transport
-    } else if (500..510).contains(&code) {
+    } else if (500..512).contains(&code) {
         CodeClass::Server
-    } else if (510..600).contains(&code) {
+    } else if (512..=611).contains(&code) {
         CodeClass::JoinError
     } else {
         CodeClass::Other
@@ -104,6 +126,12 @@ pub struct SessionView {
     pub last_epoch: f64,
     /// Set by the resume pass, not read from the log; cleared by the next poll.
     pub adopted: bool,
+    /// The old server's remains are not gone yet after a teleport.
+    pub cleanup_due: bool,
+    /// The old connection was closed for the running teleport.
+    pub left_old: bool,
+    /// Ready marker of the game a running teleport started from.
+    pub came_from: Option<(f64, Option<f64>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -116,6 +144,9 @@ pub struct Disconnect {
 /// A teardown marker within this many elapsed seconds of the new server's
 /// ready marker is the old connection cleaning up after a slow teleport.
 const STALE_TEARDOWN_SECS: f64 = 10.0;
+/// How long after the ready marker the old server's remains may still turn up.
+/// 7 to 14 s after leaving it on a phone with two clients.
+const CLEANUP_SECS: f64 = 180.0;
 /// A join that reaches UGCGame without a join line and stays quiet this long
 /// is a failed join (529 / expired session) rather than a slow load.
 const STUCK_JOIN_QUIET_SECS: f64 = 20.0;
@@ -186,15 +217,12 @@ pub fn parse_line(epoch: f64, payload: &str) -> Option<LogEvent> {
     let low = lower(text);
 
     let code_keys: [&str; 2] = ["disconnect with reason", "error code"];
-    let explicit = [
-        "lost connection",
-        "connection lost",
-        "disconnected from",
-        "kicked",
-        "disconnection notification",
-    ];
-    let has_explicit = explicit.iter().any(|p| low.contains(p));
-    let has_code = code_keys.iter().any(|k| low.contains(k));
+    // Other parts of Roblox lose connections and mention kicks too.
+    let network = rest.contains("Log::Network]") || low.contains("server") || low.contains("from game");
+    let has_explicit = low.contains("disconnection notification")
+        || network && ["lost connection", "connection lost", "disconnected from"].iter().any(|p| low.contains(p))
+        || ["you were kicked", "you have been kicked", "you've been kicked"].iter().any(|p| low.contains(p));
+    let has_code = code_keys.iter().any(|k| low.contains(k)) && !low.contains("http");
 
     let kind = if low.contains("banned") && (has_explicit || has_code) {
         EventKind::Ban
@@ -209,9 +237,10 @@ pub fn parse_line(epoch: f64, payload: &str) -> Option<LogEvent> {
         EventKind::Stage(stage)
     } else if low.contains("server robloxgithash") {
         EventKind::Ready
+    } else if low.contains("teleported.") {
+        EventKind::Teleported
     } else if low.contains("doteleport")
         || low.contains("finishteleportwithjoinscriptpayload")
-        || low.contains("teleported.")
         || low.contains("teleporting to")
         || low.contains("teleportplaceid")
     {
@@ -221,11 +250,12 @@ pub fn parse_line(epoch: f64, payload: &str) -> Option<LogEvent> {
         || low.contains("teleport init failed")
     {
         EventKind::TeleportFail
-    } else if low.contains("client:disconnect")
-        || low.contains("destroying megareplicator")
-        || low.contains("time to disconnect replication data")
-    {
-        EventKind::Teardown
+    } else if low.contains("time to disconnect replication data") {
+        EventKind::Teardown(Teardown::Live)
+    } else if low.contains("destroying megareplicator") {
+        EventKind::Teardown(Teardown::Gone)
+    } else if low.contains("client:disconnect") || rest.contains("Log::RbxTransport") && low.contains("disconnected from") {
+        EventKind::Teardown(Teardown::Client)
     } else if low.contains("detected application backgrounding")
         || low.contains("nativeappbridgev2leavegame")
         || low.contains("endgameinbackground")
@@ -233,10 +263,10 @@ pub fn parse_line(epoch: f64, payload: &str) -> Option<LogEvent> {
         EventKind::Background
     } else if has_explicit || has_code {
         let code = number_after(text, &code_keys);
-        let counted = has_explicit
-            || code
-                .map(|c| matches!(classify_code(c), CodeClass::Kick | CodeClass::JoinError))
-                .unwrap_or(false);
+        let counted = match code.filter(|_| has_code) {
+            Some(c) => matches!(classify_code(c), CodeClass::Kick | CodeClass::JoinError),
+            None => has_explicit,
+        };
         if !counted {
             return None;
         }
@@ -264,6 +294,11 @@ fn is_stuck_join(view: &SessionView, now_epoch: f64) -> bool {
     let quiet = now_epoch - view.last_epoch;
     let last_elapsed = view.join_elapsed.unwrap_or(ugc);
     quiet >= STUCK_JOIN_QUIET_SECS || last_elapsed - ugc >= STUCK_JOIN_PAST_UGC_SECS
+}
+
+/// Whether a closing connection can be the server left by the last teleport.
+fn old_remains(view: &SessionView, ev: &LogEvent) -> bool {
+    view.cleanup_due && view.ready_elapsed.is_some_and(|ready| ev.elapsed - ready <= CLEANUP_SECS)
 }
 
 /// Walk events in log order and resolve the client's state.
@@ -304,6 +339,7 @@ pub fn fold_from(
         };
         match &ev.kind {
             EventKind::Join { session, place } => {
+                view.cleanup_due = view.teleporting;
                 view.session = session.clone();
                 view.place = place.clone();
                 view.join_epoch = ev.epoch;
@@ -364,7 +400,14 @@ pub fn fold_from(
                     view.state = LogState::Disconnected;
                 }
             }
-            EventKind::Teleport => {
+            EventKind::Teleport | EventKind::Teleported => {
+                if !view.teleporting {
+                    view.left_old = false;
+                    view.came_from = (view.state == LogState::InGame).then_some((view.ready_epoch, view.ready_elapsed));
+                }
+                if ev.kind == EventKind::Teleported {
+                    view.left_old = true;
+                }
                 view.teleporting = true;
                 view.join_pending = false;
                 view.join_elapsed = None;
@@ -374,14 +417,27 @@ pub fn fold_from(
                 view.state = LogState::Teleporting;
             }
             EventKind::TeleportFail => {
+                let before = view.came_from.take().filter(|_| view.teleporting && !view.left_old && !view.join_pending);
+                let playing = !view.teleporting && view.state == LogState::InGame;
                 view.teleporting = false;
                 view.join_pending = false;
                 view.state = if view.bg_leave {
                     LogState::Backgrounded
+                } else if let Some((epoch, elapsed)) = before {
+                    // It never left the server it was in.
+                    view.ready_epoch = epoch;
+                    view.ready_elapsed = elapsed;
+                    LogState::InGame
+                } else if playing {
+                    LogState::InGame
                 } else {
                     LogState::Disconnected
                 };
             }
+            // The old server's connection ends in every teleport. A new one that
+            // really fails has a code, or runs into the teleport's time limit.
+            EventKind::Disconnect { code, .. } if view.teleporting && (!view.join_pending || code.is_none()) => {}
+            EventKind::Disconnect { code: None, .. } if view.state == LogState::InGame && old_remains(&view, ev) => {}
             EventKind::Disconnect { code, .. } => {
                 view.teleporting = false;
                 view.join_pending = false;
@@ -405,12 +461,19 @@ pub fn fold_from(
             EventKind::Background => {
                 view.bg_leave = true;
             }
-            EventKind::Teardown => {
+            EventKind::Teardown(part) => {
+                let remains = *part != Teardown::Live && old_remains(&view, ev);
+                if view.teleporting && !view.join_pending {
+                    view.left_old = true;
+                }
+                if *part == Teardown::Gone {
+                    view.cleanup_due = false;
+                }
                 let stale = view
                     .ready_elapsed
                     .map(|ready| ev.elapsed - ready <= STALE_TEARDOWN_SECS)
                     .unwrap_or(false);
-                if stale && !view.teleporting {
+                if (stale || remains) && !view.teleporting {
                     // Old connection finished cleaning up after a slow teleport.
                 } else if view.teleporting || view.join_pending {
                     view.state = LogState::Teleporting;
@@ -610,6 +673,118 @@ mod tests {
         assert_eq!(v.state, LogState::InGame);
     }
 
+    /// Prints each change of state in real logs: `MONKE_LOGS=<folder> cargo test
+    /// real_logs -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_logs() {
+        for f in std::fs::read_dir(std::env::var("MONKE_LOGS").unwrap()).unwrap().flatten() {
+            let text = String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()).into_owned();
+            println!("== {} lines", text.lines().count());
+            let mut view = SessionView::default();
+            for l in text.lines() {
+                let Some(e) = parse_line(1.0, l) else { continue };
+                let epoch = e.elapsed;
+                let was = view.state;
+                let what = format!("{:?}", e.kind);
+                view = fold_from(view, &[LogEvent { epoch, ..e }], epoch);
+                if view.state != was {
+                    println!("{epoch:>10.1} {:?}  <- {}", view.state, what.split_whitespace().next().unwrap_or(""));
+                }
+            }
+        }
+    }
+
+    /// A teleport as in the logs of 2026-12-21, on a phone so slow that the old
+    /// server's remains go `late` seconds after the new one is ready.
+    fn arrived(late: f64) -> Vec<LogEvent> {
+        [
+            (1.0, "Output", "! Joining game 'a' place 1 at 1.1.1.1"),
+            (2.0, "Output", "Server RobloxGitHash: x"),
+            (100.0, "UgcExperienceController", "UgcExperienceController: doTeleport: url x"),
+            (100.7, "NetworkClient", "Client:Disconnect"),
+            (100.8, "Network", "Sending disconnect with reason: 285"),
+            (100.9, "Network", "Time to disconnect replication data: 6.9"),
+            (101.0, "Network", "Lost connection with reason : Disconnected"),
+            (104.0, "SessionTransitionFSM", "Teleported."),
+            (104.1, "Output", "! Joining game 'b' place 2 at 1.1.1.1"),
+            (117.0, "Output", "Server RobloxGitHash: x"),
+            (117.0 + late, "NetworkClient", "Client:Disconnect"),
+            (117.5 + late, "MegaReplicatorLogDisconnectCleanUpLog", "Destroying MegaReplicator."),
+        ]
+        .iter()
+        .filter_map(|(at, tag, msg)| parse_line(*at, &line(*at, tag, msg)))
+        .collect()
+    }
+
+    #[test]
+    fn old_servers_remains_are_not_a_disconnect_however_late() {
+        for late in [1.0, 25.0, 90.0] {
+            let all = arrived(late);
+            for n in 3..=all.len() {
+                let state = fold(&all[..n], 999.0).state;
+                assert!(matches!(state, LogState::Teleporting | LogState::InGame), "{late} s, line {n}: {state:?}");
+            }
+            assert_eq!(fold(&all, 999.0).state, LogState::InGame);
+        }
+    }
+
+    #[test]
+    fn real_ends_still_count_after_a_teleport() {
+        for (tag, msg) in [
+            ("NetworkClient", "Client:Disconnect"),
+            ("Network", "Time to disconnect replication data: 5.0"),
+            ("Network", "Sending disconnect with reason: 277"),
+            ("Network", "Lost connection with reason : Lost connection to the game server"),
+            ("Output", "You were kicked from this experience: AFK (Error Code: 267)"),
+            ("SingleSurfaceApp", "setStage: (stage:LuaApp)"),
+        ] {
+            let mut all = arrived(25.0);
+            all.push(ev(300.0, &line(300.0, tag, msg)));
+            assert_eq!(fold(&all, 301.0).state, LogState::Disconnected, "{msg}");
+        }
+        // With the remains still due, whatever proves that the new connection ended.
+        for msg in ["Time to disconnect replication data: 5.0", "Sending disconnect with reason: 277"] {
+            let mut all = arrived(25.0);
+            all.truncate(all.len() - 2);
+            all.push(ev(140.0, &line(140.0, "Network", msg)));
+            assert_eq!(fold(&all, 141.0).state, LogState::Disconnected, "{msg}");
+        }
+    }
+
+    #[test]
+    fn a_kick_by_the_new_server_ends_the_teleport() {
+        let mut all = arrived(1.0);
+        all.truncate(all.len() - 3);
+        all.push(ev(110.0, &line(110.0, "Network", "Sending disconnect with reason: 267")));
+        assert_eq!(fold(&all, 111.0).state, LogState::Disconnected);
+    }
+
+    #[test]
+    fn a_teleport_that_never_starts_leaves_the_player_in_game() {
+        let mut all = arrived(1.0);
+        all.truncate(3);
+        all.push(ev(101.0, &line(101.0, "Output", "raiseTeleportInitFailedEvent: Teleport failed because GameFull (x)")));
+        let v = fold(&all, 102.0);
+        assert_eq!((v.state, v.ready_epoch), (LogState::InGame, 2.0));
+        // Two lines for one failure.
+        all.push(ev(101.5, &line(101.5, "Output", "Teleport Failed (Error Code: 773)")));
+        assert_eq!(fold(&all, 102.0).state, LogState::InGame);
+    }
+
+    #[test]
+    fn other_parts_of_roblox_are_not_the_game_connection() {
+        for (tag, msg) in [
+            ("Voice", "WS connection lost mid-upload"),
+            ("Output", "SomeFriend was kicked"),
+            ("Output", "HTTP request failed, Error Code: 267"),
+            ("Output", "Error Code: 200"),
+            ("Network", "Sending disconnect with reason: 285"),
+        ] {
+            assert!(parse_line(1.0, &line(1.0, tag, msg)).is_none(), "{msg}");
+        }
+    }
+
     #[test]
     fn late_teardown_counts_as_disconnect() {
         let events = vec![
@@ -628,10 +803,16 @@ mod tests {
     }
 
     #[test]
-    fn code_classes_match_looni_rules() {
+    fn code_classes_follow_roblox_list() {
         assert_eq!(classify_code(0), CodeClass::Clean);
         assert_eq!(classify_code(267), CodeClass::Kick);
         assert_eq!(classify_code(277), CodeClass::Kick);
+        for kick in [264, 266, 273, 278, 279, 288, 304, 306] {
+            assert_eq!(classify_code(kick), CodeClass::Kick, "{kick}");
+        }
+        for stays in [200, 276, 285, 304 + 100, 772, 773, 775] {
+            assert!(!matches!(classify_code(stays), CodeClass::Kick | CodeClass::JoinError), "{stays}");
+        }
         assert_eq!(classify_code(404), CodeClass::Transport);
         assert_eq!(classify_code(503), CodeClass::Server);
         assert_eq!(classify_code(529), CodeClass::JoinError);

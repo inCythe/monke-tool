@@ -1240,9 +1240,19 @@ local function beat()
         pcall(function() place = game.PlaceId or 0 end)
         pcall(function() job = tostring(game.JobId or "") end)
         counter = counter + 1
+        -- 1 while the game is connected and no error window is up; left out when
+        -- the executor can't look.
+        local up = ""
+        pcall(function()
+          local on = game:GetService("NetworkClient"):FindFirstChildOfClass("ClientReplicator") ~= nil
+          for _, window in ipairs(game:GetService("CoreGui").RobloxPromptGui.promptOverlay:GetChildren()) do
+            if window.Name == "ErrorPrompt" and window.Visible then on = false end
+          end
+          up = on and ',"up":1' or ',"up":0'
+        end)
         local data = string.format(
-          '{"t":%d,"counter":%d,"place":%d,"user":"%s","job":"%s"%s}',
-          os.time(), counter, place, user, job,
+          '{"t":%d,"counter":%d,"place":%d,"user":"%s","job":"%s"%s%s}',
+          os.time(), counter, place, user, job, up,
           fps and string.format(',"fps":%d,"capped":%d', fps, capped and 1 or 0) or ""
         )
         if writefile then writefile("monke_exec_" .. user .. ".json", data) end
@@ -1424,6 +1434,8 @@ pub struct Heartbeat {
     pub token: String,
     /// Measured FPS while a cap is set, and whether the cap holds.
     pub fps: Option<(u32, bool)>,
+    /// The game's own word on being connected; only used to overrule the log.
+    pub up: Option<bool>,
 }
 
 /// Delete the old heartbeat file(s) before arming a new executor check.
@@ -1488,6 +1500,7 @@ fn parse_heartbeats(out: &str) -> (std::collections::HashMap<String, Heartbeat>,
             .max(mtime.parse().unwrap_or(0));
         let number = |key: &str| after(key).and_then(|r| r[..r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len())].parse::<u32>().ok());
         let fps = number("\"fps\":").map(|n| (n, number("\"capped\":") != Some(0)));
+        let up = number("\"up\":").map(|n| n == 1);
         let token = after("\"token\":").and_then(|r| r.split('"').nth(1)).unwrap_or("").to_string();
         // The path goes into a root shell script again.
         if !path.contains('\'') {
@@ -1497,6 +1510,7 @@ fn parse_heartbeats(out: &str) -> (std::collections::HashMap<String, Heartbeat>,
         if t >= beat.t || beat.token.is_empty() {
             if t >= beat.t {
                 beat.fps = fps;
+                beat.up = up;
             }
             beat.t = t.max(beat.t);
             if !token.is_empty() {
@@ -2112,8 +2126,8 @@ mod tests {
         };
         for (folder, user, text) in [
             ("Arceus X/Workspace", "PlayerOne", r#"{"t":99999999990,"counter":3,"place":1,"user":"PlayerOne","job":""}"#),
-            ("Other/Workspace", "PlayerOne", r#"{"t":5,"user":"PlayerOne","fps":60,"capped":0}"#),
-            ("Arceus X/Workspace", "Player_Two", "{\"t\":99999999991,\n\"token\":\"abc\",\"fps\":15,\"capped\":1}\n"),
+            ("Other/Workspace", "PlayerOne", r#"{"t":5,"user":"PlayerOne","up":0,"fps":60,"capped":0}"#),
+            ("Arceus X/Workspace", "Player_Two", "{\"t\":99999999991,\n\"token\":\"abc\",\"up\":1,\"fps\":15,\"capped\":1}\n"),
             ("Arceus X/Workspace", "Empty", ""),
         ] {
             std::fs::create_dir_all(dir.join(folder)).unwrap();
@@ -2124,6 +2138,7 @@ mod tests {
         assert_eq!(map["PlayerOne"].t, 99999999990, "the newer of two files");
         assert_eq!((map["Player_Two"].t, map["Player_Two"].token.as_str()), (99999999991, "abc"));
         assert_eq!((map["PlayerOne"].fps, map["Player_Two"].fps), (None, Some((15, true))));
+        assert_eq!((map["PlayerOne"].up, map["Player_Two"].up), (None, Some(true)));
         assert!(map["Empty"].t > 0, "the file's own time");
         let one: super::BeatFiles = files.into_iter().filter(|(u, _)| u == "PlayerOne").collect();
         let script = super::heartbeat_script(&one, false);

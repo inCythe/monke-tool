@@ -24,6 +24,8 @@ const TELEMETRY_EVERY: Duration = Duration::from_secs(30);
 /// A running executor rewrites its heartbeat every 0.5s. If it goes silent
 /// longer than this while the client is in game, mark it Not Loaded.
 const EXEC_STALE_SECS: i64 = 12;
+/// The heartbeat comes every 0.5 s and is read once per round.
+const UP_FRESH_SECS: i64 = 5;
 
 /// Set while manual Logout / Logout all is stopping clients and launching the
 /// login page. Engine actions and spawned restart threads must stay out of the
@@ -780,6 +782,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
     let mut low_mem: std::collections::HashMap<i64, u32> =
         std::collections::HashMap::new();
     let mut last_health = Instant::now() - Duration::from_secs(60);
+    let mut overruled_told: std::collections::HashSet<i64> = std::collections::HashSet::new();
     // Whether each account's FPS cap held when it was last told.
     let mut cap_told: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let log_events = crate::device::spawn_logcat_events(&cfg, stop.clone());
@@ -1116,6 +1119,17 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                         }
                         s => s,
                     };
+                    // The log can be misread; the game itself knows better.
+                    let overruled = st == crate::device::ClientState::Disconnected
+                        && still_connected(beats.get(&username), now_secs);
+                    if overruled {
+                        if overruled_told.insert(id) {
+                            log(&shared, Level::Info, format!("{username}: Roblox's log looks like a disconnect, but the game is still connected"));
+                        }
+                    } else {
+                        overruled_told.remove(&id);
+                    }
+                    let st = if overruled { crate::device::ClientState::InGame } else { st };
                     let in_game_probe = st == crate::device::ClientState::InGame;
 
                     // Executor state only belongs to a loaded game session:
@@ -1986,6 +2000,12 @@ pub fn status_snapshot(
     )
 }
 
+/// Whether a fresh heartbeat says that the game is connected. A client without a
+/// loaded executor has none, and then only the log counts.
+fn still_connected(beat: Option<&crate::device::Heartbeat>, now: i64) -> bool {
+    beat.is_some_and(|b| b.up == Some(true) && now - b.t <= UP_FRESH_SECS)
+}
+
 /// "Alerts" is the switch for all of them; rejoins and bans have their own too.
 fn wants_events(cfg: &Config) -> bool {
     cfg.webhook_events && !cfg.webhook_url.trim().is_empty()
@@ -2734,6 +2754,16 @@ pub fn rejoin_now(cfg: Config, shared: SharedRef, idx: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_fresh_word_from_the_game_overrules_the_log() {
+        let beat = |t, up| crate::device::Heartbeat { t, up, ..Default::default() };
+        assert!(super::still_connected(Some(&beat(100, Some(true))), 102));
+        assert!(!super::still_connected(Some(&beat(100, Some(true))), 110), "silent");
+        assert!(!super::still_connected(Some(&beat(100, Some(false))), 102), "error window");
+        assert!(!super::still_connected(Some(&beat(100, None)), 102), "older script");
+        assert!(!super::still_connected(None, 102));
+    }
+
     #[test]
     fn alerts_switch_turns_events_off() {
         let mut cfg = Config { webhook_url: "https://example.com/hook".into(), ..Config::default() };
