@@ -1319,10 +1319,37 @@ fn b64(input: &str) -> String {
     out
 }
 
+/// Each client's own folders, where an executor built into it may keep its files.
+fn client_dirs(cfg: &Config) -> String {
+    let mut packages: Vec<&str> = cfg
+        .accounts
+        .iter()
+        .map(|a| a.package_or_default())
+        .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_'))
+        .collect();
+    packages.sort();
+    packages.dedup();
+    packages.iter().map(|p| format!(" /data/data/{p} /storage/emulated/0/Android/data/{p}")).collect()
+}
+
+/// `find` in the folders of [`client_dirs`]; Roblox keeps thousands of files in
+/// the ones it skips.
+fn find_in_clients(clients: &str, what: &str) -> String {
+    if clients.is_empty() {
+        return "true".into();
+    }
+    format!(r"find{clients} -maxdepth 6 \( -name cache -o -name app_webview \) -prune -o {what} -print 2>/dev/null")
+}
+
 /// Lists the autoexec folders of any executor (the name differs between Arceus,
 /// Delta, Hydrogen, ...), then how many entries root sees in the storage.
 /// `/sdcard/` with the slash, because `find` does not follow the link itself.
-const FIND_AUTOEXEC: &str = r#"for b in /storage/emulated/0 /sdcard/; do F=$(find "$b" -maxdepth 3 -type d 2>/dev/null | grep -iE "/(autoexec|autoexecute|auto_exec|auto-exec)$"); [ -n "$F" ] && break; done; [ -n "$F" ] && echo "$F" | while read -r f; do echo "DIR $f"; done; echo "SEEN $(ls /storage/emulated/0 2>/dev/null | wc -l)""#;
+fn find_autoexec(clients: &str) -> String {
+    format!(
+        r#"n() {{ grep -iE "/(autoexec|autoexecute|auto_exec|auto-exec)$"; }}; for b in /storage/emulated/0 /sdcard/; do F=$(find "$b" -maxdepth 3 -type d 2>/dev/null | n); [ -n "$F" ] && break; done; {{ echo "$F"; {} | n; }} | while read -r f; do [ -n "$f" ] && echo "DIR $f"; done; echo "SEEN $(ls /storage/emulated/0 2>/dev/null | wc -l)""#,
+        find_in_clients(clients, "-type d")
+    )
+}
 
 /// The autoexec folders, or why there are none.
 fn parse_autoexec(out: &str) -> Result<Vec<String>, String> {
@@ -1333,15 +1360,22 @@ fn parse_autoexec(out: &str) -> Result<Vec<String>, String> {
     match out.lines().find_map(|l| l.trim().strip_prefix("SEEN ")).map(str::trim) {
         None => Err("the phone did not answer the folder search".into()),
         Some("0") => Err("root cannot see the phone's storage".into()),
-        Some(n) => Err(format!("no autoexec folder among {n} folders in the storage")),
+        Some(n) => Err(format!("no autoexec folder in the storage ({n} folders) or in the clients' own folders")),
     }
 }
 
 /// Copies the file `from` into one autoexec folder and compares the sizes.
 fn place_script(from: &str, dir: &str) -> String {
+    // A client can only read files in its own folder that are its own, with the
+    // same SELinux label.
+    let own = if dir.starts_with("/data/") {
+        r#" && chown "$(stat -c %u:%g .)" monke_heartbeat.lua && { chcon "$(ls -Zd . | tr ' ' '\n' | grep -m1 :)" monke_heartbeat.lua 2>/dev/null; true; }"#
+    } else {
+        ""
+    };
     let dir = dir.replace('\'', r"'\''");
     // monke_prompt.lua: versions 0.6.4 to 0.6.24 put it there.
-    format!("cd '{dir}' && rm -f monke_prompt.lua && cat '{from}' > monke_heartbeat.lua && [ $(wc -c < monke_heartbeat.lua) -eq $(wc -c < '{from}') ] && echo ok")
+    format!("cd '{dir}' && rm -f monke_prompt.lua && cat '{from}' > monke_heartbeat.lua && [ $(wc -c < monke_heartbeat.lua) -eq $(wc -c < '{from}') ]{own} && echo ok")
 }
 
 /// Copy the heartbeat script into every autoexec folder found: how many have
@@ -1351,7 +1385,7 @@ pub fn install_heartbeat_script(cfg: &Config, pad_code: &str) -> Result<usize, S
     if cfg.device_mode != DeviceMode::LocalShell {
         return Err("only Monke on the phone itself can install the script".into());
     }
-    let dirs = parse_autoexec(&run_script(cfg, pad_code, FIND_AUTOEXEC)?)?;
+    let dirs = parse_autoexec(&run_script(cfg, pad_code, &find_autoexec(&client_dirs(cfg)))?)?;
     let file = Config::data_dir().join("monke_heartbeat.lua");
     std::fs::write(&file, queued_on_teleport("monke_heartbeat", &heartbeat_lua(cfg.client_fps_cap)))
         .map_err(|e| format!("Monke could not save the script: {e}"))?;
@@ -1433,13 +1467,15 @@ pub fn clear_heartbeats(cfg: &Config, pad_code: &str, users: &[String]) {
         return;
     }
     let mut script = String::new();
+    let clients = client_dirs(cfg);
     for u in users {
         let u = u.trim().replace(['\'', '/', ' '], "");
         if u.is_empty() {
             continue;
         }
         script.push_str(&format!(
-            "find /storage/emulated/0 -maxdepth 5 -type f -name 'monke_exec_{u}.json' 2>/dev/null | while read f; do rm -f \"$f\" 2>/dev/null; done; "
+            "{{ find /storage/emulated/0 -maxdepth 5 -type f -name 'monke_exec_{u}.json' 2>/dev/null; {}; }} | while read -r f; do rm -f \"$f\" 2>/dev/null; done; ",
+            find_in_clients(&clients, &format!("-type f -name 'monke_exec_{u}.json'"))
         ));
     }
     if !script.is_empty() {
@@ -1458,11 +1494,15 @@ const BEAT_OLD_SECS: i64 = 15;
 /// (account, file); two executors can each have a file for the same account.
 type BeatFiles = Vec<(String, String)>;
 
-fn heartbeat_script(files: &BeatFiles, search: bool) -> String {
+/// Reads the known `files`, or searches with `clients` from [`client_dirs`].
+fn heartbeat_script(files: &BeatFiles, search: Option<&str>) -> String {
     let mut s = String::from(r#"b() { M=$(stat -c %Y "$1" 2>/dev/null); [ -n "$M" ] && echo "HB $M $1" && head -c 400 "$1" 2>/dev/null | tr -d '\n' && echo; }; "#);
-    if search {
+    if let Some(clients) = search {
         // Also finds the files that are known already.
-        s += r#"find /storage/emulated/0 -maxdepth 5 -type f -name 'monke_exec_*.json' 2>/dev/null | while read -r f; do b "$f"; done; "#;
+        s += &format!(
+            r#"{{ find /storage/emulated/0 -maxdepth 5 -type f -name 'monke_exec_*.json' 2>/dev/null; {}; }} | while read -r f; do b "$f"; done; "#,
+            find_in_clients(clients, "-type f -name 'monke_exec_*.json'")
+        );
     } else {
         for (_, f) in files {
             s += &format!("b '{f}'; ");
@@ -1520,15 +1560,15 @@ pub fn read_heartbeats(
     }
     let mut known = BEAT_FILES.lock().unwrap_or_else(|e| e.into_inner());
     let watched: BeatFiles = known.0.iter().filter(|(u, _)| users.contains(u)).cloned().collect();
-    let run = |files: &BeatFiles, search| parse_heartbeats(&run_script(cfg, pad_code, &heartbeat_script(files, search)).unwrap_or_default());
-    let (map, _) = if watched.is_empty() { Default::default() } else { run(&watched, false) };
+    let run = |files: &BeatFiles, search: Option<&str>| parse_heartbeats(&run_script(cfg, pad_code, &heartbeat_script(files, search)).unwrap_or_default());
+    let (map, _) = if watched.is_empty() { Default::default() } else { run(&watched, None) };
     // An account without a fresh beat may have its file somewhere else by now.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let silent = users.iter().any(|u| map.get(u).is_none_or(|b| now - b.t > BEAT_OLD_SECS));
     if !silent || known.1.is_some_and(|at| at.elapsed() < BEAT_SEARCH_EVERY) {
         return map;
     }
-    let (all, files) = run(&Vec::new(), true);
+    let (all, files) = run(&Vec::new(), Some(&client_dirs(cfg)));
     *known = (files, Some(Instant::now()));
     all
 }
@@ -2107,20 +2147,32 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("monke-auto-{}", std::process::id()));
         let root = dir.to_string_lossy().replace('\\', "/");
         let run = |script: &str| {
-            let script = script.replace("/storage/emulated/0", &format!("{root}/st")).replace("/sdcard/", "/nowhere/");
+            let script = script.replace("/storage/emulated/0", &format!("{root}/st")).replace("/sdcard/", "/nowhere/").replace("/data/data", &format!("{root}/data"));
             let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
+        let account = |p: &str| crate::model::Account { package: p.into(), ..Default::default() };
+        let cfg = crate::model::Config { accounts: vec![account("free.nokaA"), account("free.nokaA"), account("x; reboot")], ..Default::default() };
+        let clients = super::client_dirs(&cfg);
+        assert_eq!(clients, " /data/data/free.nokaA /storage/emulated/0/Android/data/free.nokaA");
+        let find = super::find_autoexec(&clients);
         assert!(super::parse_autoexec("").unwrap_err().contains("did not answer"));
         std::fs::create_dir_all(dir.join("st")).unwrap();
-        assert!(super::parse_autoexec(&run(super::FIND_AUTOEXEC)).unwrap_err().contains("cannot see"));
+        assert!(super::parse_autoexec(&run(&find)).unwrap_err().contains("cannot see"));
         std::fs::create_dir_all(dir.join("st/Download")).unwrap();
-        assert!(super::parse_autoexec(&run(super::FIND_AUTOEXEC)).unwrap_err().contains("among 1 "));
+        assert!(super::parse_autoexec(&run(&find)).unwrap_err().contains("(1 folders)"));
         for d in ["Arceus X/Autoexec", "Delta/autoexecute", "It's/auto-exec"] {
             std::fs::create_dir_all(dir.join("st").join(d)).unwrap();
         }
-        let dirs = super::parse_autoexec(&run(super::FIND_AUTOEXEC)).unwrap();
+        let dirs = super::parse_autoexec(&run(&find)).unwrap();
         assert_eq!(dirs.len(), 3, "{dirs:?}");
+        for d in ["data/free.nokaA/files/x/Autoexec", "data/free.nokaA/cache/autoexec", "data/other.app/autoexec", "st/Android/data/free.nokaA/files/autoexec"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let dirs = super::parse_autoexec(&run(&find)).unwrap();
+        assert_eq!(dirs.len(), 5, "{dirs:?}");
+        assert!(super::place_script("/f", "/data/data/free.nokaA/files/autoexec").contains("chown"));
+        assert!(!super::place_script("/f", "/storage/emulated/0/Delta/autoexec").contains("chown"));
         let text = super::queued_on_teleport("monke_heartbeat", &super::heartbeat_lua(15));
         let file = format!("{root}/own.lua");
         std::fs::write(&file, &text).unwrap();
@@ -2147,24 +2199,27 @@ mod tests {
             ("Other/Workspace", "PlayerOne", r#"{"t":5,"user":"PlayerOne","up":0,"fps":60,"capped":0}"#),
             ("Arceus X/Workspace", "Player_Two", "{\"t\":99999999991,\n\"token\":\"abc\",\"up\":1,\"fps\":15,\"capped\":1}\n"),
             ("Arceus X/Workspace", "Empty", ""),
+            ("own/free.nokaA/files/a/Workspace", "Inside", r#"{"t":99999999992}"#),
+            ("own/free.nokaA/cache/a/b/c", "Cached", "{}"),
         ] {
             std::fs::create_dir_all(dir.join(folder)).unwrap();
             std::fs::write(dir.join(folder).join(format!("monke_exec_{user}.json")), text).unwrap();
         }
-        let (map, files) = run(super::heartbeat_script(&Vec::new(), true));
-        assert_eq!((map.len(), files.len()), (3, 4), "{files:?}");
+        let (map, files) = run(super::heartbeat_script(&Vec::new(), Some(" /storage/emulated/0/own/free.nokaA /storage/emulated/0/own/gone")));
+        assert_eq!((map.len(), files.len()), (4, 5), "{files:?}");
+        assert_eq!(map["Inside"].t, 99999999992, "in the client's own folder");
         assert_eq!(map["PlayerOne"].t, 99999999990, "the newer of two files");
         assert_eq!((map["Player_Two"].t, map["Player_Two"].token.as_str()), (99999999991, "abc"));
         assert_eq!((map["PlayerOne"].fps, map["Player_Two"].fps), (None, Some((15, true))));
         assert_eq!((map["PlayerOne"].up, map["Player_Two"].up), (None, Some(true)));
         assert!(map["Empty"].t > 0, "the file's own time");
         let one: super::BeatFiles = files.into_iter().filter(|(u, _)| u == "PlayerOne").collect();
-        let script = super::heartbeat_script(&one, false);
+        let script = super::heartbeat_script(&one, None);
         assert!(!script.contains("find "), "{script}");
         let (map, _) = run(script);
         assert_eq!((map.len(), map["PlayerOne"].t), (1, 99999999990));
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(run(super::heartbeat_script(&one, false)).0.is_empty(), "the file is gone");
+        assert!(run(super::heartbeat_script(&one, None)).0.is_empty(), "the file is gone");
     }
 
     #[test]
