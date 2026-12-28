@@ -1174,6 +1174,11 @@ pub fn cookie_values(
 pub const HEARTBEAT_LUA: &str = r#"-- Monke Tool executor heartbeat: wait for game load + LocalPlayer, then write
 -- immediately and keep updating every 0.5s. Retry startup errors while the
 -- DataModel is still initializing (autoexec can run before the game is ready).
+-- It runs only when the executor starts it: a copy queued for the next server
+-- would report an executor that did not load there.
+local env = getgenv and getgenv() or _G
+if env.monke_heartbeat == game then return end
+env.monke_heartbeat = game
 local cap, fps, capped = MONKE_FPS_CAP, nil, true
 
 -- Measures the FPS the game really runs at and keeps it at `cap`, if there is one. A way that
@@ -1271,26 +1276,6 @@ end
 /// [`HEARTBEAT_LUA`] with the FPS cap from the settings; 0 leaves the FPS alone.
 fn heartbeat_lua(cap: u32) -> String {
     HEARTBEAT_LUA.replace("MONKE_FPS_CAP", &cap.to_string())
-}
-
-/// The file for the autoexec folder: `body` runs now and, through the
-/// executor's `queue_on_teleport`, again after every teleport, also where
-/// autoexec only runs once. The queued copy carries its own source, so it can
-/// queue itself again. Where autoexec runs as well, the second copy in the same
-/// session stops at once; without that there would be one more each teleport.
-fn queued_on_teleport(name: &str, body: &str) -> String {
-    let source = format!(
-        r#"local source = ...
-local env = getgenv and getgenv() or _G
-if env.{name} == game then return end
-env.{name} = game
-local queue = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
-if queue then
-  pcall(queue, "local source = [==[" .. source .. "]=" .. "=] loadstring(source)(source)")
-end
-{body}"#
-    );
-    format!("local source = [==[{source}]==]\nlocal function main(...)\n{source}end\nmain(source)\n")
 }
 
 fn b64(input: &str) -> String {
@@ -1422,7 +1407,7 @@ pub fn install_heartbeat_script(cfg: &Config, pad_code: &str) -> Result<usize, S
     let dirs = parse_autoexec(&run_script(cfg, pad_code, &find_autoexec(&client_dirs(cfg)))?)?;
     *EXECUTORS.lock().unwrap_or_else(|e| e.into_inner()) = homes_of(&dirs);
     let file = Config::data_dir().join("monke_heartbeat.lua");
-    std::fs::write(&file, queued_on_teleport("monke_heartbeat", &heartbeat_lua(cfg.client_fps_cap)))
+    std::fs::write(&file, heartbeat_lua(cfg.client_fps_cap))
         .map_err(|e| format!("Monke could not save the script: {e}"))?;
     let mut failed = String::new();
     let mut installed = 0;
@@ -1490,6 +1475,8 @@ pub struct Heartbeat {
     pub token: String,
     /// Measured FPS, and whether the cap holds (true without one).
     pub fps: Option<(u32, bool)>,
+    /// The server (`game.JobId`) the script runs in.
+    pub job: String,
     /// The game's own word on being connected; only used to overrule the log.
     pub up: Option<bool>,
 }
@@ -1561,6 +1548,7 @@ fn parse_heartbeats(out: &str) -> (std::collections::HashMap<String, Heartbeat>,
         let number = |key: &str| after(key).and_then(|r| r[..r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len())].parse::<u32>().ok());
         let fps = number("\"fps\":").map(|n| (n, number("\"capped\":") != Some(0)));
         let up = number("\"up\":").map(|n| n == 1);
+        let job = after("\"job\":").and_then(|r| r.split('"').nth(1)).unwrap_or("").to_string();
         let token = after("\"token\":").and_then(|r| r.split('"').nth(1)).unwrap_or("").to_string();
         // The path goes into a root shell script again.
         if !path.contains('\'') {
@@ -1571,6 +1559,7 @@ fn parse_heartbeats(out: &str) -> (std::collections::HashMap<String, Heartbeat>,
             if t >= beat.t {
                 beat.fps = fps;
                 beat.up = up;
+                beat.job = job;
             }
             beat.t = t.max(beat.t);
             if !token.is_empty() {
@@ -2304,7 +2293,7 @@ mod tests {
         std::fs::write(dir.join("st/It's/Workspace/monke_exec_A.json"), "{}").unwrap();
         let near = run(&super::find_in(&super::homes_of(&dirs), super::NEAR, "-type f -name 'monke_exec_*.json'"));
         assert!(near.trim().ends_with("It's/Workspace/monke_exec_A.json") && near.lines().count() == 1, "{near}");
-        let text = super::queued_on_teleport("monke_heartbeat", &super::heartbeat_lua(15));
+        let text = super::heartbeat_lua(15);
         let file = format!("{root}/own.lua");
         std::fs::write(&file, &text).unwrap();
         for d in &dirs {
@@ -2326,7 +2315,7 @@ mod tests {
             super::parse_heartbeats(&String::from_utf8_lossy(&out.stdout))
         };
         for (folder, user, text) in [
-            ("Arceus X/Workspace", "PlayerOne", r#"{"t":99999999990,"counter":3,"place":1,"user":"PlayerOne","job":""}"#),
+            ("Arceus X/Workspace", "PlayerOne", r#"{"t":99999999990,"counter":3,"place":1,"user":"PlayerOne","job":"j-1"}"#),
             ("Other/Workspace", "PlayerOne", r#"{"t":5,"user":"PlayerOne","up":0,"fps":60,"capped":0}"#),
             ("Arceus X/Workspace", "Player_Two", "{\"t\":99999999991,\n\"token\":\"abc\",\"up\":1,\"fps\":15,\"capped\":1}\n"),
             ("Arceus X/Workspace", "Empty", ""),
@@ -2346,6 +2335,7 @@ mod tests {
         assert_eq!((map["Player_Two"].t, map["Player_Two"].token.as_str()), (99999999991, "abc"));
         assert_eq!((map["PlayerOne"].fps, map["Player_Two"].fps), (None, Some((15, true))));
         assert_eq!((map["PlayerOne"].up, map["Player_Two"].up), (None, Some(true)));
+        assert_eq!((map["PlayerOne"].job.as_str(), map["Player_Two"].job.as_str()), ("j-1", ""));
         assert!(map["Empty"].t > 0, "the file's own time");
         let one: super::BeatFiles = files.into_iter().filter(|(u, _)| u == "PlayerOne").collect();
         let script = super::heartbeat_script(&one, None);
@@ -2383,14 +2373,10 @@ mod tests {
 
     /// Printed for a run in a real Lua: `cargo test lua_scripts -- --nocapture`.
     #[test]
-    fn lua_scripts_can_be_quoted_and_queue_themselves() {
-        for (name, body) in [("monke_heartbeat", &super::heartbeat_lua(15)), ("monke_heartbeat", &super::heartbeat_lua(0))] {
-            assert!(!body.contains("MONKE_FPS_CAP"));
-            let lua = super::queued_on_teleport(name, body);
-            assert_eq!(lua.matches("[==[").count(), 3, "the quote and both copies of the queue line");
-            assert_eq!(lua.matches("]==]").count(), 1, "nothing inside may end the quote");
-            assert_eq!(lua.matches(body.as_str()).count(), 2);
-            println!("\u{1}{name}\u{2}{lua}\u{3}");
+    fn lua_scripts_have_their_cap_and_are_not_queued() {
+        for lua in [super::heartbeat_lua(15), super::heartbeat_lua(0)] {
+            assert!(!lua.contains("MONKE_FPS_CAP") && !lua.contains("teleport"));
+            println!("\u{1}monke_heartbeat\u{2}{lua}\u{3}");
         }
     }
 

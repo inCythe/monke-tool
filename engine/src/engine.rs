@@ -767,6 +767,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
         std::collections::HashMap::new();
     let mut exec_watch: std::collections::HashMap<i64, ExecWatch> =
         std::collections::HashMap::new();
+    // The server each account's script last ran in, see `from_old_server`.
+    let mut last_job: std::collections::HashMap<i64, (String, String)> = std::collections::HashMap::new();
     let mut last_full_kill = Instant::now();
     let mut probe_views: std::collections::HashMap<
         String,
@@ -1204,8 +1206,13 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     let mut exec_loaded_now = false;
                     if cfg.exec_check {
                         if let Some(w) = exec_watch.get_mut(&id) {
-                            let beat_t = beats.get(&username).map(|b| b.t);
-                            let out = w.apply_beat(beat_t, now_secs, in_game_probe);
+                            let beat = beats
+                                .get(&username)
+                                .filter(|b| !last_job.get(&id).is_some_and(|old| from_old_server(&b.job, &probe.session_id, old)));
+                            let out = w.apply_beat(beat.map(|b| b.t), now_secs, in_game_probe);
+                            if let Some(b) = beat.filter(|b| !b.job.is_empty() && out.loaded_now) {
+                                last_job.insert(id, (b.job.clone(), probe.session_id.clone()));
+                            }
                             exec_loaded_now = out.loaded_now;
                             if out.just_loaded {
                                 log(
@@ -2010,6 +2017,13 @@ pub fn status_snapshot(
     )
 }
 
+/// Whether a heartbeat comes from the server a client has left. Its script runs on
+/// for some seconds after the new join and would pass for a loaded executor.
+/// `old` is the job the script last reported and the log's session at that time.
+fn from_old_server(job: &str, session: &str, old: &(String, String)) -> bool {
+    job == old.0 && session != old.1 && session != job
+}
+
 /// Whether a fresh heartbeat says that the game is connected. A client without a
 /// loaded executor has none, and then only the log counts.
 fn still_connected(beat: Option<&crate::device::Heartbeat>, now: i64) -> bool {
@@ -2764,6 +2778,19 @@ pub fn rejoin_now(cfg: Config, shared: SharedRef, idx: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_old_servers_script_does_not_count_after_a_teleport() {
+        let old = ("job-a".to_string(), "job-a".to_string());
+        assert!(super::from_old_server("job-a", "job-b", &old), "still the old script");
+        assert!(!super::from_old_server("job-b", "job-b", &old), "the new one");
+        assert!(!super::from_old_server("job-a", "job-a", &old), "same server again");
+        // A client adopted in mid-game has no session in its log yet.
+        let adopted = ("job-a".to_string(), String::new());
+        assert!(!super::from_old_server("job-a", "", &adopted));
+        assert!(!super::from_old_server("job-a", "job-a", &adopted));
+        assert!(super::from_old_server("job-a", "job-b", &adopted));
+    }
+
     #[test]
     fn only_a_fresh_word_from_the_game_overrules_the_log() {
         let beat = |t, up| crate::device::Heartbeat { t, up, ..Default::default() };
