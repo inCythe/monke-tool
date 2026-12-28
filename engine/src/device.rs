@@ -1319,65 +1319,77 @@ fn b64(input: &str) -> String {
     out
 }
 
-/// Find autoexec folders of executors on this phone (any executor - the
-/// folder name differs between Arceus, Delta, Hydrogen, ...).
-pub fn detect_autoexec_dirs(cfg: &Config, pad_code: &str) -> Vec<String> {
-    // /sdcard is a symlink and `find` does not follow it, so scan the real
-    // mount; /sdcard is only a fallback for odd devices.
-    let script = r#"find /storage/emulated/0 /sdcard -maxdepth 3 -type d 2>/dev/null | grep -iE "/(autoexec|autoexecute|auto_exec|auto-exec)$""#;
-    let out = run_script(cfg, pad_code, script).unwrap_or_default();
-    let mut dirs: Vec<String> = out
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| {
-            let l = l.trim();
-            !l.is_empty() && (l.starts_with("/storage/emulated/0") || l.starts_with("/sdcard"))
-        })
-        .collect();
-    // Known folders, in case the scan misses a name with a space in it.
-    let known = [
-        "/storage/emulated/0/Arceus X/Autoexec",
-        "/storage/emulated/0/Arceus X/autoexec",
-        "/storage/emulated/0/AutoExec",
-        "/storage/emulated/0/Delta/Autoexec",
-        "/storage/emulated/0/Delta/autoexec",
-        "/storage/emulated/0/Delta Executor/Autoexec",
-        "/storage/emulated/0/Delta X/Autoexec",
-    ];
-    let probe = known
-        .iter()
-        .map(|p| format!("[ -d '{p}' ] && echo '{p}'"))
-        .collect::<Vec<_>>()
-        .join("; ");
-    for l in run_script(cfg, pad_code, &probe).unwrap_or_default().lines() {
-        let l = l.trim();
-        if !l.is_empty() {
-            dirs.push(l.to_string());
-        }
+/// Lists the autoexec folders of any executor (the name differs between Arceus,
+/// Delta, Hydrogen, ...), then how many entries root sees in the storage.
+/// `/sdcard/` with the slash, because `find` does not follow the link itself.
+const FIND_AUTOEXEC: &str = r#"for b in /storage/emulated/0 /sdcard/; do F=$(find "$b" -maxdepth 3 -type d 2>/dev/null | grep -iE "/(autoexec|autoexecute|auto_exec|auto-exec)$"); [ -n "$F" ] && break; done; [ -n "$F" ] && echo "$F" | while read -r f; do echo "DIR $f"; done; echo "SEEN $(ls /storage/emulated/0 2>/dev/null | wc -l)""#;
+
+/// The autoexec folders, or why there are none.
+fn parse_autoexec(out: &str) -> Result<Vec<String>, String> {
+    let dirs: Vec<String> = out.lines().filter_map(|l| l.trim().strip_prefix("DIR ")).map(str::to_string).collect();
+    if !dirs.is_empty() {
+        return Ok(dirs);
     }
-    dirs.sort();
-    dirs.dedup();
-    dirs
+    match out.lines().find_map(|l| l.trim().strip_prefix("SEEN ")).map(str::trim) {
+        None => Err("the phone did not answer the folder search".into()),
+        Some("0") => Err("root cannot see the phone's storage".into()),
+        Some(n) => Err(format!("no autoexec folder among {n} folders in the storage")),
+    }
 }
 
-/// Drop the heartbeat script into every autoexec folder found.
-pub fn install_heartbeat_script(cfg: &Config, pad_code: &str) -> usize {
-    let dirs = detect_autoexec_dirs(cfg, pad_code);
+/// Root commands on cloud phones may be cut or refused above 4096 characters.
+#[cfg(test)]
+const MAX_COMMAND: usize = 4096;
+const UPLOAD_CHUNK: usize = 2400;
+const UPLOAD: &str = "/data/local/tmp/monke_heartbeat";
+
+/// The commands that put `text` on the phone in pieces. Each prints `ok`.
+fn upload_scripts(text: &str) -> Vec<String> {
+    let coded = b64(text);
+    let mut scripts: Vec<String> = coded
+        .as_bytes()
+        .chunks(UPLOAD_CHUNK)
+        .enumerate()
+        .map(|(i, part)| {
+            let to = if i == 0 { ">" } else { ">>" };
+            format!("echo {} {to} {UPLOAD}.b64 && echo ok", String::from_utf8_lossy(part))
+        })
+        .collect();
+    scripts.push(format!(
+        "base64 -d < {UPLOAD}.b64 > {UPLOAD}.lua; rm -f {UPLOAD}.b64; [ $(wc -c < {UPLOAD}.lua) -eq {} ] && echo ok",
+        text.len()
+    ));
+    scripts
+}
+
+/// Copies the uploaded script into one folder and compares the sizes.
+fn place_script(dir: &str) -> String {
+    let dir = dir.replace('\'', r"'\''");
+    // monke_prompt.lua: versions 0.6.4 to 0.6.24 put it there.
+    format!("cd '{dir}' && rm -f monke_prompt.lua && cat {UPLOAD}.lua > monke_heartbeat.lua && [ $(wc -c < monke_heartbeat.lua) -eq $(wc -c < {UPLOAD}.lua) ] && echo ok")
+}
+
+/// Drop the heartbeat script into every autoexec folder found: how many have
+/// it now, or why none has.
+pub fn install_heartbeat_script(cfg: &Config, pad_code: &str) -> Result<usize, String> {
+    let dirs = parse_autoexec(&run_script(cfg, pad_code, FIND_AUTOEXEC)?)?;
+    let run = |script: &str| match run_script(cfg, pad_code, script) {
+        Ok(out) if out.lines().any(|l| l.trim() == "ok") => Ok(()),
+        Ok(out) => Err(truncate(out.trim(), 80)),
+        Err(e) => Err(e),
+    };
+    for script in upload_scripts(&queued_on_teleport("monke_heartbeat", &heartbeat_lua(cfg.client_fps_cap))) {
+        run(&script).map_err(|e| format!("the script could not be sent to the phone: {e}"))?;
+    }
+    let mut failed = String::new();
     let mut installed = 0;
-    for d in &dirs {
-        let script = format!(
-            // monke_prompt.lua: versions 0.6.4 to 0.6.24 put it there.
-            "rm -f \"{d}/monke_prompt.lua\"; echo {} | base64 -d > \"{d}/monke_heartbeat.lua\" 2>/dev/null && echo ok",
-            b64(&queued_on_teleport("monke_heartbeat", &heartbeat_lua(cfg.client_fps_cap))),
-        );
-        if run_script(cfg, pad_code, &script)
-            .map(|o| o.contains("ok"))
-            .unwrap_or(false)
-        {
-            installed += 1;
+    for dir in &dirs {
+        match run(&place_script(dir)) {
+            Ok(()) => installed += 1,
+            Err(e) => failed = format!("could not write into {dir}: {e}"),
         }
     }
-    installed
+    if installed > 0 { Ok(installed) } else { Err(failed) }
 }
 
 /// Find executor workspace folders where `writefile` places output files.
@@ -2112,6 +2124,39 @@ mod tests {
         assert_eq!(f(r#"{"DFIntTaskSchedulerTargetFps":"15"}"#, 0).unwrap(), "{}");
         assert_eq!(f(r#"{"FFlagX":"True","DFIntTaskSchedulerTargetFps":30}"#, 0).unwrap(), r#"{"FFlagX":"True"}"#);
         assert_eq!(f("not json", 15), None);
+    }
+
+    /// Runs the real scripts on a folder that looks like the phone's storage.
+    #[test]
+    fn heartbeat_script_reaches_every_autoexec_folder() {
+        let dir = std::env::temp_dir().join(format!("monke-auto-{}", std::process::id()));
+        let root = dir.to_string_lossy().replace('\\', "/");
+        let run = |script: &str| {
+            assert!(script.len() < super::MAX_COMMAND, "{} characters", script.len());
+            let script = script.replace("/storage/emulated/0", &format!("{root}/st")).replace("/data/local/tmp", &root).replace("/sdcard/", "/nowhere/");
+            let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(super::parse_autoexec("").unwrap_err().contains("did not answer"));
+        std::fs::create_dir_all(dir.join("st")).unwrap();
+        assert!(super::parse_autoexec(&run(super::FIND_AUTOEXEC)).unwrap_err().contains("cannot see"));
+        std::fs::create_dir_all(dir.join("st/Download")).unwrap();
+        assert!(super::parse_autoexec(&run(super::FIND_AUTOEXEC)).unwrap_err().contains("among 1 "));
+        for d in ["Arceus X/Autoexec", "Delta/autoexecute", "It's/auto-exec"] {
+            std::fs::create_dir_all(dir.join("st").join(d)).unwrap();
+        }
+        let dirs = super::parse_autoexec(&run(super::FIND_AUTOEXEC)).unwrap();
+        assert_eq!(dirs.len(), 3, "{dirs:?}");
+        let text = super::queued_on_teleport("monke_heartbeat", &super::heartbeat_lua(15));
+        for script in super::upload_scripts(&text) {
+            assert_eq!(run(&script).trim(), "ok");
+        }
+        for d in &dirs {
+            assert_eq!(run(&super::place_script(d)).trim(), "ok", "{d}");
+            assert_eq!(std::fs::read_to_string(format!("{d}/monke_heartbeat.lua")).unwrap(), text);
+        }
+        assert_eq!(run(&super::place_script("/storage/emulated/0/gone")).trim(), "");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Runs the real scripts on a folder that looks like the phone's storage.

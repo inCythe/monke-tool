@@ -823,20 +823,25 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
     {
         let cfg_h = cfg.clone();
         let shared_h = shared.clone();
+        let stop_h = stop.clone();
         thread::spawn(move || {
-            let n = crate::device::install_heartbeat_script(&cfg_h, &cfg_h.pad_code);
-            if n > 0 {
-                log(
-                    &shared_h,
-                    Level::Ok,
-                    format!("executor heartbeat installed in {n} autoexec folder(s)"),
-                );
-            } else {
-                log(
-                    &shared_h,
-                    Level::Warn,
-                    "no autoexec folder found - executor check disabled",
-                );
+            // Once per start; only a failed try is repeated, because root
+            // commands are refused now and then while the clients open.
+            for left in (0..5).rev() {
+                match crate::device::install_heartbeat_script(&cfg_h, &cfg_h.pad_code) {
+                    Ok(n) => {
+                        log(&shared_h, Level::Ok, format!("executor heartbeat installed in {n} autoexec folder(s)"));
+                        break;
+                    }
+                    Err(e) if left == 0 => {
+                        log(&shared_h, Level::Warn, format!("executor check won't work: {e}"));
+                    }
+                    Err(_) => {
+                        if !sleep_interruptible(&stop_h, 4.0) {
+                            break;
+                        }
+                    }
+                }
             }
         });
     }
