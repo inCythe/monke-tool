@@ -1,8 +1,8 @@
 package com.monke.tool
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -11,13 +11,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -32,10 +29,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +41,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+
+private const val SAVING = "Saving…"
+private const val SAVED = "Saved"
 
 /** Every tunable the Rust engine reads, as editable strings/booleans. */
 private class SettingsForm {
@@ -104,6 +105,8 @@ private class SettingsForm {
     var scrW by mutableStateOf("1600")
     var scrH by mutableStateOf("900")
     var scrDpi by mutableStateOf("540")
+    var accent by mutableStateOf(AccentColor.Violet)
+    var leaves by mutableStateOf(true)
 
     fun load(o: JSONObject) {
         place = o.optString("default_server", "")
@@ -147,6 +150,8 @@ private class SettingsForm {
         scrW = o.optInt("screen_width", 1600).toString()
         scrH = o.optInt("screen_height", 900).toString()
         scrDpi = o.optInt("screen_dpi", 540).toString()
+        accent = AccentColor.entries.find { it.key == o.optString("accent") } ?: AccentColor.Violet
+        leaves = o.optString("background") != "plain"
     }
 
     /** Settings keys only; the engine merges them and keeps `accounts`. */
@@ -195,8 +200,14 @@ private class SettingsForm {
             .put("screen_width", i(scrW, 0))
             .put("screen_height", i(scrH, 0))
             .put("screen_dpi", i(scrDpi, 0))
+            .put("accent", accent.key)
+            .put("background", if (leaves) "leaves" else "plain")
     }
 }
+
+/** Runs a call of the engine that answers with an error, or nothing when it worked. */
+private suspend fun errorOf(call: () -> String): String =
+    withContext(Dispatchers.IO) { runCatching(call).getOrElse { it.message ?: "no reason given" } }
 
 private enum class Group(val title: String, val icon: Ico) {
     Game("Game", Ico.Gamepad),
@@ -205,6 +216,7 @@ private enum class Group(val title: String, val icon: Ico) {
     Monitor("Monitoring", Ico.Activity),
     Discord("Discord", Ico.Bell),
     Display("Display", Ico.Phone),
+    Look("Look", Ico.Picture),
     Update("Update", Ico.Download),
 }
 
@@ -225,31 +237,40 @@ private fun SwitchRow(label: String, description: String, on: Boolean, onChange:
     SettingRow(label, description, checked = on, onChange = onChange) { Switch(on) }
 }
 
-/** A row of equal choices; the picked one is lit. */
+/** Beside the list only the widest window has room for a label and a wide control in one line. */
 @Composable
-private fun ChoiceRow(
-    label: String, description: String, options: List<Pair<String, String>>, current: String,
-    onPick: (String) -> Unit,
-) {
-    val compact = LocalWidthClass.current == WidthClass.Compact
-    SettingRow(label, description, stack = compact) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            options.forEach { (value, text) ->
-                val on = current == value
-                FitText(
-                    text, if (on) Fg else Fg2, META,
-                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
-                    modifier = Modifier.clip(RoundedCornerShape(RADIUS_SM))
-                        .background(if (on) Surface4 else Color.Transparent)
-                        .selectable(on, role = Role.RadioButton) { onPick(value) }
-                        .padding(horizontal = 10.dp, vertical = 9.dp),
-                )
+private fun narrow() = LocalWidthClass.current != WidthClass.Expanded
+
+@Composable
+private fun <T> ChoiceRow(label: String, description: String, options: List<Pair<T, String>>, current: T, onPick: (T) -> Unit) {
+    SettingRow(label, description, stack = narrow()) { Segments(options, current, onPick = onPick) }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AccentRow(current: AccentColor, onPick: (AccentColor) -> Unit) {
+    SettingRow("Accent colour", "Buttons, switches and what is chosen", stack = narrow()) {
+        FlowRow {
+            AccentColor.entries.forEach { c ->
+                val on = c == current
+                Column(
+                    Modifier.width(46.dp).semantics { selected = on }
+                        .press(if (on) ChosenHigh else Color.Transparent, role = Role.RadioButton) { onPick(c) }
+                        .padding(horizontal = 2.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(Modifier.size(26.dp).background(c.main, CircleShape), contentAlignment = Alignment.Center) {
+                        if (on) Icon(Ico.Check, c.on, 15.dp)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    FitText(c.label, if (on) Fg else Fg2, MICRO)
+                }
             }
         }
     }
 }
 
-/** Setting lines in one card, separated by hairlines. */
+/** Setting lines in one panel, separated by hairlines. */
 @Composable
 private fun Rows(vararg rows: @Composable () -> Unit) {
     ListCard {
@@ -260,18 +281,25 @@ private fun Rows(vararg rows: @Composable () -> Unit) {
     }
 }
 
+/** Title and, always in the same place under it, whether the last change is saved. */
 @Composable
-private fun GroupTab(group: Group, on: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Row(
-        modifier.heightIn(min = 38.dp).clip(RoundedCornerShape(RADIUS_SM))
-            .background(if (on) Surface4 else Color.Transparent)
-            .selectable(on, role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(group.icon, if (on) Accent else Fg3, 16.dp)
-        Spacer(Modifier.width(9.dp))
-        FitText(group.title, if (on) Fg else Fg2, BODY, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
+private fun Head(state: () -> String, onReload: () -> Unit) {
+    val now = state()
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            FitText("Settings", Fg, PAGE, fontWeight = FontWeight.Bold)
+            Text(
+                now.ifEmpty { "Changes save by themselves" },
+                color = when (now) {
+                    "", SAVING -> Fg3
+                    SAVED -> Ok
+                    else -> Err
+                },
+                fontSize = META,
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        GhostButton("Reload", Ico.Refresh, onClick = onReload)
     }
 }
 
@@ -280,8 +308,10 @@ private fun GroupTab(group: Group, on: Boolean, modifier: Modifier = Modifier, o
 internal fun SettingsPage(model: AppModel) {
     val ctx = LocalContext.current
     val compact = LocalWidthClass.current == WidthClass.Compact
+    val narrow = narrow()
     val scope = rememberCoroutineScope()
-    val f = remember { SettingsForm() }
+    // Marked as saved, so a config that can't be read is never overwritten with these values.
+    val f = remember { SettingsForm().apply { markSaved() } }
     var loaded by remember { mutableStateOf(false) }
     var state by remember { mutableStateOf("") }
     var edits by remember { mutableIntStateOf(0) }
@@ -305,27 +335,33 @@ internal fun SettingsPage(model: AppModel) {
     }
     LaunchedEffect(Unit) { reload() }
 
-    // Every change saves itself 600 ms after the last edit; no Save button.
+    // Every change saves itself 400 ms after the last edit; no Save button.
     fun edit(change: () -> Unit) {
         change()
         edits++
-        state = "Saving…"
+        state = SAVING
     }
     LaunchedEffect(edits) {
         if (!loaded || edits == 0) return@LaunchedEffect
         delay(400)
         val sent = f.toJson()
         val changed = f.changes()
-        val err = withContext(Dispatchers.IO) { runCatching { Native.saveSettings(changed.toString()) }.getOrElse { it.message ?: "failed" } }
-        if (err.isEmpty()) f.markSaved(sent)
-        state = if (err.isEmpty()) "Saved" else err
+        val err = errorOf { Native.saveSettings(changed.toString()) }
+        if (err.isEmpty()) {
+            f.markSaved(sent)
+            if (changed.has("wake_lock")) withContext(Dispatchers.IO) { MonkeService.stayAwake(ctx.applicationContext) }
+        }
+        state = if (err.isEmpty()) SAVED else "Not saved: $err. The next change tries again."
     }
 
-    // Leaving the page within those 600 ms must not lose the edit.
+    // Leaving the page within those 400 ms must not lose the edit.
     DisposableEffect(Unit) {
         onDispose {
             val left = if (loaded) f.changes() else JSONObject()
-            if (left.length() > 0) model.scope.launch(Dispatchers.IO) { runCatching { Native.saveSettings(left.toString()) } }
+            if (left.length() > 0) model.scope.launch(Dispatchers.IO) {
+                runCatching { Native.saveSettings(left.toString()) }
+                if (left.has("wake_lock")) MonkeService.stayAwake(ctx.applicationContext)
+            }
         }
     }
 
@@ -337,32 +373,22 @@ internal fun SettingsPage(model: AppModel) {
                 { SwitchRow("Close clients before the first launch", "Gives monitoring a clean start", f.kills) { v -> edit { f.kills = v } } },
             )
             Group.Clients -> Rows(
-                { NumberRow("Client FPS cap", "Of every client, 5 or more. 0 is no cap. Needs the executor. Used from the next start of monitoring.", f.fpsCap, "0", "FPS") { v -> edit { f.fpsCap = v } } },
-                { NumberRow("Card Preview Speed", "Seconds between card picture updates. 0 stops them.", f.cardRefresh, "1", "s") { v -> edit { f.cardRefresh = v } } },
+                { NumberRow("Client FPS cap", "For every client, at least 5. 0 is no cap. Needs the executor. Used from the next start of monitoring.", f.fpsCap, "0", "FPS") { v -> edit { f.fpsCap = v } } },
+                { NumberRow("Card preview speed", "Seconds between card picture updates. 0 stops them.", f.cardRefresh, "1", "s") { v -> edit { f.cardRefresh = v } } },
                 {
                     ChoiceRow(
-                        "Picture sharpness", "Width the card pictures are scaled to. Wider is sharper and heavier.",
+                        "Picture sharpness", "Width of the card pictures in pixels. Wider is sharper, but heavier for the phone.",
                         listOf("240" to "240", "360" to "360", "480" to "480"), f.cardPx,
                     ) { v -> edit { f.cardPx = v } }
                 },
-                { SwitchRow("Show pictures on cards", "Off draws the cards as text only", f.showPics) { v -> edit { f.showPics = v } } },
-                { SwitchRow("Show the countdown bar", "The line across the picture that drains", f.showBar) { v -> edit { f.showBar = v } } },
-                { SwitchRow("Dim closed clients", "Cards of clients that are closed sit back", f.dimClosed) { v -> edit { f.dimClosed = v } } },
+                { SwitchRow("Show pictures on cards", "Off shows the cards as text only", f.showPics) { v -> edit { f.showPics = v } } },
+                { SwitchRow("Show the countdown bar", "The line along the lower edge of a picture", f.showBar) { v -> edit { f.showBar = v } } },
+                { SwitchRow("Dim closed clients", "Cards of closed clients are darker", f.dimClosed) { v -> edit { f.dimClosed = v } } },
                 {
-                    SettingRow("Picture size", "Of each client. Smaller is lighter for the phone. Used from the next start of monitoring.", stack = compact) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(720 to "1280 × 720", 540 to "960 × 540", 360 to "640 × 360").forEach { (h, text) ->
-                                val on = f.clientHeight == h
-                                FitText(
-                                    text, if (on) Fg else Fg2, META,
-                                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
-                                    modifier = Modifier.clip(RoundedCornerShape(RADIUS_SM)).background(if (on) Surface4 else Color.Transparent)
-                                        .selectable(on, role = Role.RadioButton) { edit { f.clientHeight = h } }
-                                        .padding(horizontal = 10.dp, vertical = 9.dp),
-                                )
-                            }
-                        }
-                    }
+                    ChoiceRow(
+                        "Picture size", "Of each client's own screen. Smaller is lighter for the phone. Used from the next start of monitoring.",
+                        listOf(720 to "1280 × 720", 540 to "960 × 540", 360 to "640 × 360"), f.clientHeight,
+                    ) { v -> edit { f.clientHeight = v } }
                 },
             )
             Group.Launch -> Rows(
@@ -374,16 +400,16 @@ internal fun SettingsPage(model: AppModel) {
                 },
                 { NumberRow("Wait before the first launch", "Lets the phone settle after a fresh start", f.startDelay, "0", "s") { v -> edit { f.startDelay = v } } },
                 { NumberRow("Launch timeout", "Restart a client that is not in game by then", f.timeout, "180", "s") { v -> edit { f.timeout = v } } },
-                { NumberRow("Wait for the client to open", "How long its process may take to appear", f.wait, "30", "s") { v -> edit { f.wait = v } } },
+                { NumberRow("Wait for the client to open", "How long it may take to appear after a launch", f.wait, "30", "s") { v -> edit { f.wait = v } } },
                 { NumberRow("Pause between accounts", "Time in game before the next account launches", f.inGameDelay, "10", "s") { v -> edit { f.inGameDelay = v } } },
             )
             Group.Monitor -> Rows(
                 { NumberRow("Rejoin cooldown", "Time to wait after a failed join before trying again", f.cooldown, "15", "s") { v -> edit { f.cooldown = v } } },
-                { SwitchRow("Keep the screen awake", "Holds a wake lock while monitoring", f.wakeLock) { v -> edit { f.wakeLock = v } } },
-                { SwitchRow("Start monitoring when Monke opens", "Resumes monitoring by itself when the app is opened", f.startOnOpen) { v -> edit { f.startOnOpen = v } } },
+                { SwitchRow("Keep the phone awake", "Monitoring goes on while the screen is off", f.wakeLock) { v -> edit { f.wakeLock = v } } },
+                { SwitchRow("Start monitoring when Monke opens", "Without a tap on Start", f.startOnOpen) { v -> edit { f.startOnOpen = v } } },
                 { SwitchRow("Check the executor", "Restart a client whose executor does not load in time", f.execCheck) { v -> edit { f.execCheck = v } } },
                 { NumberRow("Executor wait", "Time the executor gets to load", f.execWait, "180", "s") { v -> edit { f.execWait = v } } },
-                { SwitchRow("Detect bans", "Stop restarting an account banned from the experience", f.checkBan) { v -> edit { f.checkBan = v } } },
+                { SwitchRow("Detect bans", "Stop restarting an account that is banned from the game", f.checkBan) { v -> edit { f.checkBan = v } } },
                 { SwitchRow("Check for locked accounts", "Ask Roblox now and then, and stop restarting an account it locked or signed out", f.checkLocked) { v -> edit { f.checkLocked = v } } },
                 { NumberRow("Teleport timeout", "Time a teleport may take", f.grace, "180", "s") { v -> edit { f.grace = v } } },
                 { NumberRow("Check clients every", "", f.poll, "3", "s") { v -> edit { f.poll = v } } },
@@ -393,13 +419,13 @@ internal fun SettingsPage(model: AppModel) {
                 { TextRow("Webhook URL", "Status messages and alerts go to this channel", f.webhook, "https://discord.com/api/webhooks/…") { v -> edit { f.webhook = v } } },
                 { NumberRow("Send status every", "0 turns it off", f.webhookInterval, "300", "s") { v -> edit { f.webhookInterval = v } } },
                 {
-                    SettingRow("Ping on ban", "Discord user ID to mention", stack = compact) {
+                    SettingRow("Ping on ban", "Discord user ID to mention", stack = narrow) {
                         InlineField(f.webhookPing, "Optional", modifier = Modifier.width(200.dp)) { v -> edit { f.webhookPing = v } }
                     }
                 },
                 { SwitchRow("Accounts", "The state of every account", f.whAccounts) { v -> edit { f.whAccounts = v } } },
                 { SwitchRow("Phone health", "CPU, RAM, swap, disk, temperature and uptime", f.whDevice) { v -> edit { f.whDevice = v } } },
-                { SwitchRow("Alerts", "All alert messages. Off sends only the status message", f.whEvents) { v -> edit { f.whEvents = v } } },
+                { SwitchRow("Alerts", "All alert messages. Off sends only the status message.", f.whEvents) { v -> edit { f.whEvents = v } } },
                 { SwitchRow("Rejoin alerts", "Send a message when an account rejoins", f.whRejoin) { v -> edit { f.whRejoin = v } } },
                 { SwitchRow("Ban alerts", "Send a message when an account is banned", f.whBan) { v -> edit { f.whBan = v } } },
                 { SwitchRow("Screenshot", "Attach the screen to messages", f.whScreenshot) { v -> edit { f.whScreenshot = v } } },
@@ -409,12 +435,10 @@ internal fun SettingsPage(model: AppModel) {
                     SettingRow("Send a test message", "Posts one status message to the webhook above") {
                         GhostButton("Send test", Ico.Bell, busy = testing) {
                             testing = true
-                            scope.launch(Dispatchers.IO) {
-                                val err = runCatching { Native.testWebhook() }.getOrElse { it.message ?: "failed" }
-                                withContext(Dispatchers.Main) {
-                                    testing = false
-                                    model.toast(if (err.isEmpty()) "Test message sent" else "Webhook: $err", error = err.isNotEmpty())
-                                }
+                            scope.launch {
+                                val err = errorOf { Native.testWebhook() }
+                                testing = false
+                                model.toast(if (err.isEmpty()) "Test message sent" else "Test message not sent: $err", error = err.isNotEmpty())
                             }
                         }
                     }
@@ -424,9 +448,8 @@ internal fun SettingsPage(model: AppModel) {
                 {
                     ChoiceRow(
                         "Orientation", "For the whole phone, including the home screen",
-                        listOf("true" to "Landscape", "false" to "Portrait"), f.landscape.toString(),
-                    ) { v ->
-                        val on = v.toBoolean()
+                        listOf(true to "Landscape", false to "Portrait"), f.landscape,
+                    ) { on ->
                         edit { f.landscape = on }
                         if (on) OrientationOverlay.show(ctx) else OrientationOverlay.hide(ctx)
                     }
@@ -436,36 +459,46 @@ internal fun SettingsPage(model: AppModel) {
                 { NumberRow("Smallest width", "Larger values make everything smaller", f.scrDpi, "540", "dp") { v -> edit { f.scrDpi = v } } },
                 {
                     SettingRow("Resolution", "Width, height and smallest width change when you apply them", stack = true) {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GhostButton("Apply display", Ico.Check, busy = displayBusy) {
-                        val w = f.scrW.toIntOrNull() ?: 0
-                        val h = f.scrH.toIntOrNull() ?: 0
-                        val d = f.scrDpi.toIntOrNull() ?: 0
-                        displayBusy = true
-                        scope.launch(Dispatchers.IO) {
-                            val err = runCatching { Native.applyDisplay(w, h, d) }.getOrElse { it.message ?: "failed" }
-                            withContext(Dispatchers.Main) {
-                                displayBusy = false
-                                if (err.isEmpty()) model.toast("Display set to ${w}x$h") else model.toast("Display: $err", error = true)
-                            }
-                        }
-                    }
-                    GhostButton("Reset display", Ico.Rotate, enabled = !displayBusy) {
-                        displayBusy = true
-                        scope.launch(Dispatchers.IO) {
-                            val err = runCatching { Native.resetDisplay() }.getOrElse { it.message ?: "failed" }
-                            withContext(Dispatchers.Main) {
-                                displayBusy = false
-                                edit {
-                                    f.scrW = "0"
-                                    f.scrH = "0"
-                                    f.scrDpi = "0"
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            GhostButton("Apply display", Ico.Check, busy = displayBusy) {
+                                val w = f.scrW.toIntOrNull() ?: 0
+                                val h = f.scrH.toIntOrNull() ?: 0
+                                val d = f.scrDpi.toIntOrNull() ?: 0
+                                displayBusy = true
+                                scope.launch {
+                                    val err = errorOf { Native.applyDisplay(w, h, d) }
+                                    displayBusy = false
+                                    if (err.isEmpty()) model.toast("Display set to ${w} × $h") else model.toast("Display not changed: $err", error = true)
                                 }
-                                if (err.isEmpty()) model.toast("Display reset to defaults") else model.toast("Display: $err", error = true)
+                            }
+                            GhostButton("Reset display", Ico.Rotate, enabled = !displayBusy) {
+                                displayBusy = true
+                                scope.launch {
+                                    val err = errorOf { Native.resetDisplay() }
+                                    displayBusy = false
+                                    edit {
+                                        f.scrW = "0"
+                                        f.scrH = "0"
+                                        f.scrDpi = "0"
+                                    }
+                                    if (err.isEmpty()) model.toast("Display reset") else model.toast("Display not reset: $err", error = true)
+                                }
                             }
                         }
                     }
-                }
+                },
+            )
+            Group.Look -> Rows(
+                {
+                    AccentRow(f.accent) { v ->
+                        edit { f.accent = v }
+                        Style.pick(accent = v)
+                    }
+                },
+                {
+                    ChoiceRow("Background", "Plain is a little lighter for the phone", listOf(true to "Night leaves", false to "Plain"), f.leaves) { v ->
+                        edit { f.leaves = v }
+                        Style.pick(leaves = v)
                     }
                 },
             )
@@ -473,7 +506,7 @@ internal fun SettingsPage(model: AppModel) {
         }
     }
     val defaults: @Composable () -> Unit = {
-        GhostButton(if (armed == "defaults") "Tap again to restore" else "Restore defaults", Ico.Refresh, color = if (armed == "defaults") Err else Fg, modifier = Modifier.fillMaxWidth()) {
+        GhostButton(if (armed == "defaults") "Restore all?" else "Restore defaults", Ico.Refresh, color = if (armed == "defaults") Err else Fg, modifier = Modifier.fillMaxWidth()) {
             if (!confirm("defaults")) return@GhostButton
             val d = runCatching { JSONObject(Native.defaultConfig()) }.getOrNull() ?: return@GhostButton
             val keepPlace = f.place
@@ -482,58 +515,32 @@ internal fun SettingsPage(model: AppModel) {
                 // The place is the user's own target, not a tunable default.
                 if (keepPlace.isNotBlank()) f.place = keepPlace
             }
+            Style.pick(f.accent, f.leaves)
             model.toast("Defaults restored")
         }
-        Spacer(Modifier.height(6.dp))
-        Text("Resets every setting, including the Discord webhook. Your place ID and accounts stay.", color = Fg3, fontSize = MICRO)
+        Spacer(Modifier.height(3.dp))
+        Text("Also clears the Discord webhook. Your place ID and accounts stay.", color = Fg3, fontSize = MICRO)
     }
 
     Column(Modifier.fillMaxSize()) {
-        PageHeader("Settings", "Changes save by themselves") {
-            if (state.isNotEmpty()) {
-                Text(
-                    state,
-                    color = when (state) {
-                        "Saved" -> Ok
-                        "Saving…" -> Fg3
-                        else -> Err
-                    },
-                    fontSize = META,
-                )
-            }
-            GhostButton("Reload", Ico.Refresh) { reload() }
-        }
-        Spacer(Modifier.height(12.dp))
+        Head({ state }) { reload() }
+        Spacer(Modifier.height(10.dp))
         if (!loaded) {
             Spinner(Fg3, 20.dp)
             return@Column
         }
-        if (LocalWidthClass.current == WidthClass.Expanded) {
-            Row(Modifier.weight(1f)) {
-                Column(Modifier.width(180.dp).verticalScroll(rememberScrollState())) {
-                    Group.entries.forEach { g -> GroupTab(g, g == group, Modifier.fillMaxWidth()) { group = g } }
-                    Spacer(Modifier.height(20.dp))
-                    defaults()
+        // Another group starts at its top.
+        key(group) {
+            TwoPanes(200.dp, list = {
+                Group.entries.forEach { g ->
+                    PaneRow(g.title, g == group, if (compact) Modifier else Modifier.fillMaxWidth(), g.icon) { group = g }
                 }
-                Spacer(Modifier.width(16.dp))
-                key(group) {
-                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-                        groupRows()
-                        Spacer(Modifier.height(24.dp))
-                    }
-                }
-            }
-        } else {
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                Group.entries.forEach { g -> GroupTab(g, g == group) { group = g } }
-            }
-            Spacer(Modifier.height(10.dp))
-            key(group) {
-                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-                    groupRows()
-                    Spacer(Modifier.height(18.dp))
+                if (!compact) defaults()
+            }) {
+                groupRows()
+                if (compact) {
+                    Spacer(Modifier.height(16.dp))
                     defaults()
-                    Spacer(Modifier.height(24.dp))
                 }
             }
         }
@@ -561,7 +568,7 @@ private fun VersionList(model: AppModel) {
     Spacer(Modifier.height(8.dp))
     ListCard {
         model.versions.forEachIndexed { i, v ->
-            val note = if (v.code < FIRST_WITH_UPDATE) "${v.notes} It can’t update itself: come back from the GitHub page.".trim() else v.notes
+            val note = if (v.code < FIRST_WITH_UPDATE) "${v.notes} It can’t update itself. To come back, install Monke from its GitHub page.".trim() else v.notes
             SettingRow(v.name, note) {
                 if (v.code == model.versionCode) {
                     StateLabel("Installed", Ok)

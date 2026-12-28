@@ -1,6 +1,5 @@
 package com.monke.tool
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -11,14 +10,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
@@ -27,17 +25,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -68,95 +63,82 @@ internal fun LiveView(pkg: String, screen: ClientScreen, modifier: Modifier) {
     }
 }
 
-private val HEADER = 38.dp
-private val BUTTONS = 118.dp
-private val EDGE = 26.dp
-private val PAD = 10.dp
+private val HEADER = 34.dp
+/** Name, state and extra text below each other. */
+private val HEADER_TALL = 58.dp
+private val BUTTONS = 112.dp
+private val BUTTON = 34.dp
+private val BUTTON_GAP = 7.dp
+private val EDGE = 12.dp
+private val PAD = 12.dp
 private val GAP = 10.dp
 
-/** One client, live and ready to use, in the middle of the darkened page. */
+/** One client, live and ready to use, over the darkened page. The rail beside it stays usable. */
 @Composable
-internal fun ClientPreview(model: AppModel, c: Client, pageWidth: Dp, pageHeight: Dp, open: (String) -> Unit, leave: () -> Unit) {
-    BackHandler(onBack = leave)
-    val compact = LocalWidthClass.current == WidthClass.Compact
-    val chromeW = EDGE * 2 + PAD * 2 + BUTTONS + GAP
-    val chromeH = EDGE * 2 + PAD * 2 + HEADER + 6.dp + if (compact) HEADER else 0.dp
-    val picture = minOf(pageWidth - chromeW, (pageHeight - chromeH) * (16f / 9f))
-    val width = picture + BUTTONS + GAP + PAD * 2
+internal fun ClientPreview(model: AppModel, client: Client, pageWidth: Dp, pageHeight: Dp, leave: () -> Unit) {
+    // The fps change all the time; TimeLine reads them itself.
+    val c = client.copy(fps = 0)
+    val tall = pageHeight > pageWidth
+    val columns = if (LocalWidthClass.current == WidthClass.Compact) 2 else 3
+    val header = if (tall) HEADER_TALL else HEADER
+    val aroundW = (EDGE + PAD) * 2 + if (tall) 0.dp else GAP + BUTTONS
+    // A signed-in client has six buttons.
+    val buttonsH = (BUTTON + BUTTON_GAP) * (6 / columns) - BUTTON_GAP
+    val aroundH = (EDGE + PAD) * 2 + header + GAP + if (tall) GAP + buttonsH else 0.dp
+    val picture = minOf(pageWidth - aroundW, (pageHeight - aroundH) * (16f / 9f))
     val entry = remember { Animatable(0f) }
     LaunchedEffect(Unit) { entry.animateTo(1f, tween(140)) }
-    val look = model.lookOf(c)
+    val look = model.watch(c) { lookOf(c, live = true) }
     Box(
-        Modifier.fillMaxSize().graphicsLayer { alpha = entry.value }.background(Color.Black.copy(alpha = 0.8f))
-            .clickable(interactionSource = null, indication = null, onClickLabel = "Back to all clients", onClick = leave),
+        Modifier.fillMaxSize().graphicsLayer { alpha = entry.value }.background(Night.copy(alpha = 0.7f))
+            .clickable(interactionSource = null, indication = null, onClickLabel = "Close the large view", onClick = leave),
         contentAlignment = Alignment.Center,
     ) {
-        Row(
-            Modifier.width(width).panel().padding(PAD)
+        Column(
+            Modifier.width(picture + PAD * 2 + if (tall) 0.dp else GAP + BUTTONS).panel()
                 // Only a tap beside the panel closes it.
-                .pointerInput(Unit) { detectTapGestures { } },
+                .pointerInput(Unit) { detectTapGestures { } }.padding(PAD),
         ) {
-            Column(Modifier.width(picture)) {
-                Row(Modifier.fillMaxWidth().height(HEADER), verticalAlignment = Alignment.CenterVertically) {
-                    if (compact) {
-                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
-                            FitText(c.name, Fg, META, fontWeight = FontWeight.SemiBold)
-                            FitText(listOf(look.word, look.time, look.more).filter { it.isNotEmpty() }.joinToString(", "), if (look.bad) Err else Fg2, MICRO)
+            Row(Modifier.fillMaxWidth().height(header)) {
+                if (tall) {
+                    Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                        FitText(c.name, Fg, TITLE, fontWeight = FontWeight.Bold, lineHeight = 24.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            State(model, look)
+                            TimeLine(model, c.pkg, META)
                         }
-                    } else {
-                        Row(Modifier.weight(1f).padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(c.name, color = Fg, fontSize = BODY, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
-                            Spacer(Modifier.width(12.dp))
-                            State(look)
-                            if (look.time.isNotEmpty()) {
-                                Spacer(Modifier.width(12.dp))
-                                Icon(Ico.Clock, Fg3, 13.dp)
-                                Spacer(Modifier.width(5.dp))
-                                Text(look.time, color = Fg2, fontSize = META, maxLines = 1, softWrap = false)
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            FitText(look.more, look.moreColor, META, Modifier.weight(1f))
-                        }
-                        Others(model, c, open)
-                        Spacer(Modifier.width(10.dp))
-                        // A line keeps the X from reading as one more client letter.
-                        Box(Modifier.width(1.dp).height(18.dp).background(LineStrong))
-                        Spacer(Modifier.width(6.dp))
+                        More(model, look, META)
                     }
-                    IconAction(Ico.X, "Back to all clients, this one stays open", Fg, back = Surface3) { leave() }
+                } else {
+                    Row(
+                        Modifier.weight(1f).fillMaxHeight().padding(end = 10.dp),
+                        Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
+                    ) {
+                        FitText(c.name, Fg, TITLE, fontWeight = FontWeight.Bold)
+                        State(model, look)
+                        TimeLine(model, c.pkg, META)
+                        More(model, look, META)
+                    }
                 }
-                Spacer(Modifier.height(6.dp))
-                Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(RADIUS_SM))) {
+                IconAction(Ico.X, "Close the large view, the client stays open", back = Raised, onClick = leave)
+            }
+            Spacer(Modifier.height(GAP))
+            val live: @Composable () -> Unit = {
+                Box(Modifier.width(picture).clip(RoundedCornerShape(RADIUS_XS))) {
                     key(c.pkg) { Picture(model, c, Modifier.fillMaxWidth(), live = true) }
-                    if (look.left < 1f) Box(Modifier.align(Alignment.BottomStart).matchParentSize(), contentAlignment = Alignment.BottomStart) { StateBar(look) }
-                }
-                if (compact) {
-                    Spacer(Modifier.height(6.dp))
-                    Others(model, c, open)
+                    CountdownBar(model, look, Modifier.align(Alignment.BottomStart))
                 }
             }
-            Spacer(Modifier.width(GAP))
-            ActionColumn(
-                model, c,
-                Modifier.width(BUTTONS),
-                fontSize = if (compact) MICRO else BODY,
-                height = if (compact) 26.dp else 38.dp,
-            )
-        }
-    }
-}
-
-/** The letters of the open clients, to go from one to the next. */
-@Composable
-private fun Others(model: AppModel, c: Client, open: (String) -> Unit) {
-    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        model.clients.filter { it.pkg == c.pkg || it.open && !it.outside }.forEach { o ->
-            val on = o.pkg == c.pkg
-            Box(
-                Modifier.size(32.dp).clip(RoundedCornerShape(RADIUS_SM)).background(if (on) Accent else Surface4)
-                    .clickable(role = Role.Tab) { open(o.pkg) }.semantics { contentDescription = "Client ${o.letter}, ${o.name}" },
-                contentAlignment = Alignment.Center,
-            ) { Text(o.letter, color = if (on) OnAccent else Fg2, fontSize = SUBTITLE, fontFamily = Display, fontWeight = FontWeight.Bold) }
+            if (tall) {
+                live()
+                Spacer(Modifier.height(GAP))
+                Actions(model, c, BODY, BUTTON, BUTTON_GAP, columns)
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(GAP)) {
+                    live()
+                    Box(Modifier.width(BUTTONS)) { Actions(model, c, BODY, BUTTON, BUTTON_GAP) }
+                }
+            }
         }
     }
 }

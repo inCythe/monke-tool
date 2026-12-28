@@ -4,6 +4,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Base64
 import org.json.JSONObject
 import java.io.File
@@ -40,6 +41,7 @@ class MonkeService : Service() {
                 // Stopping touches root shells; keep it off the main thread.
                 engineQueue.execute {
                     runCatching { Native.stopEngine() }
+                    stayAwake(this)
                     stopSelfResult(startId)
                 }
                 return START_NOT_STICKY
@@ -93,9 +95,11 @@ class MonkeService : Service() {
                     .putBoolean(KEY_WANT_RUNNING, false)
                     .putString(KEY_LAST_ERROR, refusal)
                     .apply()
+                stayAwake(this)
                 stopSelf()
             } else {
                 prefs.edit().remove(KEY_LAST_ERROR).putLong(KEY_STARTED_BUILD, installed).apply()
+                stayAwake(this)
                 runCatching { OrientationOverlay.applyFromConfig(this) }
             }
         }
@@ -236,6 +240,23 @@ class MonkeService : Service() {
 
         fun wantRunning(ctx: Context): Boolean =
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_WANT_RUNNING, false)
+
+        private var awake: PowerManager.WakeLock? = null
+
+        /** Keeps the phone from sleeping while monitoring is on, if the settings say so. */
+        @Synchronized
+        fun stayAwake(ctx: Context) {
+            runCatching {
+                val on = wantRunning(ctx) && JSONObject(Native.configJson()).optBoolean("wake_lock", true)
+                if (on == (awake != null)) return
+                awake = if (on) {
+                    ctx.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "monke:monitoring").apply { acquire() }
+                } else {
+                    awake?.release()
+                    null
+                }
+            }
+        }
 
         fun lastError(ctx: Context): String =
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LAST_ERROR, "") ?: ""

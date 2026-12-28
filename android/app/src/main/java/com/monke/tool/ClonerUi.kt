@@ -1,6 +1,5 @@
 package com.monke.tool
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -8,17 +7,13 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,26 +25,36 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.text.DateFormat
 import java.util.Date
 
+// What else [ClonerWork.selected] can be, besides 0 for all clones and the number of one.
+private const val ORIGINAL = -1
+private const val QUICK_SET = -2
+
 /** The settings as the build will see them: a clone, or what is wrong with it. */
 private class Checked(set: CloneSet) {
     val jobs = set.clones.keys.associateWith { n -> runCatching { jobOf(n, optionsOf(set, n)) } }
+    val wrong = jobs.filterValues { it.isFailure }.keys.toList()
     /** Wrong already without any clone's own options. */
     val defaults: String = runCatching { jobOf(1, set.defaults) }.exceptionOrNull()?.let(::words).orEmpty()
     /** Clones that get in each other's way. */
     val together: String =
-        if (jobs.values.any { it.isFailure }) "" else runCatching { jobsOf(set) }.exceptionOrNull()?.let(::words).orEmpty()
-    val ok = together.isEmpty() && jobs.values.all { it.isSuccess }
+        if (wrong.isNotEmpty()) "" else runCatching { jobsOf(set) }.exceptionOrNull()?.let(::words).orEmpty()
+    val ok = together.isEmpty() && wrong.isEmpty()
 }
 
 /** What the clones' packages are on this phone; null until that is known. */
@@ -62,6 +67,13 @@ private fun takenBy(checked: Checked): Map<String, Taken>? {
     return found?.takeIf { it.first == pkgs }?.second
 }
 
+/** An APK to clone is chosen and nothing is known against it. */
+private fun sourceOk() = ClonerWork.source != null && ClonerWork.checkError.isEmpty()
+
+/** No room for a wide control beside its text. */
+@Composable
+private fun narrow() = LocalWidthClass.current != WidthClass.Expanded
+
 @Composable
 internal fun ClonerPage() {
     val work = ClonerWork
@@ -69,21 +81,19 @@ internal fun ClonerPage() {
     val checked = remember(work.set) { Checked(work.set) }
     val there = takenBy(checked)
     Column(Modifier.fillMaxSize()) {
-        Head(checked, there)
+        if (work.running) RunningHead() else ReadyHead(checked, there)
         Spacer(Modifier.height(10.dp))
-        if (LocalWidthClass.current == WidthClass.Expanded) {
-            Row(Modifier.weight(1f)) {
-                Column(Modifier.weight(0.41f).verticalScroll(rememberScrollState())) { Blocks(checked, there, inline = false) }
-                Spacer(Modifier.width(12.dp))
-                key(work.selected) {
-                    Column(Modifier.weight(0.59f).verticalScroll(rememberScrollState())) {
-                        Options(work.selected, checked)
-                        Spacer(Modifier.height(16.dp))
+        Box(Modifier.weight(1f)) {
+            TwoPanes(236.dp, { CloneList(checked, there) }) {
+                when (val n = work.selected) {
+                    ORIGINAL -> Original()
+                    QUICK_SET -> QuickSet()
+                    else -> {
+                        if (n == 0) AllHead(checked) else CloneHead(n, checked, there)
+                        key(n, work.loads) { Options(n, checked) }
                     }
                 }
             }
-        } else {
-            Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { Blocks(checked, there, inline = true) }
         }
     }
 }
@@ -91,351 +101,396 @@ internal fun ClonerPage() {
 // ---- top: what happens next, or now ----------------------------------------
 
 @Composable
-private fun Head(checked: Checked, there: Map<String, Taken>?) {
+private fun ReadyHead(checked: Checked, there: Map<String, Taken>?) {
     val work = ClonerWork
-    val n = work.set.clones.size
-    val clones = if (n == 1) "1 clone" else "$n clones"
-    val ready = checked.ok && work.source != null && work.checkError.isEmpty()
-    val monitoring = AppModel.get(LocalContext.current).running
+    val pkgs = checked.jobs.values.mapNotNull { it.getOrNull()?.pkg }.filter { work.refusal(it, there?.get(it)).isEmpty() }
+    val replaced = pkgs.count { there?.containsKey(it) == true }
+    val all = checked.jobs.size
+    val ready = checked.ok && sourceOk()
     val (armed, confirm) = rememberConfirm()
     PageHeader(
         when {
-            work.running -> work.who.ifEmpty { "Building clones" }
-            !checked.ok -> "Something needs a fix below"
-            work.source == null -> "Choose an APK to clone"
+            checked.wrong.size == 1 -> "Clone ${cloneLetters(checked.wrong[0])} needs a fix"
+            checked.wrong.isNotEmpty() -> "${checked.wrong.size} clones need a fix"
+            !checked.ok -> "Two clones clash"
+            work.source == null -> if (work.looking) "Looking for APKs…" else "Choose an APK to clone"
             work.checkError.isNotEmpty() -> "Choose another APK"
-            else -> "$clones ready to build"
+            pkgs.size < all -> "${pkgs.size} of $all clones ready"
+            else -> if (all == 1) "1 clone ready" else "$all clones ready"
         },
-        if (work.running) (if (monitoring) "It goes on when you leave this page" else "Keep Monke open until this is done") else "Client Cloner. Saved APKs go to Download/Monke Clones",
+        "Saved APKs go to Download/Monke Clones",
     ) {
-        if (work.running) {
-            PrimaryButton(if (work.stopping) "Cancelling…" else "Cancel", Ico.X, danger = true, busy = work.stopping) { work.cancel() }
+        GhostButton("Save APKs", Ico.Download, enabled = ready) { work.build(install = false) }
+        if (checked.ok && !sourceOk() && work.selected != ORIGINAL) {
+            PrimaryButton("Choose APK", Ico.Phone, danger = false, busy = false) { work.selected = ORIGINAL }
         } else {
             val sure = armed == "all"
-            GroupButton(if (sure) "Replace clients?" else "Build and install", Ico.Copy, BODY, Modifier.width(160.dp).height(38.dp), if (sure) Err else Fg, enabled = ready && there != null, main = !sure) {
-                if (there.orEmpty().values.none { it.client } || confirm("all")) work.build(install = true)
-            }
-            GroupButton("Only save APKs", Ico.Download, BODY, Modifier.width(150.dp).height(38.dp), enabled = ready) { work.build(install = false) }
+            PrimaryButton(
+                if (!sure) "Build and install ${pkgs.size}" else if (replaced == 1) "Replace 1 client?" else "Replace $replaced clients?",
+                Ico.Copy, danger = sure, busy = false, Modifier.widthIn(min = 176.dp),
+                enabled = ready && there != null && pkgs.isNotEmpty(),
+            ) { if (replaced == 0 || confirm("all")) work.build(install = true) }
         }
     }
-    if (work.running) {
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f).height(4.dp).background(Surface4, RoundedCornerShape(2.dp))) {
-                Box(Modifier.fillMaxWidth(work.share.coerceIn(0f, 1f)).fillMaxHeight().background(Accent, RoundedCornerShape(2.dp)))
-            }
-            Spacer(Modifier.width(10.dp))
-            FitText("${work.step}, ${(work.share * 100).toInt()}%", Fg2, META)
-        }
-    } else if (work.problem.isNotEmpty()) {
+    if (work.problem.isNotEmpty()) {
         Spacer(Modifier.height(8.dp))
         Banner(Err, "No clone was made", work.problem)
     } else if (work.interrupted) {
         Spacer(Modifier.height(8.dp))
-        Banner(Warn, "The last build was interrupted", "Android closed Monke before it was done. Build the missing clones again and keep Monke open.", "OK") { work.interrupted = false }
+        Banner(Warn, "The last build was interrupted", "Android closed Monke. Build the missing clones again and keep Monke open.", "Got it") { work.interrupted = false }
     }
-    if (work.unsaved.isNotEmpty()) {
+}
+
+/** Stays above both panes, so a build is in sight whatever is chosen below. */
+@Composable
+private fun RunningHead() {
+    val work = ClonerWork
+    val monitoring = AppModel.get(LocalContext.current).running
+    PageHeader(
+        work.who.ifEmpty { "Building clones" },
+        if (monitoring) "It goes on when you leave this page" else "Keep Monke open until this is done",
+    ) {
+        PrimaryButton(if (work.stopping) "Cancelling…" else "Cancel", Ico.X, danger = true, busy = work.stopping) { work.cancel() }
+    }
+    Spacer(Modifier.height(8.dp))
+    Column(Modifier.fillMaxWidth().panel().padding(horizontal = 14.dp, vertical = 9.dp)) {
+        Step()
         Spacer(Modifier.height(6.dp))
-        Text(work.unsaved, color = Err, fontSize = META)
+        // The share is read while drawing: a new one redraws only the bar.
+        Box(
+            Modifier.fillMaxWidth().height(5.dp).drawBehind {
+                val r = CornerRadius(size.height / 2)
+                drawRoundRect(Raised, cornerRadius = r)
+                drawRoundRect(AccentSoft, size = size.copy(width = size.width * work.share.coerceIn(0f, 1f)), cornerRadius = r)
+            },
+        )
     }
 }
 
-/** Everything but the options, which follow their clone when they are [inline]. */
+/** Its own function, so that progress redraws only this line. */
 @Composable
-private fun Blocks(checked: Checked, there: Map<String, Taken>?, inline: Boolean) {
-    Sources()
-    Spacer(Modifier.height(14.dp))
-    CloneList(checked, there, inline)
-    Spacer(Modifier.height(14.dp))
-    QuickSet()
-    Spacer(Modifier.height(14.dp))
-    SettingsFile()
-    Spacer(Modifier.height(16.dp))
-}
-
-/** A title with one button at the right. */
-@Composable
-private fun Top(title: String, button: @Composable () -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f)) { Section(title) }
-        button()
+private fun Step() {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) { FitText(ClonerWork.step, Fg, META, fontWeight = FontWeight.SemiBold) }
+        Spacer(Modifier.width(10.dp))
+        Text("${(ClonerWork.share * 100).toInt()}%", color = Fg2, fontSize = META, maxLines = 1)
     }
 }
 
-// ---- the original ----------------------------------------------------------
+// ---- left: the clones and what makes them ----------------------------------
 
 @Composable
-private fun Sources() {
+private fun CloneList(checked: Checked, there: Map<String, Taken>?) {
     val work = ClonerWork
-    Top("Original APK") {
-        GroupButton("Refresh", Ico.Refresh, META, Modifier.width(96.dp).height(30.dp), enabled = !work.running, busy = work.looking) { work.refresh() }
+    val row = if (LocalWidthClass.current == WidthClass.Compact) Modifier else Modifier.fillMaxWidth()
+    val (armed, confirm) = rememberConfirm()
+    listOf(checked.together, work.unsaved).forEach { if (it.isNotEmpty()) Small(it, Err) }
+    PaneRow(
+        "All clones", work.selected == 0, row, Ico.Grid,
+        if (checked.defaults.isEmpty()) "What every clone starts with" else "Needs a fix", if (checked.defaults.isEmpty()) Fg3 else Err,
+    ) { work.selected = 0 }
+    checked.jobs.keys.forEach { n -> key(n) { CloneRow(n, checked, there, row) } }
+    GhostButton("Add clone", Ico.Plus, modifier = row) { work.add() }
+    Divider()
+    val (about, color) = sourceState()
+    PaneRow("Original APK", work.selected == ORIGINAL, row, Ico.Phone, about, color) { work.selected = ORIGINAL }
+    PaneRow("Quick set", work.selected == QUICK_SET, row, Ico.Copy, "Make a new list at once") { work.selected = QUICK_SET }
+    Divider()
+    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(7.dp)) {
+        val sure = armed == "load"
+        GhostButton(if (sure) "Replace all?" else "Load", Ico.Refresh, if (sure) Err else Fg, modifier = Modifier.weight(1f)) {
+            if (confirm("load")) work.loadFile()
+        }
+        GhostButton("Save", Ico.Download, modifier = Modifier.weight(1f)) { work.saveFile() }
     }
-    ListCard {
-        if (work.sources.isEmpty()) {
-            Hint(
-                when {
-                    work.lookError.isNotEmpty() -> work.lookError
-                    work.looking -> "Looking for APKs…"
-                    else -> "No Roblox APK found. Install Roblox, or put its APK on this phone, then refresh."
-                },
-                if (work.lookError.isEmpty()) Fg3 else Err,
-            )
-        }
-        work.sources.forEachIndexed { i, s ->
-            if (i > 0) Divider()
-            val on = s == work.source
-            Row(
-                Modifier.fillMaxWidth().background(if (on) Surface3 else Color.Transparent)
-                    .selectable(on, enabled = !work.running, role = Role.RadioButton) { work.choose(s) }
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(if (s.app) Ico.Phone else Ico.Download, if (on) Accent else Fg3, 16.dp)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    FitText(if (s.app) "Installed Roblox" else s.path.substringAfterLast('/'), if (on) Fg else Fg2, BODY, fontWeight = FontWeight.SemiBold)
-                    val version = s.version.ifEmpty { if (on) work.check?.info?.versionName.orEmpty() else "" }
-                    val day = if (s.changed > 0) DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(s.changed * 1000)) else ""
-                    FitText(listOf(if (s.split) "In several parts" else version, "${mb(s.bytes)} MB", day).filter { it.isNotEmpty() }.joinToString(", "), Fg3, MICRO)
-                    FitText(if (s.app) s.pkg else s.path.substringBeforeLast('/').removePrefix("/storage/emulated/0/").removePrefix("/sdcard/"), Fg3, MICRO)
-                }
-                if (on) Icon(Ico.Check, Accent, 15.dp)
-            }
-        }
-        if (work.source != null) {
-            Divider()
-            val c = work.check
-            when {
-                work.checkError.isNotEmpty() -> Hint("This APK can’t be used. ${work.checkError}", Err)
-                c == null -> Hint("Checking the APK…")
-                !c.info.pkg.startsWith("com.roblox.") -> Hint("This APK contains ${c.info.pkg}, not the original Roblox. Clones of it may not work.", Warn)
-                else -> Hint("Contains ${c.info.pkg}")
-            }
-            if (c != null) when {
-                c.sameHwid -> Hint("Clones keep the same HWID as this original.", Ok)
-                else -> Hint("Clones get another HWID than this original, because it is not signed with the test key. They still share one HWID with each other.", Warn)
-            }
-        }
+    Small("Download/clones.json, the file of AppCloner on the PC. Monke keeps your changes without it.")
+}
+
+@Composable
+private fun Small(text: String, color: Color = Fg3) =
+    Text(text, color = color, fontSize = MICRO, modifier = Modifier.padding(horizontal = 5.dp, vertical = 3.dp))
+
+@Composable
+private fun CloneRow(n: Int, checked: Checked, there: Map<String, Taken>?, modifier: Modifier) {
+    val work = ClonerWork
+    val job = checked.jobs[n]?.getOrNull()
+    val refused = job?.let { work.refusal(it.pkg, there?.get(it.pkg)) }.orEmpty()
+    val done = work.results[n]?.takeIf { it.job == job }
+    val (second, color) = when {
+        job == null -> "Needs a fix" to Err
+        refused.isNotEmpty() -> "Can’t be installed" to Err
+        done == null -> job.pkg to Fg3
+        // The whole text is in the clone's pane, here it would shrink too much.
+        done.tone == Tone.Bad -> "Didn’t work, tap to see why" to Err
+        done.notes.isNotEmpty() -> "Done, tap to see a note" to Warn
+        else -> done.text to done.tone.color
+    }
+    PaneRow("${cloneLetters(n)}   ${job?.label ?: "Clone"}", work.selected == n, modifier, second = second, secondColor = color) { work.selected = n }
+}
+
+/** The chosen APK in a few words, with their colour. */
+private fun sourceState(): Pair<String, Color> {
+    val work = ClonerWork
+    val s = work.source
+    val c = work.check
+    return when {
+        s == null && work.looking -> "Looking for APKs…" to Fg3
+        s == null -> "None chosen" to Err
+        work.checkError.isNotEmpty() -> "Can’t be used" to Err
+        c == null -> "Checking…" to Fg3
+        !isRoblox(c) -> "Not the original Roblox" to Warn
+        !c.sameHwid -> "Clones get another HWID" to Warn
+        else -> "${c.info.versionName}, clones keep its HWID" to Fg3
     }
 }
 
-/** One or more lines of explanation inside a card. */
-@Composable
-private fun Hint(text: String, color: Color = Fg3) =
-    Text(text, color = color, fontSize = MICRO, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp))
+private fun isRoblox(c: SourceCheck) = c.info.pkg.startsWith("com.roblox.")
 
-// ---- the clones ------------------------------------------------------------
+// ---- right: the top of a pane ----------------------------------------------
+
+/** What the pane is about and its buttons, then what there is to know about it. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PaneHead(
+    title: String, line: String, lineColor: Color = Fg3, notes: List<Pair<String, Color>> = emptyList(),
+    buttons: (@Composable () -> Unit)? = null,
+) {
+    val narrow = narrow()
+    Column(Modifier.fillMaxWidth().panel().padding(horizontal = 14.dp, vertical = 9.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                FitText(title, Fg, SUBTITLE, fontWeight = FontWeight.Bold)
+                Text(line, color = lineColor, fontSize = META)
+            }
+            if (buttons != null && !narrow) {
+                Spacer(Modifier.width(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) { buttons() }
+            }
+        }
+        if (buttons != null && narrow) {
+            FlowRow(Modifier.padding(top = 8.dp), Arrangement.spacedBy(7.dp), Arrangement.spacedBy(7.dp)) { buttons() }
+        }
+        notes.forEach { (text, color) -> Text(text, color = color, fontSize = META, modifier = Modifier.padding(top = 4.dp)) }
+    }
+    Spacer(Modifier.height(10.dp))
+}
+
+/** A button of [PaneHead]. Its width is fixed, so "Sure?" words move nothing. */
+@Composable
+private fun HeadButton(text: String, icon: Ico, width: Dp, color: Color = Fg, enabled: Boolean = true, busy: Boolean = false, onClick: () -> Unit) =
+    GroupButton(text, icon, BODY, Modifier.size(width, 34.dp), color, enabled, busy, onClick = onClick)
 
 @Composable
-private fun CloneList(checked: Checked, there: Map<String, Taken>?, inline: Boolean) {
+private fun AllHead(checked: Checked) = PaneHead(
+    "All clones",
+    checked.defaults.ifEmpty { "A clone’s own choice goes first. A new clone asks for storage permission when you first open it." },
+    if (checked.defaults.isEmpty()) Fg3 else Err,
+)
+
+@Composable
+private fun CloneHead(n: Int, checked: Checked, there: Map<String, Taken>?) {
     val work = ClonerWork
-    val numbers = work.set.clones.keys.toList()
     val accounts = AppModel.get(LocalContext.current).accounts
     val (armed, confirm) = rememberConfirm()
-    Top("Clones") {
-        GroupButton("Add clone", Ico.Plus, META, Modifier.width(104.dp).height(30.dp)) { work.add() }
-    }
-    if (checked.together.isNotEmpty()) {
-        Text(checked.together, color = Err, fontSize = META, modifier = Modifier.padding(bottom = 6.dp))
-    }
-    ListCard {
-        Item(0, "All clones", Ico.Grid, listOf("What holds for every clone below")) { Problem(checked.defaults) }
-        if (inline && work.selected == 0) Column(Modifier.background(Ground).padding(8.dp)) { Options(0, checked) }
-        numbers.forEach { n ->
-            key(n) {
-                Divider()
-                val job = checked.jobs[n]?.getOrNull()
-                val old = job?.let { there?.get(it.pkg) }
-                val refused = if (job == null) "" else work.refusal(job.pkg, old)
-                Item(
-                    n, job?.label ?: "Clone ${cloneLetters(n)}", null,
-                    if (job == null) emptyList() else listOf(job.pkg, "Folder ${job.folder ?: "$BASE_FOLDER (shared)"}"),
-                    {
-                        val ready = checked.ok && work.source != null && work.checkError.isEmpty() && !work.running
-                        val sure = armed == "$n"
-                        GroupButton(if (sure) "Replace?" else "Install", Ico.Copy, MICRO, Modifier.fillMaxWidth().height(24.dp), if (sure) Err else Fg, ready && there != null && refused.isEmpty(), start = true) {
-                            if (old == null || confirm("$n")) work.build(install = true, only = n)
-                        }
-                        GroupButton("Save APK", Ico.Download, MICRO, Modifier.fillMaxWidth().height(24.dp), enabled = ready, start = true) { work.build(install = false, only = n) }
-                        GroupButton("Remove", Ico.X, MICRO, Modifier.fillMaxWidth().height(24.dp), Err, enabled = numbers.size > 1, start = true) { work.remove(n) }
-                    },
-                ) {
-                    Problem(checked.jobs[n]?.exceptionOrNull()?.let(::words).orEmpty())
-                    Problem(refused)
-                    val done = work.results[n]?.takeIf { it.job == job && it.text != refused }
-                    if (done != null) {
-                        StateText(done.text, if (done.tone == Tone.Idle) Fg3 else done.tone.color)
-                        done.notes.forEach { StateText(it, Warn) }
-                    }
-                    if (old != null && refused.isEmpty()) {
-                        val user = accounts.find { it.pkg == job.pkg }?.user
-                        StateText("Installing replaces ${old.name} and closes it. ${user ?: "Its login"} stays${if (user == null) "" else " signed in"}.", Warn)
-                    }
-                    if (job?.lite == true && done == null) {
-                        work.check?.liteGone?.takeIf { it > 0 }?.let { StateText("Smaller files: $it of its files are not in this version", Warn) }
-                    }
-                }
-                if (inline && work.selected == n) Column(Modifier.background(Ground).padding(8.dp)) { Options(n, checked) }
-            }
+    val job = checked.jobs[n]?.getOrNull()
+    val old = job?.let { there?.get(it.pkg) }
+    val refused = job?.let { work.refusal(it.pkg, old) }.orEmpty()
+    val done = work.results[n]?.takeIf { it.job == job && it.text != refused }
+    val notes = buildList {
+        if (refused.isNotEmpty()) add(refused to Err)
+        if (done != null) {
+            add(done.text to done.tone.color)
+            done.notes.forEach { add(it to Warn) }
+        }
+        if (old != null && refused.isEmpty()) {
+            val user = accounts.find { it.pkg == job.pkg }?.user
+            add("Installing replaces ${old.name} and closes it. ${if (user == null) "Its login stays." else "$user stays signed in."}" to Warn)
+        }
+        if (job?.lite == true && done == null) {
+            work.check?.liteGone?.takeIf { it > 0 }?.let { add("Smaller files: $it of its files are not in this version" to Warn) }
         }
     }
-    Hint("Tap a clone for its options. Install and Save APK build only that one, Remove only takes it off this list. Each new clone asks for its own storage permission the first time you open it.")
-}
-
-@Composable
-private fun Problem(text: String) {
-    if (text.isNotEmpty()) StateText(text, Err)
-}
-
-@Composable
-private fun StateText(text: String, color: Color) =
-    Text(text, color = color, fontSize = MICRO, modifier = Modifier.padding(top = 3.dp))
-
-/** A line of the list; the lit one's options are shown. */
-@Composable
-private fun Item(
-    number: Int, title: String, icon: Ico?, lines: List<String>,
-    buttons: (@Composable () -> Unit)? = null, below: @Composable () -> Unit,
-) {
-    val on = ClonerWork.selected == number
-    Column(
-        Modifier.fillMaxWidth().background(if (on) Surface3 else Color.Transparent)
-            .selectable(on, role = Role.Tab) { ClonerWork.selected = number }
-            .padding(horizontal = 12.dp, vertical = 7.dp),
+    PaneHead(
+        job?.label ?: "Clone ${cloneLetters(n)}",
+        if (job != null) "${job.pkg}, folder ${job.folder ?: "$BASE_FOLDER (shared)"}"
+        else checked.jobs[n]?.exceptionOrNull()?.let(::words).orEmpty(),
+        if (job != null) Fg3 else Err, notes,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(26.dp).background(if (on) Surface4 else Ground, RoundedCornerShape(6.dp)), contentAlignment = Alignment.Center) {
-                val color = if (on) Accent else Fg2
-                if (icon != null) Icon(icon, color, 14.dp)
-                else Box(Modifier.padding(horizontal = 3.dp)) { FitText(cloneLetters(number), color, BODY, fontWeight = FontWeight.Bold, fontFamily = Display) }
-            }
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
-                FitText(title, Fg, BODY, fontWeight = FontWeight.SemiBold)
-                lines.forEach { FitText(it, Fg3, MICRO) }
-            }
-            if (buttons != null) {
-                Spacer(Modifier.width(8.dp))
-                Column(Modifier.width(94.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) { buttons() }
-            }
+        val ready = checked.ok && sourceOk() && !work.running
+        // The key holds the clone: another one's button must not be armed already.
+        val sure = armed == "install $n"
+        HeadButton(if (sure) "Replace?" else "Install", Ico.Copy, 100.dp, if (sure) Err else Fg, ready && there != null && refused.isEmpty()) {
+            if (old == null || confirm("install $n")) work.build(install = true, only = n)
         }
-        below()
+        HeadButton("Save APK", Ico.Download, 106.dp, enabled = ready) { work.build(install = false, only = n) }
+        HeadButton(if (armed == "remove $n") "Off the list?" else "Remove", Ico.X, 112.dp, Err, enabled = checked.jobs.size > 1) {
+            if (confirm("remove $n")) work.remove(n)
+        }
     }
 }
 
-// ---- options ---------------------------------------------------------------
+// ---- right: options --------------------------------------------------------
+
+private val WINDOWS = listOf("regular" to "Regular", "resizable" to "Resizable", "floating" to "Floating")
+private val FOLDERS = listOf("shared" to "Shared", "own" to "Own", "named" to "Named")
+private val ON_OFF = listOf("false" to "Off", "true" to "On")
+
+/** What a folder option means: one of [FOLDERS]. */
+private fun folderKind(value: String?): String? = when (val word = value?.trim()?.lowercase()) {
+    null, "shared", "own" -> word
+    else -> "named"
+}
 
 /** Every option of clone [number], or with 0 those for all clones. */
 @Composable
 private fun Options(number: Int, checked: Checked) {
     val work = ClonerWork
     val all = number == 0
-    val o = if (all) work.set.defaults else work.set.clones[number] ?: return
+    val shared = work.set.defaults
+    val o = if (all) shared else work.set.clones[number] ?: return
     val job = checked.jobs[number]?.getOrNull()
+    val stack = narrow()
     fun put(name: String, value: Any?) = work.edit(number) { if (value == null) it - name else it + (name to value) }
 
-    /** Yes, no, or the same as all; for all clones "no" is what you get without saying so. */
+    /** On, off, or the same as all; for all clones "off" is what you get without saying so. */
     @Composable
-    fun YesNo(name: String) = Choices(
-        listOf("false" to "Off", "true" to "On"), if (all) (o[name] == true).toString() else o[name]?.toString(), !all,
-    ) { v -> put(name, if (v == null || all && v == "false") null else v == "true") }
+    fun OnOff(name: String, label: String, note: String) = SettingRow(label, note, stack) {
+        val usual = (shared[name] == true).toString()
+        Choices(ON_OFF, if (all) usual else o[name]?.toString(), usual, all) { v ->
+            put(name, if (v == null || all && v == "false") null else v == "true")
+        }
+    }
 
+    /** A text that is the usual one, or the same as all, while it is empty. */
     @Composable
-    fun Words(name: String, hint: String, clean: (String) -> String = { it }) = InlineField(
-        o[name] as? String ?: "", hint, number = false, modifier = Modifier.fillMaxWidth(),
-    ) { v -> put(name, clean(v).ifEmpty { null }) }
+    fun Words(name: String, label: String, note: String, hint: String, clean: (String) -> String = { it }) =
+        SettingRow(label, "$note. ${origin(all, name in o, "the usual one")}", stack) {
+            InlineField(o[name] as? String ?: "", hint, number = false, modifier = if (stack) Modifier.fillMaxWidth() else Modifier.width(240.dp)) { v ->
+                put(name, clean(v).ifEmpty { null })
+            }
+        }
 
-    Top(if (all) "Options for all clones" else "Options for clone ${cloneLetters(number)}")
-    key(number, work.loads) {
-        ListCard {
-            Option("Window", "Regular fills the screen. Resizable lets Android show it in split screen. Floating has its own window with a title bar.") {
-                Choices(
-                    listOf("regular" to "Regular", "resizable" to "Resizable", "floating" to "Floating"),
-                    windowOf(o) ?: if (all) "resizable" else null, !all,
-                ) { v -> work.edit(number) { withWindow(it, v) } }
-            }
-            Divider()
-            Option("Executor folder", "For the executor’s scripts and files. Clones with the same folder share them. Own gives a clone one for itself.") {
-                Folder(o["folder"] as? String, all) { put("folder", it) }
-            }
-            Divider()
-            Option("App name", "{} becomes the letter. ${if (all) "Empty: the usual name." else "Empty: same as all."}") {
-                Words("label", if (all) "Astral [{}]" else job?.label ?: "Same as all")
-            }
-            Divider()
-            Option("Package", "{} becomes the letter, and it needs a dot. ${if (all) "Empty: the usual one." else "Empty: same as all."}") {
-                Words("package", if (all) (if (o["floating"] == true) "astral.float{}" else "astral.{}") else job?.pkg ?: "Same as all") { v -> v.filterNot(Char::isWhitespace) }
-            }
-            Divider()
-            Option("Roblox icon", "On keeps Roblox’s icon. Off gives each clone the Astral icon with its number.") { YesNo("keep_icon") }
-            Divider()
-            Option("Smaller files", "Leaves out files that clients can do without. Not tested much.") { YesNo("lite") }
-            Divider()
-            Option("Target SDK", "The Android version the clone says it is made for. ${if (all) "Empty: unchanged." else "Empty: same as all."}") {
-                val same = (work.set.defaults["target_sdk"] as? Int)?.toString()
-                InlineField((o["target_sdk"] as? Int)?.toString() ?: "", if (all || same == null) "Unchanged" else same) { v ->
-                    put("target_sdk", v.take(5).toIntOrNull())
-                }
+    ListCard {
+        SettingRow("Window", "Regular fills the screen, Resizable can go in split screen, Floating has its own title bar", stack) {
+            val usual = windowOf(shared) ?: "resizable"
+            Choices(WINDOWS, if (all) usual else windowOf(o), usual, all) { v -> work.edit(number) { withWindow(it, v) } }
+        }
+        Divider()
+        Words("label", "App name", "{} becomes the letter", if (all) (if (o["floating"] == true) "Astral [{}]*" else "Astral [{}]") else job?.label ?: "Same as all")
+        Divider()
+        Words(
+            "package", "Package", "{} becomes the letter, a dot is needed",
+            if (all) (if (o["floating"] == true) "astral.float{}" else "astral.{}") else job?.pkg ?: "Same as all",
+        ) { v -> v.filterNot(Char::isWhitespace) }
+        Divider()
+        OnOff("keep_icon", "Roblox icon", "Off gives each clone the Astral icon with its number")
+        Divider()
+        SettingRow("Executor folder", "For its scripts and files. Clones with the same folder share them", stack) {
+            Folder(o["folder"] as? String, folderKind(shared["folder"] as? String) ?: "shared", all) { put("folder", it) }
+        }
+        Divider()
+        OnOff("lite", "Smaller files", "Leaves out files that clients can do without. Not tested much")
+        Divider()
+        SettingRow("Target SDK", "The Android version it says it is made for. ${origin(all, "target_sdk" in o, "unchanged")}", stack) {
+            val usual = (shared["target_sdk"] as? Int)?.toString()
+            InlineField((o["target_sdk"] as? Int)?.toString() ?: "", if (all || usual == null) "Unchanged" else usual) { v ->
+                put("target_sdk", v.take(5).toIntOrNull())
             }
         }
     }
 }
 
+/** Where the value of a field comes from, and what it is when left empty. */
+private fun origin(all: Boolean, own: Boolean, usual: String) = when {
+    all -> "Empty: $usual"
+    own -> "Only for this clone. Empty: same as all"
+    else -> "Now the same as all"
+}
+
+/** [Segments] that for one clone begin with "Same as all", which is null, and say what that is. */
 @Composable
-private fun Option(label: String, note: String, control: @Composable () -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 7.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(label, color = Fg, fontSize = BODY, modifier = Modifier.width(96.dp))
-            Spacer(Modifier.width(8.dp))
-            Box(Modifier.weight(1f)) { control() }
-        }
-        Spacer(Modifier.height(3.dp))
-        Text(note, color = Fg3, fontSize = MICRO)
-    }
+private fun Choices(options: List<Pair<String, String>>, current: String?, usual: String, all: Boolean, pick: (String?) -> Unit) {
+    val same = if (all) emptyList() else listOf<Pair<String?, String>>(null to "Same as all: ${options.first { it.first == usual }.second}")
+    Segments(same + options, current, onPick = pick)
 }
 
 /** Shared, own, or a name to type. */
 @Composable
-private fun Folder(value: String?, all: Boolean, put: (String?) -> Unit) {
-    val word = value?.trim()?.lowercase()
+private fun Folder(value: String?, usual: String, all: Boolean, put: (String?) -> Unit) {
+    val kind = folderKind(value)
     // Stays on while someone types "own" on the way to "owner".
-    var naming by remember { mutableStateOf(word != null && word != "shared" && word != "own") }
-    Column {
-        Choices(
-            listOf("shared" to "Shared", "own" to "Own", "named" to "Named"),
-            if (naming) "named" else word ?: if (all) "shared" else null, !all,
-        ) { v ->
+    var naming by remember { mutableStateOf(kind == "named") }
+    Column(horizontalAlignment = if (narrow()) Alignment.Start else Alignment.End) {
+        Choices(FOLDERS, if (naming) "named" else kind ?: if (all) usual else null, usual, all) { v ->
             if (v != "named") put(v) else if (!naming) put("")
             naming = v == "named"
         }
         if (naming) {
-            Spacer(Modifier.height(5.dp))
-            InlineField(value.orEmpty(), "Name, such as Farm", number = false, modifier = Modifier.fillMaxWidth()) { put(it) }
+            Spacer(Modifier.height(6.dp))
+            InlineField(value.orEmpty(), "Name, such as Farm", number = false, modifier = Modifier.width(240.dp)) { put(it) }
         }
     }
 }
 
-/** Equal choices next to each other, the picked one lit. [same] adds "Same as all", which is null. */
-@OptIn(ExperimentalLayoutApi::class)
+// ---- right: the original ---------------------------------------------------
+
 @Composable
-private fun Choices(options: List<Pair<String, String>>, current: String?, same: Boolean, pick: (String?) -> Unit) {
-    val every = (if (same) listOf<Pair<String?, String>>(null to "Same as all") else emptyList()) + options
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        every.forEach { (value, text) ->
-            val on = current == value
-            FitText(
-                text, if (on) Fg else Fg2, META,
-                fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
-                modifier = Modifier.clip(RoundedCornerShape(RADIUS_SM))
-                    .background(if (on) Surface4 else Color.Transparent)
-                    .selectable(on, role = Role.RadioButton) { pick(value) }
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+private fun Original() {
+    val work = ClonerWork
+    val c = work.check
+    val notes = buildList {
+        if (work.lookError.isNotEmpty()) add(work.lookError to Err)
+        if (work.checkError.isNotEmpty()) add("This APK can’t be used. ${work.checkError}" to Err)
+        else if (work.source != null && c == null) add("Checking the APK…" to Fg3)
+        if (c != null) {
+            add(if (isRoblox(c)) "Contains ${c.info.pkg}" to Fg3 else "Contains ${c.info.pkg}, not the original Roblox. Clones of it may not work." to Warn)
+            add(
+                if (c.sameHwid) "Clones keep the HWID of this APK." to Ok
+                else "Clones get another HWID, because this APK is not signed with the test key. They still share one HWID with each other." to Warn,
+            )
+        }
+    }
+    PaneHead("Original APK", "What the clones are made from", notes = notes) {
+        HeadButton("Refresh", Ico.Refresh, 100.dp, enabled = !work.running, busy = work.looking) { work.refresh() }
+    }
+    if (work.sources.isNotEmpty()) {
+        Column(Modifier.fillMaxWidth().panel().padding(7.dp), Arrangement.spacedBy(3.dp)) {
+            work.sources.forEach { SourceRow(it) }
+        }
+    } else if (work.lookError.isEmpty()) {
+        Card(Modifier.fillMaxWidth()) {
+            Text(
+                if (work.looking) "Looking for APKs…" else "No Roblox APK found. Install Roblox or put its APK on this phone, then tap Refresh.",
+                color = Fg2, fontSize = META,
             )
         }
     }
 }
 
-// ---- whole sets ------------------------------------------------------------
+@Composable
+private fun SourceRow(s: CloneSource) {
+    val work = ClonerWork
+    val on = s == work.source
+    Row(
+        Modifier.fillMaxWidth().alpha(if (work.running && !on) 0.38f else 1f).semantics { selected = on }
+            .press(if (on) Chosen else Color.Transparent, enabled = !work.running, role = Role.RadioButton) { work.choose(s) }
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(if (s.app) Ico.Phone else Ico.Download, if (on) AccentSoft else Fg3, 16.dp)
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            FitText(if (s.app) "Installed Roblox" else s.path.substringAfterLast('/'), if (on) Fg else Fg2, BODY, fontWeight = FontWeight.SemiBold)
+            val version = s.version.ifEmpty { if (on) work.check?.info?.versionName.orEmpty() else "" }
+            val day = if (s.changed > 0) DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(s.changed * 1000)) else ""
+            FitText(listOf(if (s.split) "In several parts" else version, "${mb(s.bytes)} MB", day).filter { it.isNotEmpty() }.joinToString(", "), Fg3, META)
+            Text(if (s.app) s.pkg else s.path.substringBeforeLast('/').removePrefix("/storage/emulated/0/").removePrefix("/sdcard/"), color = Fg3, fontSize = MICRO)
+        }
+        if (on) Icon(Ico.Check, AccentSoft, 16.dp)
+    }
+}
+
+// ---- right: a whole new list -----------------------------------------------
 
 @Composable
 private fun QuickSet() {
@@ -447,48 +502,34 @@ private fun QuickSet() {
     var prefix by remember(now) { mutableStateOf(now) }
     var error by remember { mutableStateOf("") }
     val (armed, confirm) = rememberConfirm()
-    Top("Quick set")
-    Card(Modifier.fillMaxWidth(), padding = 12.dp) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            @Composable
-            fun field(label: String, value: String, hint: String, number: Boolean, modifier: Modifier, set: (String) -> Unit) = Column(modifier) {
-                FitText(label, Fg3, MICRO)
-                Spacer(Modifier.height(3.dp))
-                InlineField(value, hint, number, modifier = Modifier.fillMaxWidth()) { set(it); error = "" }
-            }
-            field("How many", count, "3", true, Modifier.weight(1f)) { count = it.take(3) }
-            field("First letter", first, "A", false, Modifier.weight(1f)) { first = it.trim().uppercase().take(2) }
-            field("Package starts with", prefix, "Usual", false, Modifier.weight(1.7f)) { v -> prefix = v.filterNot(Char::isWhitespace) }
-        }
-        if (error.isNotEmpty()) Text(error, color = Err, fontSize = MICRO, modifier = Modifier.padding(top = 5.dp))
-        Spacer(Modifier.height(8.dp))
+    val notes = buildList {
+        if (error.isNotEmpty()) add(error to Err)
+        if (prefix != now) add("Another package makes these clones new apps next to the installed ones." to Warn)
+    }
+    PaneHead("Quick set", "Replaces the clones in the list. The options for all clones stay.", notes = notes) {
         val sure = armed == "set"
-        GroupButton(if (sure) "Tap again to replace the list" else "Make this list", Ico.Grid, META, Modifier.fillMaxWidth().height(32.dp), if (sure) Err else Fg) {
-            if (!confirm("set")) return@GroupButton
+        HeadButton(if (sure) "Replace the list?" else "Make this list", Ico.Grid, 150.dp, if (sure) Err else Fg) {
+            if (!confirm("set")) return@HeadButton
             error = runCatching {
                 val o = work.set.defaults
-                work.replace(quickSet(count.toIntOrNull() ?: 0, cloneNumber(first.ifEmpty { "A" }), prefix.ifEmpty { null }.takeIf { prefix != now }, if (prefix.isEmpty() && now.isNotEmpty()) o - "package" else o))
+                work.replace(
+                    quickSet(
+                        count.toIntOrNull() ?: 0, cloneNumber(first.ifEmpty { "A" }), prefix.ifEmpty { null }.takeIf { prefix != now },
+                        if (prefix.isEmpty() && now.isNotEmpty()) o - "package" else o,
+                    ),
+                )
             }.exceptionOrNull()?.let(::words).orEmpty()
         }
-        Spacer(Modifier.height(5.dp))
-        if (prefix != now) Text("The packages change, so these clones are new apps next to the installed ones.", color = Warn, fontSize = MICRO)
-        Text("Replaces the clones in the list. The options for all clones stay.", color = Fg3, fontSize = MICRO)
     }
-}
-
-@Composable
-private fun SettingsFile() {
-    val (armed, confirm) = rememberConfirm()
-    Top("Settings file")
-    Card(Modifier.fillMaxWidth(), padding = 12.dp) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val sure = armed == "load"
-            GroupButton(if (sure) "Sure?" else "Load", Ico.Refresh, META, Modifier.weight(1f).height(32.dp), if (sure) Err else Fg) {
-                if (confirm("load")) ClonerWork.loadFile()
-            }
-            GroupButton("Save", Ico.Download, META, Modifier.weight(1f).height(32.dp)) { ClonerWork.saveFile() }
+    ListCard {
+        SettingRow("How many clones") { InlineField(count, "3") { count = it.take(3); error = "" } }
+        Divider()
+        SettingRow("First letter", "The others follow in order, up to ZZ") {
+            InlineField(first, "A", number = false) { first = it.trim().uppercase().take(2); error = "" }
         }
-        Spacer(Modifier.height(5.dp))
-        Text("Download/clones.json, the same file AppCloner uses on the PC. Changes here are kept in Monke without it.", color = Fg3, fontSize = MICRO)
+        Divider()
+        SettingRow("Package starts with", "The letter comes after it. Empty: the usual one", narrow()) {
+            InlineField(prefix, "Usual", number = false, modifier = Modifier.width(240.dp)) { v -> prefix = v.filterNot(Char::isWhitespace); error = "" }
+        }
     }
 }

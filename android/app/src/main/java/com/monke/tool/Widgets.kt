@@ -1,6 +1,5 @@
 package com.monke.tool
 
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.CornerRadius
@@ -8,9 +7,13 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,6 +24,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -50,9 +54,11 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -66,35 +72,31 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
-private val PanelFill = Brush.linearGradient(listOf(Color(0xFF181B21), Color(0xFF101216)))
-/** Fill of a normal button and of the main one. */
-private val RaisedFill = Surface3
-private val AccentFill = Accent
-
-/** The surface of a card. A coloured [edge] glows, by [glow] of its strength. */
-internal fun Modifier.panel(edge: Color? = null, glow: Float = 1f): Modifier {
-    val shape = RoundedCornerShape(RADIUS)
-    val rings = if (edge == null || glow <= 0f) this else drawBehind {
-        // A few soft rings: far cheaper than a real blur on six cards.
-        for (i in 1..4) {
-            val d = i * 1.5.dp.toPx()
-            drawRoundRect(
-                edge.copy(alpha = 0.16f * glow / i), Offset(-d, -d), Size(size.width + 2 * d, size.height + 2 * d),
-                CornerRadius(RADIUS.toPx() + d), Stroke(1.5.dp.toPx()),
-            )
-        }
-    }
-    return rings.clip(shape).background(PanelFill).border(1.dp, edge ?: Line, shape)
-}
+/** The surface of a card: one shade over the scene, no line around it. */
+internal fun Modifier.panel(): Modifier = clip(RoundedCornerShape(RADIUS)).background(Panel)
 
 /**
- * The surface of a button: one flat shade and a hairline. Drawn in one pass
- * behind the content, so the fill can never miss an invalidation.
+ * Something to press: it answers in the same frame, a little smaller and lighter, whatever the
+ * press has to wait for. [fill] may be transparent. [end] makes it a gradient.
  */
-private fun Modifier.raised(fill: Color = RaisedFill, edge: Color = Line): Modifier = drawBehind {
-    val r = CornerRadius(RADIUS_SM.toPx())
-    drawRoundRect(fill, cornerRadius = r)
-    drawRoundRect(edge, cornerRadius = r, style = Stroke(1.dp.toPx()))
+@Composable
+internal fun Modifier.press(
+    fill: Color = Raised, end: Color = fill, radius: Dp = RADIUS_SM,
+    enabled: Boolean = true, role: Role? = Role.Button, label: String? = null, onClick: () -> Unit,
+): Modifier {
+    val touch = remember { MutableInteractionSource() }
+    val down by touch.collectIsPressedAsState()
+    val size = animateFloatAsState(if (down) 0.97f else 1f, tween(80), label = "press")
+    val named = if (label != null) semantics { contentDescription = label } else this
+    return named.graphicsLayer {
+        scaleX = size.value
+        scaleY = size.value
+    }.drawBehind {
+        val r = CornerRadius(radius.toPx())
+        if (end == fill) drawRoundRect(fill, cornerRadius = r)
+        else drawRoundRect(Brush.horizontalGradient(listOf(fill, end)), cornerRadius = r)
+        if (down) drawRoundRect(Color.White.copy(alpha = 0.09f), cornerRadius = r)
+    }.clickable(touch, null, enabled, role = role, onClick = onClick)
 }
 
 /** Makes what is too wide smaller instead of cutting it off. */
@@ -132,7 +134,7 @@ internal fun Brand(compact: Boolean = false) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Mark(if (compact) 24.dp else 26.dp)
         Spacer(Modifier.width(10.dp))
-        Text("Monke Tool", color = Fg, fontSize = 18.sp, fontFamily = Display, fontWeight = FontWeight.Bold)
+        Text("Monke Tool", color = Fg, fontSize = 18.sp, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -143,7 +145,7 @@ internal fun PageHeader(title: String, subtitle: String = "", trailing: @Composa
     val compact = LocalWidthClass.current == WidthClass.Compact
     if (compact) {
         Column(Modifier.fillMaxWidth()) {
-            Text(title, color = Fg, fontSize = TITLE, fontFamily = Display, fontWeight = FontWeight.Bold)
+            FitText(title, Fg, PAGE, fontWeight = FontWeight.Bold)
             if (subtitle.isNotEmpty()) Text(subtitle, color = Fg3, fontSize = META)
             Spacer(Modifier.height(8.dp))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { trailing() }
@@ -151,7 +153,7 @@ internal fun PageHeader(title: String, subtitle: String = "", trailing: @Composa
     } else {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(title, color = Fg, fontSize = TITLE, fontFamily = Display, fontWeight = FontWeight.Bold)
+                FitText(title, Fg, PAGE, fontWeight = FontWeight.Bold)
                 if (subtitle.isNotEmpty()) Text(subtitle, color = Fg3, fontSize = META)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) { trailing() }
@@ -162,9 +164,7 @@ internal fun PageHeader(title: String, subtitle: String = "", trailing: @Composa
 @Composable
 internal fun Card(modifier: Modifier = Modifier, padding: Dp = 14.dp, content: @Composable () -> Unit) {
     Box(
-        modifier
-            .panel()
-            .padding(padding),
+        modifier.panel().padding(padding),
     ) {
         Column { content() }
     }
@@ -179,7 +179,7 @@ internal fun ListCard(modifier: Modifier = Modifier, content: @Composable () -> 
 @Composable
 internal fun Section(title: String, subtitle: String = "") {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(title, color = Fg, fontSize = SUBTITLE, fontFamily = Display, fontWeight = FontWeight.Bold)
+        Text(title, color = Fg, fontSize = SUBTITLE, fontWeight = FontWeight.Bold)
         if (subtitle.isNotEmpty()) {
             Spacer(Modifier.width(8.dp))
             Text(subtitle, color = Fg3, fontSize = META)
@@ -189,7 +189,7 @@ internal fun Section(title: String, subtitle: String = "") {
 
 @Composable
 internal fun Divider() {
-    Box(Modifier.fillMaxWidth().height(1.dp).background(Line))
+    Box(Modifier.fillMaxWidth().height(1.dp).background(Hair))
 }
 
 @Composable
@@ -212,66 +212,48 @@ internal fun Spinner(color: Color, size: Dp = 14.dp) {
     CircularProgressIndicator(modifier = Modifier.size(size), color = color, strokeWidth = 2.dp, trackColor = Color.Transparent)
 }
 
-/** Big call-to-action (Start / Stop monitoring). */
+/** The one main action of a page: Start, Build. [danger]: Stop. */
 @Composable
 internal fun PrimaryButton(
-    text: String,
-    icon: Ico,
-    danger: Boolean,
-    busy: Boolean,
-    modifier: Modifier = Modifier,
+    text: String, icon: Ico, danger: Boolean, busy: Boolean, modifier: Modifier = Modifier, enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val fg = if (danger) Err else OnAccent
     Row(
-        modifier
-            .heightIn(min = 38.dp)
-            .raised(if (danger) Err.copy(alpha = 0.15f) else AccentFill, if (danger) Err.copy(alpha = 0.35f) else Accent)
-            .clickable(enabled = !busy, role = Role.Button) { onClick() }
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
+        modifier.heightIn(min = 34.dp).alpha(if (enabled) 1f else 0.38f)
+            .press(if (danger) ErrBack else Accent, if (danger) ErrBack else AccentDeep, enabled = enabled && !busy, onClick = onClick)
+            .padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
     ) {
-        if (busy) Spinner(fg) else Icon(icon, fg, 16.dp)
-        Spacer(Modifier.width(8.dp))
-        FitText(text, fg, BODY, fontWeight = FontWeight.SemiBold)
+        if (busy) Spinner(fg) else Icon(icon, fg, 15.dp)
+        Spacer(Modifier.width(7.dp))
+        FitText(text, fg, BODY, fontWeight = FontWeight.Bold)
     }
 }
 
+/** An ordinary button. [quiet]: without a surface until it is pressed. */
 @Composable
 internal fun GhostButton(
-    text: String,
-    icon: Ico? = null,
-    color: Color = Fg,
-    busy: Boolean = false,
-    enabled: Boolean = true,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
+    text: String, icon: Ico? = null, color: Color = Fg, busy: Boolean = false, enabled: Boolean = true,
+    modifier: Modifier = Modifier, quiet: Boolean = false, onClick: () -> Unit,
 ) {
     Row(
-        modifier
-            .heightIn(min = 36.dp)
-            .raised()
-            .clickable(enabled = enabled && !busy, role = Role.Button) { onClick() }
-            .alpha(if (enabled) 1f else 0.45f)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
+        modifier.heightIn(min = 34.dp).alpha(if (enabled) 1f else 0.38f)
+            .press(if (quiet) Color.Transparent else Raised, enabled = enabled && !busy, onClick = onClick)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
     ) {
-        if (busy) {
-            Spinner(color)
-            Spacer(Modifier.width(7.dp))
-        } else if (icon != null) {
-            Icon(icon, color, 15.dp)
+        if (busy || icon != null) {
+            if (busy) Spinner(color) else if (icon != null) Icon(icon, color, 15.dp)
             Spacer(Modifier.width(7.dp))
         }
-        FitText(text, color, BODY, fontWeight = FontWeight.Medium)
+        FitText(text, color, BODY, fontWeight = FontWeight.SemiBold)
     }
 }
 
 /**
- * One of a group of buttons; the word always shows. [start]: icons and words
- * line up at the left. [main]: the page's one yellow action.
+ * One of a group of buttons; the word always shows, the caller gives the height. [start]: icons
+ * and words line up at the left. [main]: the one main action of its card.
  */
 @Composable
 internal fun GroupButton(
@@ -280,15 +262,16 @@ internal fun GroupButton(
     start: Boolean = false, main: Boolean = false, onClick: () -> Unit,
 ) {
     val fg = if (main) OnAccent else color
+    val small = fontSize == MICRO
     Row(
-        modifier.raised(if (main) AccentFill else RaisedFill, if (main) Accent else Line)
-            .clickable(enabled = enabled && !busy, role = Role.Button, onClick = onClick)
-            .alpha(if (enabled) 1f else 0.38f).padding(horizontal = if (start) 10.dp else 5.dp),
+        modifier.alpha(if (enabled) 1f else 0.38f)
+            .press(if (main) Accent else Raised, if (main) AccentDeep else Raised, if (small) RADIUS_XS else RADIUS_SM, enabled && !busy, onClick = onClick)
+            .padding(horizontal = if (start) 10.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = if (start) Arrangement.Start else Arrangement.Center,
     ) {
-        val size = if (fontSize == MICRO) 13.dp else 15.dp
+        val size = if (small) 13.dp else 15.dp
         if (busy) Spinner(fg, size) else Icon(icon, fg, size)
-        Spacer(Modifier.width(if (start) 9.dp else 6.dp))
+        Spacer(Modifier.width(if (start) 8.dp else 6.dp))
         FitText(text, fg, fontSize, fontWeight = FontWeight.SemiBold)
     }
 }
@@ -297,13 +280,76 @@ internal fun GroupButton(
 @Composable
 internal fun IconAction(icon: Ico, label: String, color: Color = Fg, enabled: Boolean = true, back: Color = Color.Transparent, onClick: () -> Unit) {
     Box(
-        Modifier.size(32.dp).clip(RoundedCornerShape(RADIUS_SM))
-            .background(back)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = label }
-            .alpha(if (enabled) 1f else 0.4f),
+        Modifier.size(34.dp).alpha(if (enabled) 1f else 0.38f).press(back, enabled = enabled, label = label, onClick = onClick),
         contentAlignment = Alignment.Center,
-    ) { Icon(icon, color, 15.dp) }
+    ) { Icon(icon, color, 16.dp) }
+}
+
+/** Two or more equal choices in one bar; the chosen one is lit. Wraps when it has no room. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun <T> Segments(options: List<Pair<T, String>>, current: T, modifier: Modifier = Modifier, enabled: Boolean = true, onPick: (T) -> Unit) {
+    FlowRow(modifier.background(Raised, RoundedCornerShape(RADIUS_SM)).padding(3.dp).alpha(if (enabled) 1f else 0.38f)) {
+        options.forEach { (value, text) ->
+            val on = value == current
+            Box(
+                Modifier.height(28.dp).semantics { selected = on }
+                    .press(if (on) ChosenHigh else Color.Transparent, radius = RADIUS_XS, enabled = enabled, role = Role.RadioButton) { onPick(value) }
+                    .padding(horizontal = 11.dp),
+                contentAlignment = Alignment.Center,
+            ) { FitText(text, if (on) Fg else Fg2, META, fontWeight = FontWeight.SemiBold) }
+        }
+    }
+}
+
+/** A row of the list on the left of a two-pane page; [on] is the one shown on the right. */
+@Composable
+internal fun PaneRow(
+    text: String, on: Boolean, modifier: Modifier = Modifier, icon: Ico? = null,
+    second: String = "", secondColor: Color = Fg3, onClick: () -> Unit,
+) {
+    Row(
+        modifier.heightIn(min = if (second.isEmpty()) 38.dp else 44.dp).semantics { selected = on }
+            .press(if (on) Chosen else Color.Transparent, role = Role.Tab, onClick = onClick)
+            .drawBehind {
+                if (on) drawRoundRect(AccentSoft, Offset(0f, size.height * 0.26f), Size(3.dp.toPx(), size.height * 0.48f), CornerRadius(2.dp.toPx()))
+            }
+            .padding(horizontal = 12.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (icon != null) {
+            Icon(icon, if (on) AccentSoft else Fg3, 16.dp)
+            Spacer(Modifier.width(10.dp))
+        }
+        Column {
+            FitText(text, if (on) Fg else Fg2, BODY, fontWeight = FontWeight.SemiBold)
+            if (second.isNotEmpty()) FitText(second, secondColor, MICRO)
+        }
+    }
+}
+
+/**
+ * A list and what is chosen in it: side by side, each scrolling on its own, or on a narrow screen
+ * the list as a wrapping row above the content.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun TwoPanes(listWidth: Dp, list: @Composable () -> Unit, content: @Composable () -> Unit) {
+    if (LocalWidthClass.current == WidthClass.Compact) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 12.dp)) {
+            FlowRow(Modifier.fillMaxWidth().panel().padding(6.dp), Arrangement.spacedBy(4.dp), Arrangement.spacedBy(4.dp)) { list() }
+            Spacer(Modifier.height(10.dp))
+            content()
+        }
+    } else {
+        Row(Modifier.fillMaxSize().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                Modifier.width(listWidth).fillMaxHeight().panel().verticalScroll(rememberScrollState()).padding(7.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) { list() }
+            Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState())) { content() }
+        }
+    }
 }
 
 /** Two-tap confirmation: the first tap arms the button for 3 s. */
@@ -329,7 +375,7 @@ internal fun rememberConfirm(): Pair<String?, (String) -> Boolean> {
 
 @Composable
 internal fun Switch(on: Boolean) {
-    val track by animateColorAsState(if (on) Accent else Surface4, label = "track")
+    val track by animateColorAsState(if (on) Accent else Raised, label = "track")
     val thumb by animateColorAsState(if (on) OnAccent else Fg2, label = "thumb")
     val bias by animateFloatAsState(if (on) 1f else -1f, label = "bias")
     Box(
@@ -353,26 +399,24 @@ internal fun Banner(
     Row(
         modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(RADIUS))
-            .background(color.copy(alpha = 0.08f))
-            .border(1.dp, color.copy(alpha = 0.35f), RoundedCornerShape(RADIUS))
-            .padding(14.dp),
+            .panel()
+            .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(Ico.Alert, color, 18.dp)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(title, color = color, fontSize = BODY, fontWeight = FontWeight.SemiBold)
+            Text(title, color = Fg, fontSize = BODY, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(2.dp))
             Text(body, color = Fg2, fontSize = META)
             if (compact && action != null) {
                 Spacer(Modifier.height(10.dp))
-                GhostButton(action, color = color, onClick = onAction)
+                GhostButton(action, onClick = onAction)
             }
         }
         if (!compact && action != null) {
             Spacer(Modifier.width(12.dp))
-            GhostButton(action, color = color, onClick = onAction)
+            GhostButton(action, onClick = onAction)
         }
     }
 }
@@ -417,16 +461,16 @@ internal fun SettingRow(
     }.padding(horizontal = 14.dp, vertical = 10.dp)
     if (stack) {
         Column(base) {
-            Text(label, color = Fg, fontSize = BODY)
-            if (description.isNotEmpty()) Text(description, color = Fg3, fontSize = MICRO)
+            Text(label, color = Fg, fontSize = BODY, fontWeight = FontWeight.SemiBold)
+            if (description.isNotEmpty()) Text(description, color = Fg3, fontSize = META)
             Spacer(Modifier.height(8.dp))
             control()
         }
     } else {
         Row(base, verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(label, color = Fg, fontSize = BODY)
-                if (description.isNotEmpty()) Text(description, color = Fg3, fontSize = MICRO)
+                Text(label, color = Fg, fontSize = BODY, fontWeight = FontWeight.SemiBold)
+                if (description.isNotEmpty()) Text(description, color = Fg3, fontSize = META)
             }
             Spacer(Modifier.width(14.dp))
             control()
@@ -447,9 +491,8 @@ internal fun InlineField(
     Row(
         modifier
             .heightIn(min = 34.dp)
-            .background(Ground, RoundedCornerShape(8.dp))
-            .border(1.dp, LineStrong, RoundedCornerShape(8.dp))
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .background(Raised, RoundedCornerShape(RADIUS_SM))
+            .padding(horizontal = 11.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         BasicTextField(
@@ -457,7 +500,7 @@ internal fun InlineField(
             onValueChange = { v -> onChange(if (number) v.filter { it.isDigit() } else v) },
             singleLine = true,
             textStyle = TextStyle(color = Fg, fontSize = BODY),
-            cursorBrush = SolidColor(Accent),
+            cursorBrush = SolidColor(AccentSoft),
             keyboardOptions = KeyboardOptions(keyboardType = if (number) KeyboardType.Number else KeyboardType.Text),
             modifier = Modifier.weight(1f),
             decorationBox = { inner ->

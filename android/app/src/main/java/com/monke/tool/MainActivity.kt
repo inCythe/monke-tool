@@ -47,6 +47,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -64,10 +65,9 @@ class MainActivity : ComponentActivity() {
         Thread { runCatching { Native.ensureDisplay() } }.apply { isDaemon = true }.start()
         // Monitoring only starts when asked to: opening the app never picks a
         // leftover session back up on its own.
-        val startOnOpen = runCatching {
-            org.json.JSONObject(Native.configJson()).optBoolean("start_on_open", false)
-        }.getOrDefault(false)
-        if (startOnOpen) MonkeService.start(this)
+        val cfg = runCatching { org.json.JSONObject(Native.configJson()) }.getOrNull()
+        if (cfg != null) Style.load(cfg)
+        if (cfg?.optBoolean("start_on_open", false) == true) MonkeService.start(this)
         setContent { MonkeTheme { App() } }
     }
 
@@ -310,6 +310,7 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
             showBar = cfg?.optBoolean("show_countdown_bar", true) ?: true
             dimClosed = cfg?.optBoolean("dim_closed_cards", true) ?: true
             Screens.pictureWidth = cardPicturePx
+            if (cfg != null) Style.load(cfg)
             publish(s, a, o, err)
         }
     }
@@ -340,7 +341,6 @@ private fun App() {
     val model = remember { AppModel.get(ctx) }
     var tab by remember { mutableStateOf(Tab.Clients) }
     var opened by remember { mutableStateOf<String?>(null) }
-    var navCollapsed by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
@@ -381,7 +381,7 @@ private fun App() {
             while (true) {
                 // The dark page behind an opened client needs no new pictures.
                 val every = model.cardRefreshMs
-                if (every > 0 && MainActivity.shown && opened == null) {
+                if (every > 0 && model.showPictures && MainActivity.shown && opened == null) {
                     val live = model.clients.filter { it.open && !it.outside }
                     Screens.refresh(live.map { it.pkg }.toSet())
                     delay(every)
@@ -407,206 +407,44 @@ private fun App() {
         }
     }
 
-    BoxWithConstraints(Modifier.fillMaxSize().background(Ground)) {
+    val show = { t: Tab ->
+        opened = null
+        tab = t
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().background(Chrome)) {
         val wc = widthClassOf(maxWidth)
-        val short = maxHeight < 600.dp
-        // The full sidebar needs about 450 dp.
-        val low = maxHeight < 480.dp
-        CompositionLocalProvider(LocalWidthClass provides wc, LocalShort provides short) {
-            val page: @Composable () -> Unit = {
-                when (tab) {
-                    Tab.Clients -> ClientsPage(model) { opened = it }
-                    Tab.Cloner -> ClonerPage()
-                    Tab.Settings -> SettingsPage(model)
-                    Tab.Activity -> ActivityPage(model)
-                }
-            }
-            when (wc) {
-                WidthClass.Compact -> Column(Modifier.fillMaxSize()) {
-                    TopBar(model)
-                    PageFrame(Modifier.weight(1f), page)
-                    BottomNav(tab) { tab = it }
-                }
-                WidthClass.Medium -> Row(Modifier.fillMaxSize()) {
-                    Sidebar(model, tab, collapsed = true, canCollapse = false, onToggle = {}) { tab = it }
-                    PageFrame(Modifier.weight(1f), page)
-                }
-                WidthClass.Expanded -> Row(Modifier.fillMaxSize()) {
-                    Sidebar(model, tab, collapsed = navCollapsed || low, canCollapse = !low, onToggle = { navCollapsed = it }) { tab = it }
-                    PageFrame(Modifier.weight(1f), page)
-                }
-            }
-            model.clients.find { it.pkg == opened }?.let { ClientPreview(model, it, maxWidth, maxHeight, { p -> opened = p }) { opened = null } }
-            NoticeHost(model, Modifier.align(Alignment.BottomCenter).padding(bottom = if (wc == WidthClass.Compact) 72.dp else 20.dp))
-        }
-    }
-}
-
-/** Content area: side padding by width class, capped width on huge screens. */
-@Composable
-private fun PageFrame(modifier: Modifier, content: @Composable () -> Unit) {
-    val wc = LocalWidthClass.current
-    val short = LocalShort.current
-    val h = 12.dp
-    val v = if (short) 10.dp else 16.dp
-    Box(modifier.fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
-        Box(Modifier.widthIn(max = 1180.dp).fillMaxSize().padding(start = h, end = h, top = v)) {
-            content()
-        }
-    }
-}
-
-@Composable
-private fun StatusLine(model: AppModel) {
-    val running = model.running
-    val label = when {
-        model.transition == true -> "Starting…"
-        model.transition == false -> "Stopping…"
-        running -> "Monitoring ${fmtSession(model.stat.uptimeSecs)}"
-        else -> "Monitoring is off"
-    }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Dot(if (model.transition != null) Info else if (running) Ok else Fg3)
-        Spacer(Modifier.width(8.dp))
-        FitText(label, Fg2, META)
-    }
-}
-
-@Composable
-private fun TopBar(model: AppModel) {
-    val label = when {
-        model.transition == true -> "Starting…"
-        model.transition == false -> "Stopping…"
-        model.running -> "Monitoring ${fmtSession(model.stat.uptimeSecs)}"
-        else -> "Off"
-    }
-    Row(
-        Modifier.fillMaxWidth().background(Surface1).padding(horizontal = 12.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Mark(20.dp)
-        Spacer(Modifier.width(8.dp))
-        Text("Monke Tool", color = Fg, fontSize = BODY, fontFamily = Display, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.weight(1f))
-        Dot(if (model.transition != null) Info else if (model.running) Ok else Fg3, 7.dp)
-        Spacer(Modifier.width(6.dp))
-        Text(label, color = Fg3, fontSize = MICRO, maxLines = 1)
-    }
-    Divider()
-}
-
-@Composable
-private fun BottomNav(selected: Tab, onSelect: (Tab) -> Unit) {
-    Column(Modifier.fillMaxWidth().background(Surface1)) {
-        Divider()
-        Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
-            Tab.entries.forEach { t ->
-                val on = t == selected
-                Column(
-                    Modifier.weight(1f).fillMaxHeight().clickable(role = Role.Tab) { onSelect(t) },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Box(
-                        Modifier.clip(RoundedCornerShape(12.dp)).background(if (on) Surface3 else Surface1)
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
-                    ) {
-                        Icon(t.icon, if (on) Accent else Fg3, 20.dp)
+        CompositionLocalProvider(LocalWidthClass provides wc, LocalShort provides (maxHeight < 600.dp)) {
+            val client = model.clients.find { it.pkg == opened }
+            // The chosen client's tile goes back to the page.
+            val choose = { pkg: String -> opened = if (opened == pkg) null else pkg }
+            val page: @Composable (Modifier) -> Unit = { m ->
+                BoxWithConstraints(m.clip(if (wc == WidthClass.Compact) RectangleShape else RoundedCornerShape(topStart = RADIUS_PAGE))) {
+                    Scene()
+                    Box(Modifier.fillMaxSize().padding(start = 12.dp, end = 12.dp, top = 10.dp)) {
+                        when (tab) {
+                            Tab.Clients -> ClientsPage(model) { opened = it }
+                            Tab.Cloner -> ClonerPage()
+                            Tab.Settings -> SettingsPage(model)
+                            Tab.Activity -> ActivityPage(model)
+                        }
                     }
-                    Spacer(Modifier.height(3.dp))
-                    FitText(t.label, if (on) Fg else Fg3, MICRO, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
+                    if (client != null) ClientPreview(model, client, maxWidth, maxHeight) { opened = null }
+                    NoticeHost(model, Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp))
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun Sidebar(
-    model: AppModel,
-    selected: Tab,
-    collapsed: Boolean,
-    canCollapse: Boolean,
-    onToggle: (Boolean) -> Unit,
-    onSelect: (Tab) -> Unit,
-) {
-    Column(
-        Modifier.width(if (collapsed) 58.dp else 200.dp).fillMaxHeight().background(Surface1).animateContentSize()
-            .padding(horizontal = if (collapsed) 10.dp else 12.dp, vertical = 14.dp),
-        horizontalAlignment = if (collapsed) Alignment.CenterHorizontally else Alignment.Start,
-    ) {
-        if (collapsed) {
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Mark(30.dp) }
-        } else {
-            Box(Modifier.padding(horizontal = 6.dp, vertical = 2.dp)) { Brand() }
-        }
-        Spacer(Modifier.height(18.dp))
-        Tab.entries.forEach { t ->
-            val on = t == selected
-            Row(
-                Modifier.fillMaxWidth().height(38.dp).clip(RoundedCornerShape(RADIUS_SM))
-                    .background(if (on) Surface3 else Surface1)
-                    .clickable(role = Role.Tab) { onSelect(t) }
-                    .semantics { if (collapsed) contentDescription = t.label }
-                    .padding(horizontal = if (collapsed) 0.dp else 10.dp),
-                horizontalArrangement = if (collapsed) Arrangement.Center else Arrangement.Start,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(t.icon, if (on) Accent else Fg3, 18.dp)
-                if (!collapsed) {
-                    Spacer(Modifier.width(11.dp))
-                    FitText(t.label, if (on) Fg else Fg2, BODY, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
+            Column(Modifier.fillMaxSize()) {
+                TopBar(model, tab, show)
+                if (wc == WidthClass.Compact) {
+                    ClientTiles(model, opened, rail = false, choose)
+                    page(Modifier.weight(1f).fillMaxWidth())
+                    BottomNav(tab, show)
+                } else {
+                    Row(Modifier.weight(1f)) {
+                        ClientTiles(model, opened, rail = true, choose)
+                        page(Modifier.weight(1f).fillMaxHeight())
+                    }
                 }
             }
-            Spacer(Modifier.height(4.dp))
-        }
-        Spacer(Modifier.weight(1f))
-        if (collapsed) {
-            Dot(if (model.transition != null) Info else if (model.running) Ok else Fg3, 9.dp)
-            Spacer(Modifier.height(10.dp))
-        } else {
-            Box(Modifier.padding(horizontal = 10.dp)) { StatusLine(model) }
-            Spacer(Modifier.height(10.dp))
-        }
-        if (canCollapse) {
-            Box(
-                Modifier.fillMaxWidth().height(34.dp).clip(RoundedCornerShape(RADIUS_SM)).background(Surface2)
-                    .clickable(role = Role.Button) { onToggle(!collapsed) }
-                    .semantics { contentDescription = if (collapsed) "Show menu labels" else "Hide menu labels" },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Ico.Panel, Fg2, 17.dp)
-            }
-        }
-    }
-}
-
-@Composable
-private fun NoticeHost(model: AppModel, modifier: Modifier) {
-    val n = model.notice
-    LaunchedEffect(n?.id) {
-        if (n != null) {
-            delay(if (n.error) 6_000 else 3_500)
-            if (model.notice?.id == n.id) model.notice = null
-        }
-    }
-    AnimatedVisibility(
-        visible = n != null,
-        modifier = modifier,
-        enter = fadeIn() + slideInVertically { it / 2 },
-        exit = fadeOut() + slideOutVertically { it / 2 },
-    ) {
-        val shown = n ?: return@AnimatedVisibility
-        val color = if (shown.error) Err else Ok
-        Row(
-            Modifier.padding(horizontal = 16.dp).widthIn(max = 560.dp).clip(RoundedCornerShape(RADIUS_SM))
-                .background(Surface3).border(1.dp, color.copy(alpha = 0.4f), RoundedCornerShape(RADIUS_SM))
-                .clickable { model.notice = null }.padding(horizontal = 14.dp, vertical = 11.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(if (shown.error) Ico.Alert else Ico.Check, color, 16.dp)
-            Spacer(Modifier.width(10.dp))
-            Text(shown.text, color = Fg, fontSize = META)
         }
     }
 }

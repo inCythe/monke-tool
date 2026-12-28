@@ -272,6 +272,10 @@ pub struct Config {
     pub show_card_pictures: bool,
     pub show_countdown_bar: bool,
     pub dim_closed_cards: bool,
+    /// Accent colour of the app, a name from `Theme.kt`.
+    pub accent: String,
+    /// What is behind the pages: `leaves` or `plain`.
+    pub background: String,
     /// Order accounts are launched in: `listed`, `abc` or `reverse`.
     pub launch_order: String,
     /// Seconds to wait before the first launch of a fresh start.
@@ -334,6 +338,8 @@ impl Default for Config {
             show_card_pictures: true,
             show_countdown_bar: true,
             dim_closed_cards: true,
+            accent: "violet".to_string(),
+            background: "leaves".to_string(),
             launch_order: "listed".to_string(),
             start_delay_s: 0,
             rejoin_cooldown_s: 15,
