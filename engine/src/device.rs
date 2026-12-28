@@ -1266,6 +1266,27 @@ pub fn detect_autoexec_dirs(cfg: &Config, pad_code: &str) -> Vec<String> {
             !l.is_empty() && (l.starts_with("/storage/emulated/0") || l.starts_with("/sdcard"))
         })
         .collect();
+    // Known folders, in case the scan misses a name with a space in it.
+    let known = [
+        "/storage/emulated/0/Arceus X/Autoexec",
+        "/storage/emulated/0/Arceus X/autoexec",
+        "/storage/emulated/0/AutoExec",
+        "/storage/emulated/0/Delta/Autoexec",
+        "/storage/emulated/0/Delta/autoexec",
+        "/storage/emulated/0/Delta Executor/Autoexec",
+        "/storage/emulated/0/Delta X/Autoexec",
+    ];
+    let probe = known
+        .iter()
+        .map(|p| format!("[ -d '{p}' ] && echo '{p}'"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    for l in run_script(cfg, pad_code, &probe).unwrap_or_default().lines() {
+        let l = l.trim();
+        if !l.is_empty() {
+            dirs.push(l.to_string());
+        }
+    }
     dirs.sort();
     dirs.dedup();
     dirs

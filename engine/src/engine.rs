@@ -780,6 +780,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
     let mut low_mem: std::collections::HashMap<i64, u32> =
         std::collections::HashMap::new();
     let mut last_health = Instant::now() - Duration::from_secs(60);
+    let mut last_scripts = Instant::now() - Duration::from_secs(60);
     let log_events = crate::device::spawn_logcat_events(&cfg, stop.clone());
     // Account sync (storage scan) runs on its own thread so a slow shell call
     // never delays the monitor loop.
@@ -920,6 +921,25 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
 
         // Slow health snapshot (focus, wakefulness, memory) every 30 s,
         // sampled off-thread so the probe loop never waits for it.
+        // The autoexec folders appear only once an executor has run, so the
+        // heartbeat is put back on every one of them through the session, not
+        // just at the start.
+        if last_scripts.elapsed() >= Duration::from_secs(45) {
+            last_scripts = Instant::now();
+            let cfg_s = cfg.clone();
+            let shared_s = shared.clone();
+            thread::spawn(move || {
+                let n = crate::device::install_heartbeat_script(&cfg_s, &cfg_s.pad_code);
+                if n > 0 {
+                    log(
+                        &shared_s,
+                        Level::Ok,
+                        format!("executor heartbeat in {n} autoexec folder(s)"),
+                    );
+                }
+            });
+        }
+
         if last_health.elapsed() >= Duration::from_secs(30) {
             last_health = Instant::now();
             let mut pads: Vec<String> = targets
