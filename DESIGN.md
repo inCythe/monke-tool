@@ -149,7 +149,8 @@ gap of 10.
 │ │▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓│ [Recheck] │
 │ └─────────────────┘ [Log out] │
 │ PlayerOne  In game  [Delete ] │
-│ 21s  Executor 160s            │
+│ 21s  Executor 160s  Astral [A]│
+│                     free.nokaA│
 └───────────────────────────────┘
 ```
 
@@ -161,7 +162,8 @@ gap of 10.
   name 13 / 700 and the state (icon + word in the state's colour); then a second
   row with a clock, the time in game and the detail, with an alert icon if it is
   a warning. A countdown takes the second line. Right column: all buttons, 98
-  wide, stacked, each 24 high, 11 sp text, gap 3.
+  wide, stacked, each 24 high, 11 sp text, gap 3. Under them, gap 4, the app's name
+  (`Fg2`, 600) and its package (`Fg3`), both 11 sp on 13 sp lines (`AppName`).
 - Edge: the state's own colour for every state (0.8.2): `Look.edge` returns
   `Ok` green for `Tone.Ok`, `Info` blue for `Tone.Move` (launching, teleporting),
   `Err` red for `Tone.Bad` and null for `Tone.Idle` (plain `Line` border). The

@@ -115,10 +115,10 @@ private fun Modifier.shrinkToFit() = layout { child, room ->
 @Composable
 internal fun FitText(
     text: String, color: Color, fontSize: TextUnit, modifier: Modifier = Modifier,
-    fontWeight: FontWeight? = null, fontFamily: FontFamily? = null,
+    fontWeight: FontWeight? = null, fontFamily: FontFamily? = null, lineHeight: TextUnit = TextUnit.Unspecified,
 ) {
     Text(
-        text, color = color, fontSize = fontSize, fontWeight = fontWeight, fontFamily = fontFamily,
+        text, color = color, fontSize = fontSize, fontWeight = fontWeight, fontFamily = fontFamily, lineHeight = lineHeight,
         maxLines = 1, softWrap = false, modifier = modifier.shrinkToFit(),
     )
 }

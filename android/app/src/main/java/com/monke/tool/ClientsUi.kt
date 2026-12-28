@@ -27,7 +27,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -43,6 +45,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** The countdown the engine runs for an account, and whether its executor is up. */
 internal class Timing(val secs: Int?, val full: Int, val forExec: Boolean, val execMissing: Boolean) {
@@ -477,7 +481,27 @@ private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () 
             }
         }
         Spacer(Modifier.width(8.dp))
-        ActionColumn(model, c, Modifier.width(98.dp))
+        Column(Modifier.width(98.dp)) {
+            ActionColumn(model, c, Modifier.fillMaxWidth())
+            Spacer(Modifier.height(4.dp))
+            AppName(c.pkg)
+        }
+    }
+}
+
+/** Which app the client is: its name on the phone, like "Astral [A]", and its package. */
+@Composable
+private fun AppName(pkg: String) {
+    val apps = LocalContext.current.packageManager
+    // Reads the app's own file, so not on the screen's thread.
+    val name by produceState("", pkg) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { apps.getApplicationInfo(pkg, 0).loadLabel(apps).toString().trim() }.getOrDefault("")
+        }
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 3.dp)) {
+        if (name.isNotEmpty() && name != pkg) FitText(name, Fg2, MICRO, fontWeight = FontWeight.SemiBold, lineHeight = 13.sp)
+        FitText(pkg, Fg3, MICRO, lineHeight = 13.sp)
     }
 }
 
