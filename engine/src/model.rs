@@ -265,6 +265,11 @@ pub struct Config {
     pub card_refresh_ms: u64,
     /// FPS cap of every client; 0 leaves it alone.
     pub client_fps_cap: u32,
+    /// Lite mode: Roblox draws as little as it can, see [`Config::fps_cap`],
+    /// [`Config::screen_px`], `device::LITE_FLAGS` and the script in the game.
+    pub lite: bool,
+    /// The game's 3D world is not drawn at all, only its buttons and menus.
+    pub hide_3d: bool,
     /// Start monitoring by itself when the app is opened.
     pub start_on_open: bool,
     /// Width the card pictures are scaled to (240 / 360 / 480).
@@ -274,8 +279,10 @@ pub struct Config {
     pub dim_closed_cards: bool,
     /// Accent colour of the app, a name from `Theme.kt`.
     pub accent: String,
-    /// What is behind the pages: `leaves` or `plain`.
+    /// What is behind the pages, a name from `Scene.kt`.
     pub background: String,
+    /// Everything else about the look; only `Theme.kt` knows what is in it.
+    pub look: serde_json::Map<String, serde_json::Value>,
     /// Order accounts are launched in: `listed`, `abc` or `reverse`.
     pub launch_order: String,
     /// Seconds to wait before the first launch of a fresh start.
@@ -297,6 +304,10 @@ pub struct Config {
     pub screen_height: u32,
     pub screen_dpi: u32,
 }
+
+/// What Lite mode uses where nothing lower is set. `Theme.kt`'s page says so too.
+pub const LITE_FPS: u32 = 30;
+pub const LITE_HEIGHT: u32 = 360;
 
 impl Default for Config {
     fn default() -> Self {
@@ -333,6 +344,8 @@ impl Default for Config {
             launch_in_game_delay_s: 10,
             card_refresh_ms: 1000,
             client_fps_cap: 0,
+            lite: false,
+            hide_3d: false,
             start_on_open: false,
             card_picture_px: 360,
             show_card_pictures: true,
@@ -340,6 +353,7 @@ impl Default for Config {
             dim_closed_cards: true,
             accent: "violet".to_string(),
             background: "leaves".to_string(),
+            look: Default::default(),
             launch_order: "listed".to_string(),
             start_delay_s: 0,
             rejoin_cooldown_s: 15,
@@ -507,6 +521,16 @@ impl Config {
         }
     }
 
+    /// The FPS cap that counts: the person's own, else Lite mode's, else 0.
+    pub fn fps_cap(&self) -> u32 {
+        if self.client_fps_cap == 0 && self.lite { LITE_FPS } else { self.client_fps_cap }
+    }
+
+    /// Height of each client's screen; Lite mode keeps it small.
+    pub fn screen_px(&self) -> u32 {
+        if self.lite { self.client_height.min(LITE_HEIGHT) } else { self.client_height }
+    }
+
     /// Resolve `vs.exe`, falling back to the per-user install location.
     pub fn vs_exe_path(&self) -> PathBuf {
         if !self.vs_exe.trim().is_empty() {
@@ -557,6 +581,9 @@ pub struct AccountRuntime {
     pub starting_since: Option<Instant>,
     /// A restart worker owns this account's visible state until it finishes.
     pub restarting: bool,
+    /// When that worker had closed the old client and started the new one. In
+    /// game before that is still the old client.
+    pub relaunched: Option<Instant>,
     pub last_check: Option<Instant>,
     /// Executor heartbeat for the current session: None = not checked yet,
     /// Some(true) = heartbeat seen, Some(false) = missing (client restarted).
@@ -588,6 +615,7 @@ impl AccountRuntime {
             backgrounded_since: None,
             starting_since: None,
             restarting: false,
+            relaunched: None,
             last_check: None,
             exec: None,
             fps: None,
@@ -687,6 +715,30 @@ mod tests {
         cfg.merge_settings(serde_json::json!({"check_ban": true, "low_mem_pct": 5}).as_object().unwrap()).unwrap();
         let again = Config::parse(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!((again.check_ban, again.low_mem_pct), (true, 5));
+    }
+
+    #[test]
+    fn lite_mode_lowers_only_what_is_higher() {
+        let mut cfg = Config::default();
+        assert_eq!((cfg.fps_cap(), cfg.screen_px()), (0, 720));
+        cfg.lite = true;
+        assert_eq!((cfg.fps_cap(), cfg.screen_px()), (30, 360));
+        (cfg.client_fps_cap, cfg.client_height) = (10, 240);
+        assert_eq!((cfg.fps_cap(), cfg.screen_px()), (10, 240));
+        cfg.client_fps_cap = 60;
+        assert_eq!(cfg.fps_cap(), 60, "the person's own cap wins");
+    }
+
+    #[test]
+    fn the_look_is_kept_as_it_is_and_old_files_have_none() {
+        let mut cfg = Config::parse(r#"{"accent":"blue"}"#).unwrap();
+        assert!(cfg.look.is_empty() && !cfg.lite && !cfg.hide_3d);
+        cfg.merge_settings(serde_json::json!({"look": {"theme": "ocean", "round": 160}}).as_object().unwrap()).unwrap();
+        let again = Config::parse(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!((again.look["theme"].as_str(), again.look["round"].as_i64()), (Some("ocean"), Some(160)));
+        // A new look replaces the old one, so what is back to normal is gone.
+        cfg.merge_settings(serde_json::json!({"look": {}}).as_object().unwrap()).unwrap();
+        assert!(cfg.look.is_empty());
     }
 
     #[test]

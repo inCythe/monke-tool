@@ -70,10 +70,6 @@ private fun takenBy(checked: Checked): Map<String, Taken>? {
 /** An APK to clone is chosen and nothing is known against it. */
 private fun sourceOk() = ClonerWork.source != null && ClonerWork.checkError.isEmpty()
 
-/** No room for a wide control beside its text. */
-@Composable
-private fun narrow() = LocalWidthClass.current != WidthClass.Expanded
-
 @Composable
 internal fun ClonerPage() {
     val work = ClonerWork

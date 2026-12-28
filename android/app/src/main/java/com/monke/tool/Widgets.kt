@@ -7,9 +7,10 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.rememberScrollState
@@ -38,12 +39,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
@@ -56,7 +59,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -86,7 +93,7 @@ internal fun Modifier.press(
 ): Modifier {
     val touch = remember { MutableInteractionSource() }
     val down by touch.collectIsPressedAsState()
-    val size = animateFloatAsState(if (down) 0.97f else 1f, tween(80), label = "press")
+    val size = animateFloatAsState(if (down && Style.skin.motion) 0.97f else 1f, moving(80), label = "press")
     val named = if (label != null) semantics { contentDescription = label } else this
     return named.graphicsLayer {
         scaleX = size.value
@@ -375,9 +382,9 @@ internal fun rememberConfirm(): Pair<String?, (String) -> Boolean> {
 
 @Composable
 internal fun Switch(on: Boolean) {
-    val track by animateColorAsState(if (on) Accent else Raised, label = "track")
-    val thumb by animateColorAsState(if (on) OnAccent else Fg2, label = "thumb")
-    val bias by animateFloatAsState(if (on) 1f else -1f, label = "bias")
+    val track by animateColorAsState(if (on) Accent else Raised, moving(150), label = "track")
+    val thumb by animateColorAsState(if (on) OnAccent else Fg2, moving(150), label = "thumb")
+    val bias by animateFloatAsState(if (on) 1f else -1f, moving(150), label = "bias")
     Box(
         Modifier.width(40.dp).height(22.dp).background(track, RoundedCornerShape(11.dp)).padding(3.dp),
         contentAlignment = BiasAlignment(bias, 0f),
@@ -478,6 +485,53 @@ internal fun SettingRow(
     }
 }
 
+/**
+ * A value to slide to. [track] paints the bar instead of the accent. [onChange] comes while the
+ * finger moves, only when the value is another one.
+ */
+@Composable
+internal fun Slide(
+    value: Int, range: IntRange, label: String, step: Int = 1, track: List<Color>? = null,
+    modifier: Modifier = Modifier.width(240.dp), onChange: (Int) -> Unit,
+) {
+    val now by rememberUpdatedState(value)
+    val change by rememberUpdatedState(onChange)
+    fun at(x: Float, width: Float, edge: Float): Int {
+        val part = ((x - edge) / (width - 2 * edge)).coerceIn(0f, 1f)
+        return (range.first + (part * (range.last - range.first) / step).roundToInt() * step).coerceIn(range)
+    }
+    Box(
+        modifier.height(34.dp).semantics {
+            contentDescription = label
+            progressBarRangeInfo = ProgressBarRangeInfo(value.toFloat(), range.first.toFloat()..range.last.toFloat())
+            setProgress { change(it.roundToInt().coerceIn(range)); true }
+        }.pointerInput(range, step) {
+            val edge = 9.dp.toPx()
+            detectTapGestures { p -> at(p.x, size.width.toFloat(), edge).let { if (it != now) change(it) } }
+        }.pointerInput(range, step) {
+            val edge = 9.dp.toPx()
+            detectHorizontalDragGestures { c, _ ->
+                c.consume()
+                at(c.position.x, size.width.toFloat(), edge).let { if (it != now) change(it) }
+            }
+        }.drawBehind {
+            val edge = 9.dp.toPx()
+            val high = (if (track == null) 5.dp else 12.dp).toPx()
+            val x = edge + (size.width - 2 * edge) * (value - range.first) / (range.last - range.first)
+            val from = Offset(edge - high / 2, (size.height - high) / 2)
+            val bar = Size(size.width - 2 * edge + high, high)
+            val r = CornerRadius(high / 2)
+            if (track != null) drawRoundRect(Brush.horizontalGradient(track, edge, size.width - edge), from, bar, r)
+            else {
+                drawRoundRect(Raised, from, bar, r)
+                drawRoundRect(Accent, from, bar.copy(width = x - from.x), r)
+            }
+            drawCircle(Color.Black.copy(alpha = 0.35f), edge, Offset(x, size.height / 2))
+            drawCircle(Color.White, edge - 1.5.dp.toPx(), Offset(x, size.height / 2))
+        },
+    )
+}
+
 /** Small inline text box for a settings row; `number` keeps only digits. */
 @Composable
 internal fun InlineField(
@@ -499,7 +553,7 @@ internal fun InlineField(
             value = value,
             onValueChange = { v -> onChange(if (number) v.filter { it.isDigit() } else v) },
             singleLine = true,
-            textStyle = TextStyle(color = Fg, fontSize = BODY),
+            textStyle = LocalTextStyle.current.merge(TextStyle(color = Fg, fontSize = BODY)),
             cursorBrush = SolidColor(AccentSoft),
             keyboardOptions = KeyboardOptions(keyboardType = if (number) KeyboardType.Number else KeyboardType.Text),
             modifier = Modifier.weight(1f),

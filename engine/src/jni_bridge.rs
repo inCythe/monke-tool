@@ -1194,16 +1194,20 @@ pub extern "system" fn Java_com_monke_tool_Native_killAccount<'l>(
     let pkg = account.package_or_default();
     let cmd = crate::device::kill_script(pkg);
     crate::state::log(&shared, crate::model::Level::Action, format!("manual kill {name}"));
+    let restarting = |s: &crate::state::Shared| s.accounts.iter().any(|r| r.account.username.eq_ignore_ascii_case(&name) && r.restarting);
+    let was_restarting = restarting(&crate::state::lock(&shared));
     let res = crate::device::run_client_action(&cmd);
     let gone = crate::device::run_on_this_device(&format!("pidof {pkg} 2>/dev/null"))
         .map(|o| o.trim().is_empty())
         .unwrap_or(false);
     if res.is_ok() || gone {
         let mut s = crate::state::lock(&shared);
+        // Monitoring saw it close and is starting it already: leave that alone.
+        let taken = !was_restarting && restarting(&s);
         if let Some(r) = s
             .accounts
             .iter_mut()
-            .find(|r| r.account.username.eq_ignore_ascii_case(&name))
+            .find(|r| !taken && r.account.username.eq_ignore_ascii_case(&name))
         {
             r.status = crate::model::Status::Offline;
             r.detail = "killed manually".into();
@@ -1317,6 +1321,7 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAccount<'l>(
         crate::model::Level::Action,
         format!("account logged out: {name} ({pkg})"),
     );
+    crate::locks::forget_login(&name);
     let err = open_login_page(&shared, &pkg).err().unwrap_or_default();
     jstring_out(&mut env, &err)
 }
@@ -1389,6 +1394,9 @@ pub extern "system" fn Java_com_monke_tool_Native_logoutAllAccounts<'l>(
                     crate::model::Level::Action,
                     format!("logged out: {pkg}"),
                 );
+                for a in removed.iter().filter(|a| a.package_or_default().trim() == pkg) {
+                    crate::locks::forget_login(&a.username);
+                }
                 logged_out.push(pkg);
             }
             Err(e) => {
@@ -1695,7 +1703,7 @@ pub extern "system" fn Java_com_monke_tool_Native_setScreens<'l>(mut env: JNIEnv
 /// "width|height|density" of a client's screen.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_monke_tool_Native_screenSize<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
-    let (w, h, dpi) = crate::screens::size(Config::load().client_height);
+    let (w, h, dpi) = crate::screens::size(Config::load().screen_px());
     jstring_out(&mut env, &format!("{w}|{h}|{dpi}"))
 }
 

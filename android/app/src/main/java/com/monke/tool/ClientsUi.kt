@@ -159,7 +159,11 @@ private val CARD_GAP = 9.dp
 @Composable
 internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
     // The fps change all the time; TimeLine reads them itself.
-    val clients = model.watch { clients.map { it.copy(fps = 0) } }
+    val first = Style.skin.troubleFirst
+    val clients = model.watch(first) {
+        val all = clients.map { it.copy(fps = 0) }
+        if (first) all.sortedBy { if (toneOf(it, running) == Tone.Bad) 0 else 1 } else all
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Head(model)
         Spacer(Modifier.height(9.dp))
@@ -174,15 +178,19 @@ internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
         } else {
             val compact = LocalWidthClass.current == WidthClass.Compact
             BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val wanted = Style.skin.columns
                 val columns = when {
+                    // Never so many that a card has no room for its picture.
+                    wanted > 0 -> minOf(wanted, ((maxWidth + CARD_GAP) / (200.dp + CARD_GAP)).toInt().coerceAtLeast(1))
                     compact -> 1
                     clients.size >= 5 && maxWidth >= 280.dp * 3 + CARD_GAP * 2 -> 3
                     else -> 2
                 }
                 // Two rows of two fit on a landscape phone only with a smaller picture.
-                val picture = if (columns == 2 && clients.size > 2) 176.dp else Dp.Infinity
+                val picture = if (wanted == 0 && columns == 2 && clients.size > 2) 176.dp else Dp.Infinity
+                val beside = columns == 1 && !compact
                 val cards = clients.map<Client, @Composable (Modifier) -> Unit> { c ->
-                    { m -> key(c.pkg) { ClientCard(model, c, picture, m) { open(c.pkg) } } }
+                    { m -> key(c.pkg) { ClientCard(model, c, picture, beside, m) { open(c.pkg) } } }
                 }
                 Grid(columns, cards, CARD_GAP)
             }
@@ -218,11 +226,11 @@ private fun Head(model: AppModel) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (wc == WidthClass.Compact) {
             Headline(model, Modifier.fillMaxWidth())
-            Meters(model)
+            if (Style.skin.meters) Meters(model)
         } else {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Headline(model, Modifier.weight(1f).padding(end = 12.dp))
-                Meters(model)
+                if (Style.skin.meters) Meters(model)
             }
         }
         Grid(if (wc == WidthClass.Compact) 2 else 4, buttons, 7.dp)
@@ -351,9 +359,9 @@ internal fun CountdownBar(model: AppModel, look: Look, modifier: Modifier) {
     })
 }
 
-/** Picture and words left, every button at the right. */
+/** Picture and words on one side, every button on the other. */
 @Composable
-private fun ClientCard(model: AppModel, c: Client, pictureMax: Dp, modifier: Modifier, open: () -> Unit) {
+private fun ClientCard(model: AppModel, c: Client, pictureMax: Dp, beside: Boolean, modifier: Modifier, open: () -> Unit) {
     val look = model.watch(c) { lookOf(c) }
     // Only what is closed on purpose sits back. The panel gets darker and not the words, so they stay readable.
     val back = model.dimClosed && !c.isOpen && look.tone == Tone.Idle
@@ -361,12 +369,18 @@ private fun ClientCard(model: AppModel, c: Client, pictureMax: Dp, modifier: Mod
     val label = "Open client ${c.letter} large"
     Row(
         // As high as six buttons, so all cards of a row are equal.
-        modifier.clip(RoundedCornerShape(RADIUS)).background(if (back) Chrome.copy(alpha = 0.6f) else Panel).padding(9.dp).heightIn(min = 176.dp),
+        modifier.clip(RoundedCornerShape(RADIUS)).background(if (back) Panel.copy(alpha = Panel.alpha * 0.63f) else Panel).padding(9.dp).heightIn(min = 176.dp),
     ) {
-        Column(Modifier.weight(1f)) {
+        val left = Style.skin.buttonsLeft
+        val buttons = @Composable { Box(Modifier.width(98.dp)) { Actions(model, c, MICRO, height = 26.dp, gap = 4.dp) } }
+        if (left) {
+            buttons()
+            Spacer(Modifier.width(8.dp))
+        }
+        val picture = @Composable { size: Modifier ->
             if (model.showPictures) {
                 Box(
-                    Modifier.widthIn(max = pictureMax).fillMaxWidth()
+                    size
                         .press(Night, radius = RADIUS_XS, enabled = canOpen, label = label, onClick = open).clip(RoundedCornerShape(RADIUS_XS)),
                 ) {
                     Picture(model, c, Modifier.fillMaxWidth())
@@ -381,16 +395,31 @@ private fun ClientCard(model: AppModel, c: Client, pictureMax: Dp, modifier: Mod
                     Text(c.letter, color = if (canOpen) Fg else Fg3, fontSize = SUBTITLE, fontWeight = FontWeight.Bold)
                 }
             }
-            Spacer(Modifier.height(4.dp))
+        }
+        val words = @Composable {
             FitText(c.name, if (back || c.user == null) Fg2 else Fg, BODY, fontWeight = FontWeight.Bold, lineHeight = 16.sp)
             State(model, look)
             TimeLine(model, c.pkg, MICRO)
             More(model, look, MICRO)
-            Spacer(Modifier.height(2.dp))
-            AppName(c.pkg)
+            if (Style.skin.appNames) {
+                Spacer(Modifier.height(2.dp))
+                AppName(c.pkg)
+            }
         }
-        Spacer(Modifier.width(8.dp))
-        Box(Modifier.width(98.dp)) { Actions(model, c, MICRO, height = 26.dp, gap = 4.dp) }
+        if (beside) {
+            picture(Modifier.weight(1f))
+            Column(Modifier.weight(1f).padding(horizontal = 14.dp)) { words() }
+        } else {
+            Column(Modifier.weight(1f)) {
+                picture(Modifier.widthIn(max = pictureMax).fillMaxWidth())
+                Spacer(Modifier.height(4.dp))
+                words()
+            }
+        }
+        if (!left) {
+            Spacer(Modifier.width(8.dp))
+            buttons()
+        }
     }
 }
 

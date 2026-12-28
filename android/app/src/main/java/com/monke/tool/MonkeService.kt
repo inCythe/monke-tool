@@ -87,7 +87,7 @@ class MonkeService : Service() {
             // First: the clients' title bars, which are cut off, follow the phone's density.
             runCatching { Native.ensureDisplay() }
             // Before the first launch. A clean start closes the clients anyway.
-            runCatching { Screens.ensure(this, resize = !again) }
+            runCatching { Screens.ensure(this, resize = !again && !readStat().running) }
             val refusal = runCatching { Native.startEngine(again) }
                 .getOrElse { it.message ?: "engine failed" }
             if (refusal.isNotEmpty()) {

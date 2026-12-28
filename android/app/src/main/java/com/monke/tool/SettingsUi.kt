@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -29,10 +28,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -105,8 +101,9 @@ private class SettingsForm {
     var scrW by mutableStateOf("1600")
     var scrH by mutableStateOf("900")
     var scrDpi by mutableStateOf("540")
-    var accent by mutableStateOf(AccentColor.Violet)
-    var leaves by mutableStateOf(true)
+    var lite by mutableStateOf(false)
+    var hide3d by mutableStateOf(false)
+    var skin by mutableStateOf(Skin())
 
     fun load(o: JSONObject) {
         place = o.optString("default_server", "")
@@ -150,8 +147,9 @@ private class SettingsForm {
         scrW = o.optInt("screen_width", 1600).toString()
         scrH = o.optInt("screen_height", 900).toString()
         scrDpi = o.optInt("screen_dpi", 540).toString()
-        accent = AccentColor.entries.find { it.key == o.optString("accent") } ?: AccentColor.Violet
-        leaves = o.optString("background") != "plain"
+        lite = o.optBoolean("lite", false)
+        hide3d = o.optBoolean("hide_3d", false)
+        skin = Skin.of(o)
     }
 
     /** Settings keys only; the engine merges them and keeps `accounts`. */
@@ -200,8 +198,11 @@ private class SettingsForm {
             .put("screen_width", i(scrW, 0))
             .put("screen_height", i(scrH, 0))
             .put("screen_dpi", i(scrDpi, 0))
-            .put("accent", accent.key)
-            .put("background", if (leaves) "leaves" else "plain")
+            .put("lite", lite)
+            .put("hide_3d", hide3d)
+            .put("accent", skin.accent.key)
+            .put("background", skin.backdrop.key)
+            .put("look", skin.toJson())
     }
 }
 
@@ -211,7 +212,7 @@ private suspend fun errorOf(call: () -> String): String =
 
 private enum class Group(val title: String, val icon: Ico) {
     Game("Game", Ico.Gamepad),
-    Clients("Clients", Ico.Grid),
+    Performance("Performance", Ico.Rocket),
     Launch("Launching", Ico.Play),
     Monitor("Monitoring", Ico.Activity),
     Discord("Discord", Ico.Bell),
@@ -221,7 +222,7 @@ private enum class Group(val title: String, val icon: Ico) {
 }
 
 @Composable
-private fun NumberRow(label: String, description: String, value: String, default: String, unit: String, onChange: (String) -> Unit) {
+internal fun NumberRow(label: String, description: String, value: String, default: String, unit: String, onChange: (String) -> Unit) {
     SettingRow(label, description) { InlineField(value, default, suffix = unit, onChange = onChange) }
 }
 
@@ -233,46 +234,22 @@ private fun TextRow(label: String, description: String, value: String, hint: Str
 }
 
 @Composable
-private fun SwitchRow(label: String, description: String, on: Boolean, onChange: (Boolean) -> Unit) {
+internal fun SwitchRow(label: String, description: String, on: Boolean, onChange: (Boolean) -> Unit) {
     SettingRow(label, description, checked = on, onChange = onChange) { Switch(on) }
 }
 
 /** Beside the list only the widest window has room for a label and a wide control in one line. */
 @Composable
-private fun narrow() = LocalWidthClass.current != WidthClass.Expanded
+internal fun narrow() = LocalWidthClass.current != WidthClass.Expanded
 
 @Composable
-private fun <T> ChoiceRow(label: String, description: String, options: List<Pair<T, String>>, current: T, onPick: (T) -> Unit) {
+internal fun <T> ChoiceRow(label: String, description: String, options: List<Pair<T, String>>, current: T, onPick: (T) -> Unit) {
     SettingRow(label, description, stack = narrow()) { Segments(options, current, onPick = onPick) }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun AccentRow(current: AccentColor, onPick: (AccentColor) -> Unit) {
-    SettingRow("Accent colour", "Buttons, switches and what is chosen", stack = narrow()) {
-        FlowRow {
-            AccentColor.entries.forEach { c ->
-                val on = c == current
-                Column(
-                    Modifier.width(46.dp).semantics { selected = on }
-                        .press(if (on) ChosenHigh else Color.Transparent, role = Role.RadioButton) { onPick(c) }
-                        .padding(horizontal = 2.dp, vertical = 6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Box(Modifier.size(26.dp).background(c.main, CircleShape), contentAlignment = Alignment.Center) {
-                        if (on) Icon(Ico.Check, c.on, 15.dp)
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    FitText(c.label, if (on) Fg else Fg2, MICRO)
-                }
-            }
-        }
-    }
 }
 
 /** Setting lines in one panel, separated by hairlines. */
 @Composable
-private fun Rows(vararg rows: @Composable () -> Unit) {
+internal fun Rows(vararg rows: @Composable () -> Unit) {
     ListCard {
         rows.forEachIndexed { i, row ->
             row()
@@ -372,25 +349,38 @@ internal fun SettingsPage(model: AppModel) {
                 { NumberRow("Restart all clients every", "Closes and relaunches every client. 0 turns it off.", f.killAfter, "180", "min") { v -> edit { f.killAfter = v } } },
                 { SwitchRow("Close clients before the first launch", "Gives monitoring a clean start", f.kills) { v -> edit { f.kills = v } } },
             )
-            Group.Clients -> Rows(
-                { NumberRow("Client FPS cap", "For every client, at least 5. 0 is no cap. Needs the executor. Used from the next start of monitoring.", f.fpsCap, "0", "FPS") { v -> edit { f.fpsCap = v } } },
-                { NumberRow("Card preview speed", "Seconds between card picture updates. 0 stops them.", f.cardRefresh, "1", "s") { v -> edit { f.cardRefresh = v } } },
-                {
-                    ChoiceRow(
-                        "Picture sharpness", "Width of the card pictures in pixels. Wider is sharper, but heavier for the phone.",
-                        listOf("240" to "240", "360" to "360", "480" to "480"), f.cardPx,
-                    ) { v -> edit { f.cardPx = v } }
-                },
-                { SwitchRow("Show pictures on cards", "Off shows the cards as text only", f.showPics) { v -> edit { f.showPics = v } } },
-                { SwitchRow("Show the countdown bar", "The line along the lower edge of a picture", f.showBar) { v -> edit { f.showBar = v } } },
-                { SwitchRow("Dim closed clients", "Cards of closed clients are darker", f.dimClosed) { v -> edit { f.dimClosed = v } } },
-                {
-                    ChoiceRow(
-                        "Picture size", "Of each client's own screen. Smaller is lighter for the phone. Used from the next start of monitoring.",
-                        listOf(720 to "1280 × 720", 540 to "960 × 540", 360 to "640 × 360"), f.clientHeight,
-                    ) { v -> edit { f.clientHeight = v } }
-                },
-            )
+            Group.Performance -> {
+                Rows(
+                    {
+                        SwitchRow(
+                            "Lite mode",
+                            "Clients use less of the phone: lowest graphics, grey sky, no shadows or effects, small screens, and $LITE_FPS FPS unless you set a cap. Used from the next start of monitoring.",
+                            f.lite,
+                        ) { v -> edit { f.lite = v } }
+                    },
+                    {
+                        SwitchRow(
+                            "Don’t draw the game world",
+                            "Only the game’s buttons and menus stay visible. For clients that play by themselves. Needs the executor. Used from the next start of monitoring.",
+                            f.hide3d,
+                        ) { v -> edit { f.hide3d = v } }
+                    },
+                    { NumberRow("Client FPS cap", "For every client, at least 5. 0 is no cap of your own. Needs the executor. Used from the next start of monitoring.", f.fpsCap, "0", "FPS") { v -> edit { f.fpsCap = v } } },
+                    {
+                        ChoiceRow(
+                            "Client screen size", if (f.lite) "Lite mode uses 640 × 360, whatever is chosen here" else "Of each client’s own screen. Smaller is lighter for the phone. Used from the next start of monitoring.",
+                            listOf(720 to "1280 × 720", 540 to "960 × 540", 360 to "640 × 360"), f.clientHeight,
+                        ) { v -> edit { f.clientHeight = v } }
+                    },
+                    { NumberRow("Card preview speed", "Seconds between card picture updates. 0 stops them.", f.cardRefresh, "1", "s") { v -> edit { f.cardRefresh = v } } },
+                    {
+                        ChoiceRow(
+                            "Card picture sharpness", "Width of the card pictures in pixels. Wider is sharper, but heavier for the phone.",
+                            listOf("240" to "240", "360" to "360", "480" to "480"), f.cardPx,
+                        ) { v -> edit { f.cardPx = v } }
+                    },
+                )
+            }
             Group.Launch -> Rows(
                 {
                     ChoiceRow(
@@ -465,7 +455,7 @@ internal fun SettingsPage(model: AppModel) {
                                 val h = f.scrH.toIntOrNull() ?: 0
                                 val d = f.scrDpi.toIntOrNull() ?: 0
                                 displayBusy = true
-                                scope.launch {
+                                model.scope.launch {
                                     val err = errorOf { Native.applyDisplay(w, h, d) }
                                     displayBusy = false
                                     if (err.isEmpty()) model.toast("Display set to ${w} × $h") else model.toast("Display not changed: $err", error = true)
@@ -473,14 +463,16 @@ internal fun SettingsPage(model: AppModel) {
                             }
                             GhostButton("Reset display", Ico.Rotate, enabled = !displayBusy) {
                                 displayBusy = true
-                                scope.launch {
-                                    val err = errorOf { Native.resetDisplay() }
+                                edit {
+                                    f.scrW = "0"
+                                    f.scrH = "0"
+                                    f.scrDpi = "0"
+                                }
+                                val none = JSONObject().put("screen_width", 0).put("screen_height", 0).put("screen_dpi", 0)
+                                model.scope.launch {
+                                    // Saved first: Monke puts the saved size back whenever it opens.
+                                    val err = errorOf { Native.saveSettings(none.toString()) }.ifEmpty { errorOf { Native.resetDisplay() } }
                                     displayBusy = false
-                                    edit {
-                                        f.scrW = "0"
-                                        f.scrH = "0"
-                                        f.scrDpi = "0"
-                                    }
                                     if (err.isEmpty()) model.toast("Display reset") else model.toast("Display not reset: $err", error = true)
                                 }
                             }
@@ -488,20 +480,16 @@ internal fun SettingsPage(model: AppModel) {
                     }
                 },
             )
-            Group.Look -> Rows(
-                {
-                    AccentRow(f.accent) { v ->
-                        edit { f.accent = v }
-                        Style.pick(accent = v)
-                    }
-                },
-                {
-                    ChoiceRow("Background", "Plain is a little lighter for the phone", listOf(true to "Night leaves", false to "Plain"), f.leaves) { v ->
-                        edit { f.leaves = v }
-                        Style.pick(leaves = v)
-                    }
-                },
-            )
+            Group.Look -> LookSettings(model, f.skin, { v ->
+                edit { f.skin = v }
+                Style.pick(v)
+            }) {
+                SwitchRow("Pictures on cards", "Off shows the cards as text only", f.showPics) { v -> edit { f.showPics = v } }
+                Divider()
+                SwitchRow("Countdown bar", "The line along the lower edge of a picture", f.showBar) { v -> edit { f.showBar = v } }
+                Divider()
+                SwitchRow("Dim closed clients", "Cards of closed clients are darker", f.dimClosed) { v -> edit { f.dimClosed = v } }
+            }
             Group.Update -> VersionList(model)
         }
     }
@@ -509,17 +497,21 @@ internal fun SettingsPage(model: AppModel) {
         GhostButton(if (armed == "defaults") "Restore all?" else "Restore defaults", Ico.Refresh, color = if (armed == "defaults") Err else Fg, modifier = Modifier.fillMaxWidth()) {
             if (!confirm("defaults")) return@GhostButton
             val d = runCatching { JSONObject(Native.defaultConfig()) }.getOrNull() ?: return@GhostButton
-            val keepPlace = f.place
+            // The person's own things are no defaults to tune.
+            val (place, webhook, ping) = Triple(f.place, f.webhook, f.webhookPing)
+            val skin = f.skin
             edit {
                 f.load(d)
-                // The place is the user's own target, not a tunable default.
-                if (keepPlace.isNotBlank()) f.place = keepPlace
+                if (place.isNotBlank()) f.place = place
+                f.webhook = webhook
+                f.webhookPing = ping
+                f.skin = skin
             }
-            Style.pick(f.accent, f.leaves)
+            if (f.landscape) OrientationOverlay.show(ctx) else OrientationOverlay.hide(ctx)
             model.toast("Defaults restored")
         }
         Spacer(Modifier.height(3.dp))
-        Text("Also clears the Discord webhook. Your place ID and accounts stay.", color = Fg3, fontSize = MICRO)
+        Text("Place, webhook, look and accounts stay.", color = Fg3, fontSize = MICRO)
     }
 
     Column(Modifier.fillMaxSize()) {

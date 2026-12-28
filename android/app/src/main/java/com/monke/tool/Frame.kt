@@ -2,11 +2,12 @@ package com.monke.tool
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -52,15 +53,13 @@ internal fun TopBar(model: AppModel, tab: Tab, onSelect: (Tab) -> Unit) {
     Row(Modifier.fillMaxWidth().height(46.dp).padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.width(RAIL), contentAlignment = Alignment.Center) { Mark(30.dp) }
         if (wc == WidthClass.Compact) {
-            Text("Monke", color = Fg, fontSize = SUBTITLE, fontWeight = FontWeight.Bold)
+            Text("Monke", Modifier.weight(1f), color = Fg, fontSize = SUBTITLE, fontWeight = FontWeight.Bold, maxLines = 1)
         } else {
-            Tab.entries.forEach { PageTab(it, it == tab) { onSelect(it) } }
+            WithMeters(Modifier.weight(1f), if (wc == WidthClass.Expanded && Style.skin.meters) model else null) {
+                Row(Modifier.horizontalScroll(rememberScrollState())) { Tab.entries.forEach { PageTab(it, it == tab) { onSelect(it) } } }
+            }
         }
-        Spacer(Modifier.weight(1f))
-        if (wc == WidthClass.Expanded) {
-            Meters(model)
-            Spacer(Modifier.width(7.dp))
-        }
+        Spacer(Modifier.width(7.dp))
         Session(model)
         Spacer(Modifier.width(7.dp))
         val running = model.running
@@ -76,9 +75,27 @@ internal fun TopBar(model: AppModel, tab: Tab, onSelect: (Tab) -> Unit) {
     }
 }
 
+/** The tabs, and the meters at the end if there is room for all of them. Start and Stop always keep theirs. */
+@Composable
+private fun WithMeters(modifier: Modifier, model: AppModel?, tabs: @Composable () -> Unit) {
+    Layout({
+        tabs()
+        if (model != null) Meters(model)
+    }, modifier) { parts, room ->
+        val left = parts[0].measure(room.copy(minWidth = 0))
+        val right = parts.getOrNull(1)?.measure(Constraints(maxHeight = room.maxHeight))
+        layout(room.maxWidth, room.maxHeight) {
+            left.place(0, (room.maxHeight - left.height) / 2)
+            if (right != null && left.width + 7.dp.roundToPx() + right.width <= room.maxWidth) {
+                right.place(room.maxWidth - right.width, (room.maxHeight - right.height) / 2)
+            }
+        }
+    }
+}
+
 @Composable
 private fun PageTab(t: Tab, on: Boolean, onClick: () -> Unit) {
-    val line = animateFloatAsState(if (on) 1f else 0f, tween(120), label = "line")
+    val line = animateFloatAsState(if (on) 1f else 0f, moving(120), label = "line")
     Box(
         Modifier.fillMaxHeight().semantics { selected = on }.press(Color.Transparent, role = Role.Tab, onClick = onClick).drawBehind {
             val side = 11.dp.toPx()
@@ -198,7 +215,7 @@ internal fun NoticeHost(model: AppModel, modifier: Modifier) {
             if (model.notice?.id == n.id) model.notice = null
         }
     }
-    AnimatedVisibility(n != null, modifier, fadeIn(tween(120)), fadeOut(tween(120))) {
+    AnimatedVisibility(n != null, modifier, fadeIn(moving(120)), fadeOut(moving(120))) {
         val shown = n ?: return@AnimatedVisibility
         Row(
             Modifier.padding(horizontal = 12.dp).widthIn(max = 560.dp).clip(RoundedCornerShape(RADIUS_SM))

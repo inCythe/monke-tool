@@ -781,7 +781,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
     let health_map: Arc<
         std::sync::Mutex<std::collections::HashMap<String, crate::device::Health>>,
     > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut low_mem: std::collections::HashMap<i64, u32> =
+    let mut low_mem: std::collections::HashMap<String, LowMemory> =
         std::collections::HashMap::new();
     let mut last_health = Instant::now() - Duration::from_secs(60);
     let mut overruled_told: std::collections::HashSet<i64> = std::collections::HashSet::new();
@@ -810,6 +810,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
         std::collections::HashMap::new();
     let mut last_cookie_refresh = Instant::now() - Duration::from_secs(120);
     let mut last_archive_write = Instant::now() - Duration::from_secs(120);
+    let mut cookie_tried: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cookie_told = (usize::MAX, 0);
     let mut cookie_owner: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let (file_tx, file_rx) = std::sync::mpsc::channel::<Vec<String>>();
     let mut new_since: Option<Instant> = None;
@@ -849,12 +851,14 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
     }
 
     // Roblox reads it when it starts, so before the first launch.
-    if let Err(e) = crate::device::write_fps_flag(&cfg, &cfg.pad_code) {
-        log(&shared, Level::Warn, format!("could not write the FPS cap for Roblox: {e}"));
+    match crate::device::write_flags(&cfg, &cfg.pad_code) {
+        Err(e) => log(&shared, Level::Warn, format!("could not write the FPS cap and Lite mode for Roblox: {e}")),
+        Ok(()) if cfg.lite => log(&shared, Level::Info, "Lite mode is on: lowest graphics, small screens"),
+        Ok(()) => {}
     }
 
     // Fire every client now; nothing waits for a slow account.
-    launch_all(&cfg, &shared, &stop, resume);
+    launch_all(&cfg, &shared, &stop, resume, true);
 
     {
         let mut s = lock(&shared);
@@ -903,10 +907,11 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
             && last_full_kill.elapsed() >= Duration::from_secs(cfg.kill_all_after_min * 60)
         {
             last_full_kill = Instant::now();
-            let pkgs: Vec<String> = cfg
-                .accounts
+            // What was closed or opened by hand stays as it is.
+            let pkgs: Vec<String> = targets
                 .iter()
-                .map(|a| a.package_or_default().to_string())
+                .filter(|(_, a)| wanted_row(&shared, a).is_some())
+                .map(|(_, a)| a.package_or_default().to_string())
                 .collect();
             log(
                 &shared,
@@ -931,7 +936,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
             }
             exec_watch.clear();
             prev_session.clear();
-            launch_all(&cfg, &shared, &stop, false);
+            launch_all(&cfg, &shared, &stop, false, false);
             continue;
         }
 
@@ -992,6 +997,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     ),
                 >,
             > = std::sync::Mutex::new(std::collections::HashMap::new());
+            let read_from = Instant::now();
             std::thread::scope(|scope| {
                 for pad in &pads {
                     let cfg_c = cfg.clone();
@@ -1070,13 +1076,13 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                 Default::default()
             };
             let now_secs = now_epoch();
-            if cfg.client_fps_cap > 0 {
+            if cfg.fps_cap() > 0 {
                 for (user, beat) in &beats {
                     let Some((fps, held)) = beat.fps else { continue };
                     if now_secs - beat.t > EXEC_STALE_SECS || cap_told.insert(user.clone(), held) == Some(held) {
                         continue;
                     }
-                    let cap = cfg.client_fps_cap;
+                    let cap = cfg.fps_cap();
                     let (level, text) = if held {
                         (Level::Ok, format!("{user} runs at {fps} FPS (cap {cap})"))
                     } else {
@@ -1092,6 +1098,22 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
 
             for (pad, items) in by_pad {
                 let visible_clients = fg_by_pad.get(&pad).cloned().unwrap_or_default();
+                // Too little memory: one client starts anew, the one that has played longest.
+                let hungry = health_now.get(&pad).is_some_and(|h| {
+                    cfg.low_mem_pct > 0 && low_mem.entry(pad.clone()).or_default().take(h, cfg.low_mem_pct)
+                });
+                let make_room = hungry.then(|| {
+                    let g = lock(&shared);
+                    items
+                        .iter()
+                        .filter(|(id, _)| matches!(probes.get(id), Some(Ok(p)) if p.state == crate::device::ClientState::InGame))
+                        .filter_map(|(id, _)| {
+                            let rt = g.accounts.iter().find(|rt| rt.account.user_id.trim().parse() == Ok(*id))?;
+                            (rt.status == Status::Online).then_some((rt.online_since?, *id))
+                        })
+                        .min()
+                        .map(|(_, id)| id)
+                }).flatten();
                 for (id, pkg) in items {
                     let visible = visible_clients.iter().any(|v| v == &pkg);
                     let probe = match probes.get(&id) {
@@ -1267,6 +1289,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                         bg_since,
                         start_since,
                         restarting,
+                        relaunched,
                         launch_extra,
                     ) = {
                         let g = lock(&shared);
@@ -1279,6 +1302,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                             rt.backgrounded_since,
                             rt.starting_since,
                             rt.restarting,
+                            rt.relaunched,
                             rt.launch_extra_s,
                         )
                     };
@@ -1329,17 +1353,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     if h.is_stuck(&pkg) {
                         force_reason = Some("not responding".into());
                     }
-                    if in_game_probe && cfg.low_mem_pct > 0 && h.mem_total_kb > 0 {
-                        let free_pct = 100.0 - h.mem_used_pct();
-                        if free_pct < cfg.low_mem_pct as f32 {
-                            let c = low_mem.entry(id).or_insert(0);
-                            *c = c.saturating_add(1);
-                            if *c >= 3 {
-                                force_reason = Some("low memory".into());
-                            }
-                        } else {
-                            low_mem.remove(&id);
-                        }
+                    if make_room == Some(id) {
+                        force_reason = Some("low memory".into());
                     }
                     let launch_limit = cfg.launch_timeout + launch_extra;
                     let launch_timer = launch_since
@@ -1364,10 +1379,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                         launch_owned,
                         launch_timer,
                         prev_detail: old_detail.clone(),
-                        // The client is already in a game: the restart is over,
-                        // even if its own flag was never cleared.
+                        // The new client is in a game: the restart is over, even
+                        // if its worker has not noticed yet.
                         restarting: restarting
-                            && !matches!(st, crate::device::ClientState::InGame),
+                            && !(st == crate::device::ClientState::InGame && relaunched.is_some_and(|t| t <= read_from)),
                         restart_timer,
                         launch_timeout: cfg.launch_timeout,
                         teleport_grace: cfg.teleport_grace_s,
@@ -1647,25 +1662,32 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
             // Another account in this client: its cookie is not the old one.
             if cookie_owner.insert(pkg.clone(), name.clone()).is_some_and(|old| old != *name) {
                 cookie_cache.remove(pkg);
+                cookie_tried.remove(pkg);
             }
         }
         let need_cookie = last_cookie_refresh.elapsed() >= Duration::from_secs(60)
             || active
                 .iter()
-                .any(|(_, _, pkg, _)| !cookie_cache.contains_key(pkg));
+                .any(|(_, _, pkg, _)| !cookie_tried.contains(pkg));
         if need_cookie && !active.is_empty() {
             last_cookie_refresh = Instant::now();
             let pkgs: Vec<String> = active.iter().map(|(_, _, p, _)| p.clone()).collect();
             let fresh = crate::device::cookie_values(&cfg, &cfg.pad_code, &pkgs);
             let fresh_n = fresh.len();
+            // A client without a login has none; asking again can wait a minute.
+            cookie_tried.extend(pkgs.iter().cloned());
             for (pkg, value) in fresh {
                 cookie_cache.insert(pkg, value);
             }
-            log(
-                &shared,
-                Level::Info,
-                format!("cookies refreshed: {fresh_n}/{}", pkgs.len()),
-            );
+            // Once a minute the same line would push everything else out of Activity.
+            if cookie_told != (fresh_n, pkgs.len()) {
+                cookie_told = (fresh_n, pkgs.len());
+                log(
+                    &shared,
+                    Level::Info,
+                    format!("logins found: {fresh_n} of {}", pkgs.len()),
+                );
+            }
         }
         {
             let now_s = now_epoch();
@@ -2170,10 +2192,27 @@ impl Drop for LaunchQueueGuard {
     }
 }
 
+/// Waiting for its turn. Without the times of an earlier restart, or the monitor
+/// takes the wait for a launch that ran out of time and starts the client, too.
+fn queue_row(shared: &SharedRef, idx: usize) {
+    set_status(shared, idx, Status::Launching, "queued");
+    if let Some(rt) = lock(shared).accounts.get_mut(idx) {
+        rt.launching_since = None;
+        rt.launch_extra_s = 0;
+        rt.restarting = false;
+    }
+}
+
+/// Someone else, like the Rejoin button, already took care of a queued client.
+fn already_started(shared: &SharedRef, idx: usize) -> bool {
+    lock(shared).accounts.get(idx).is_some_and(|rt| rt.restarting || matches!(rt.status, Status::Restarting | Status::Online))
+}
+
 /// Public entry: marks the queue as Launching right away and runs the serial
 /// launch loop on its own thread so the engine keeps polling and the UI keeps
-/// updating per client during the initial launch.
-fn launch_all(cfg: &Config, shared: &SharedRef, stop: &Arc<AtomicBool>, resume: bool) {
+/// updating per client during the initial launch. Without `everyone` what was
+/// closed or opened by hand is left alone.
+fn launch_all(cfg: &Config, shared: &SharedRef, stop: &Arc<AtomicBool>, resume: bool, everyone: bool) {
     let accounts = snapshot(shared);
     for (idx, acc) in accounts {
         let uid = acc.user_id.trim();
@@ -2190,7 +2229,10 @@ fn launch_all(cfg: &Config, shared: &SharedRef, stop: &Arc<AtomicBool>, resume: 
             set_status(shared, idx, Status::Idle, "no place id configured");
             continue;
         }
-        set_status(shared, idx, Status::Launching, "queued");
+        if !everyone && wanted_row(shared, &acc).is_none() {
+            continue;
+        }
+        queue_row(shared, idx);
     }
     LAUNCH_QUEUE_ACTIVE.store(true, Ordering::Relaxed);
     let cfg2 = cfg.clone();
@@ -2263,6 +2305,10 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                         display_name(acc)
                     ),
                 );
+                continue;
+            }
+            // Every row that should start was marked by `launch_all`.
+            if wanted_row(shared, acc).is_none() {
                 continue;
             }
             queue.push((*idx, acc.clone(), server));
@@ -2387,7 +2433,7 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                 return;
             }
             // Closed by hand meanwhile: it stays closed.
-            let Some(row) = wanted_row(shared, acc) else {
+            let Some(row) = wanted_row(shared, acc).filter(|row| !already_started(shared, *row)) else {
                 continue;
             };
             let idx = &row;
@@ -2562,6 +2608,30 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
     }
 }
 
+/// Free memory under the limit, counted per reading (one every 30 s).
+#[derive(Default)]
+struct LowMemory {
+    last_kb: u64,
+    low: u32,
+}
+
+impl LowMemory {
+    /// True when three readings in a row were too low; then it counts anew, so
+    /// a restarted client has time to free something.
+    fn take(&mut self, h: &crate::device::Health, limit_pct: u32) -> bool {
+        if h.mem_total_kb == 0 || h.mem_available_kb == self.last_kb {
+            return false;
+        }
+        self.last_kb = h.mem_available_kb;
+        self.low = if 100.0 - h.mem_used_pct() < limit_pct as f32 { self.low + 1 } else { 0 };
+        if self.low < 3 {
+            return false;
+        }
+        self.low = 0;
+        true
+    }
+}
+
 fn warn_not_placed(shared: &SharedRef, launched: &Result<String, String>) {
     if let Some(pkg) = launched.as_ref().ok().and_then(|out| crate::device::not_placed(out)) {
         log(shared, Level::Warn, format!("{pkg} may not fill its screen: it did not close in time"));
@@ -2608,6 +2678,7 @@ fn restart(
         let mut g = lock(shared);
         if let Some(rt) = g.accounts.get_mut(idx) {
             rt.restarting = true;
+            rt.relaunched = None;
             rt.status = Status::Restarting;
             rt.detail = "restarting".into();
             rt.launching_since = Some(Instant::now());
@@ -2650,6 +2721,7 @@ fn restart(
             };
             if let Some(rt) = lock(shared).accounts.get_mut(row) {
                 rt.restarts += 1;
+                rt.relaunched = Some(Instant::now());
             }
             log(
                 shared,
@@ -2757,6 +2829,7 @@ pub fn rejoin_now(cfg: Config, shared: SharedRef, idx: usize) {
                 return;
             }
             rt.restarting = true;
+            rt.relaunched = None;
             rt.status = Status::Restarting;
             rt.detail = "manual rejoin".into();
             rt.launching_since = Some(Instant::now());
@@ -2778,6 +2851,72 @@ pub fn rejoin_now(cfg: Config, shared: SharedRef, idx: usize) {
 
 #[cfg(test)]
 mod tests {
+    fn rows(n: usize) -> crate::state::SharedRef {
+        let shared: crate::state::SharedRef = Default::default();
+        let accounts: Vec<crate::model::Account> = (0..n)
+            .map(|i| crate::model::Account { username: format!("U{i}"), user_id: format!("{}", i + 1), package: format!("free.noka{i}"), ..Default::default() })
+            .collect();
+        {
+            let mut s = super::lock(&shared);
+            s.config.accounts = accounts.clone();
+            crate::state::sync_accounts(&mut s, &accounts);
+        }
+        shared
+    }
+
+    #[test]
+    fn a_queued_client_forgets_its_earlier_restart() {
+        let shared = rows(1);
+        {
+            let mut s = super::lock(&shared);
+            s.accounts[0].launching_since = Some(std::time::Instant::now());
+            s.accounts[0].restarting = true;
+        }
+        super::queue_row(&shared, 0);
+        let s = super::lock(&shared);
+        assert_eq!(s.accounts[0].status, super::Status::Launching);
+        assert!(s.accounts[0].launching_since.is_none() && !s.accounts[0].restarting);
+    }
+
+    #[test]
+    fn the_queue_leaves_a_client_that_someone_else_started() {
+        let shared = rows(1);
+        super::queue_row(&shared, 0);
+        assert!(!super::already_started(&shared, 0));
+        super::lock(&shared).accounts[0].restarting = true;
+        assert!(super::already_started(&shared, 0), "Rejoin was tapped");
+    }
+
+    #[test]
+    fn a_scheduled_restart_leaves_closed_clients_closed() {
+        let shared = rows(2);
+        super::lock(&shared).accounts[1].status = super::Status::Online;
+        let mut cfg = crate::model::Config { start_delay_s: 3600, default_server: "1".into(), ..Default::default() };
+        cfg.accounts = super::lock(&shared).config.accounts.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        super::launch_all(&cfg, &shared, &stop, false, false);
+        let now = |i: usize| super::lock(&shared).accounts[i].status;
+        assert_eq!((now(0), now(1)), (super::Status::Idle, super::Status::Launching));
+        // A fresh start takes them all.
+        super::launch_all(&cfg, &shared, &stop, false, true);
+        assert_eq!(now(0), super::Status::Launching);
+    }
+
+    #[test]
+    fn low_memory_counts_readings_and_starts_over() {
+        let h = |free: u64| crate::device::Health { mem_total_kb: 1000, mem_available_kb: free, ..Default::default() };
+        let mut m = super::LowMemory::default();
+        assert!(!m.take(&h(50), 10));
+        for _ in 0..5 {
+            assert!(!m.take(&h(50), 10), "the same reading again");
+        }
+        assert!(!m.take(&h(51), 10));
+        assert!(m.take(&h(52), 10));
+        assert!(!m.take(&h(53), 10), "one client at a time");
+        assert!(!m.take(&h(500), 10));
+        assert_eq!(m.low, 0);
+    }
+
     #[test]
     fn the_old_servers_script_does_not_count_after_a_teleport() {
         let old = ("job-a".to_string(), "job-a".to_string());

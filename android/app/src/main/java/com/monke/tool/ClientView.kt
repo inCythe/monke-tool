@@ -1,7 +1,6 @@
 package com.monke.tool
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -87,7 +86,7 @@ internal fun ClientPreview(model: AppModel, client: Client, pageWidth: Dp, pageH
     val aroundH = (EDGE + PAD) * 2 + header + GAP + if (tall) GAP + buttonsH else 0.dp
     val picture = minOf(pageWidth - aroundW, (pageHeight - aroundH) * (16f / 9f))
     val entry = remember { Animatable(0f) }
-    LaunchedEffect(Unit) { entry.animateTo(1f, tween(140)) }
+    LaunchedEffect(Unit) { entry.animateTo(1f, moving(140)) }
     val look = model.watch(c) { lookOf(c, live = true) }
     Box(
         Modifier.fillMaxSize().graphicsLayer { alpha = entry.value }.background(Night.copy(alpha = 0.7f))

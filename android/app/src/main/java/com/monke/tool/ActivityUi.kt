@@ -1,5 +1,7 @@
 package com.monke.tool
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,6 +15,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -43,20 +47,29 @@ private fun newestFirst(lines: List<LogLine>): List<LogItem> {
 
 @Composable
 internal fun ActivityPage(model: AppModel) {
-    var filter by remember { mutableStateOf(LogFilter.All) }
+    val ctx = LocalContext.current
+    var filter by rememberSaveable { mutableStateOf(LogFilter.All) }
+    var words by rememberSaveable { mutableStateOf("") }
     val all = model.logs
-    val shown = remember(all, filter) { newestFirst(all.filter { filter.match(it.level) }) }
+    val shown = remember(all, filter, words) { newestFirst(all.filter { filter.match(it.level) && it.msg.contains(words.trim(), ignoreCase = true) }) }
     val choices = remember(all) { LogFilter.entries.map { f -> f to "${f.label} ${all.count { f.match(it.level) }}" } }
 
     Column(Modifier.fillMaxSize().padding(bottom = 10.dp)) {
         PageHeader("Activity", "Newest first. Times count from when Monke started.") {
+            InlineField(words, "Search", number = false, modifier = Modifier.width(130.dp)) { words = it }
             Segments(choices, filter) { filter = it }
+            GhostButton("Copy", Ico.Copy, enabled = shown.isNotEmpty()) {
+                val text = shown.asReversed().joinToString("\n") { "${it.line.at}  ${levelName(it.line.level)}  ${it.line.msg}" }
+                val done = runCatching { ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Monke", text)) }.isSuccess
+                if (done) model.toast("${shown.size} ${if (shown.size == 1) "line" else "lines"} copied") else model.toast("The phone did not let Monke copy", error = true)
+            }
         }
         Spacer(Modifier.height(10.dp))
         if (shown.isEmpty()) {
             Card(Modifier.fillMaxWidth()) {
                 Text(
                     if (all.isEmpty()) "Nothing has happened yet. Start monitoring to see launches, rejoins and problems here."
+                    else if (words.isNotBlank()) "No line has “${words.trim()}” in it."
                     else "Nothing of this kind yet. Choose All to see every line.",
                     color = Fg2, fontSize = BODY,
                 )

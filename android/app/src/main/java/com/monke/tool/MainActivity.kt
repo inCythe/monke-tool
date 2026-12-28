@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
@@ -38,11 +39,13 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -67,7 +70,8 @@ class MainActivity : ComponentActivity() {
         // leftover session back up on its own.
         val cfg = runCatching { org.json.JSONObject(Native.configJson()) }.getOrNull()
         if (cfg != null) Style.load(cfg)
-        if (cfg?.optBoolean("start_on_open", false) == true) MonkeService.start(this)
+        // Not when Android only makes the page anew, or a stop would not last.
+        if (savedInstanceState == null && cfg?.optBoolean("start_on_open", false) == true) MonkeService.start(this)
         setContent { MonkeTheme { App() } }
     }
 
@@ -305,7 +309,8 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
             execCheck = ec
             cardRefreshMs = cfg?.optLong("card_refresh_ms", 1000L)?.coerceIn(0L, 60_000L) ?: 1000L
             cardPicturePx = cfg?.optInt("card_picture_px", 360)?.coerceIn(160, 640) ?: 360
-            fpsCap = cfg?.optInt("client_fps_cap", 0) ?: 0
+            // Lite mode has a cap of its own, `Config::fps_cap` in the engine.
+            fpsCap = (cfg?.optInt("client_fps_cap", 0) ?: 0).let { if (it == 0 && cfg?.optBoolean("lite") == true) LITE_FPS else it }
             showPictures = cfg?.optBoolean("show_card_pictures", true) ?: true
             showBar = cfg?.optBoolean("show_countdown_bar", true) ?: true
             dimClosed = cfg?.optBoolean("dim_closed_cards", true) ?: true
@@ -339,8 +344,9 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
 private fun App() {
     val ctx = LocalContext.current
     val model = remember { AppModel.get(ctx) }
-    var tab by remember { mutableStateOf(Tab.Clients) }
-    var opened by remember { mutableStateOf<String?>(null) }
+    // Saved: a new resolution or text size starts the activity anew.
+    var tab by rememberSaveable { mutableStateOf(Tab.Clients) }
+    var opened by rememberSaveable { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
@@ -411,10 +417,17 @@ private fun App() {
         opened = null
         tab = t
     }
+    // The phone's Back button goes back within Monke first.
+    BackHandler(opened != null || tab != Tab.Clients) { if (opened != null) opened = null else tab = Tab.Clients }
     BoxWithConstraints(Modifier.fillMaxSize().background(Chrome)) {
-        val wc = widthClassOf(maxWidth)
-        CompositionLocalProvider(LocalWidthClass provides wc, LocalShort provides (maxHeight < 600.dp)) {
+        // Through the density, or a new "Size of everything" would count only after a restart.
+        val (wide, high) = with(LocalDensity.current) { constraints.maxWidth.toDp() to constraints.maxHeight.toDp() }
+        val wc = widthClassOf(wide)
+        CompositionLocalProvider(LocalWidthClass provides wc, LocalShort provides (high < 600.dp)) {
             val client = model.clients.find { it.pkg == opened }
+            // Uninstalled while it was open: the page is back, and its pictures go on.
+            val gone = opened != null && client == null && model.clients.isNotEmpty()
+            LaunchedEffect(gone) { if (gone) opened = null }
             // The chosen client's tile goes back to the page.
             val choose = { pkg: String -> opened = if (opened == pkg) null else pkg }
             val page: @Composable (Modifier) -> Unit = { m ->
@@ -435,12 +448,12 @@ private fun App() {
             Column(Modifier.fillMaxSize()) {
                 TopBar(model, tab, show)
                 if (wc == WidthClass.Compact) {
-                    ClientTiles(model, opened, rail = false, choose)
+                    if (Style.skin.tiles) ClientTiles(model, opened, rail = false, choose)
                     page(Modifier.weight(1f).fillMaxWidth())
                     BottomNav(tab, show)
                 } else {
                     Row(Modifier.weight(1f)) {
-                        ClientTiles(model, opened, rail = true, choose)
+                        if (Style.skin.tiles) ClientTiles(model, opened, rail = true, choose)
                         page(Modifier.weight(1f).fillMaxHeight())
                     }
                 }

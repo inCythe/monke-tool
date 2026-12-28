@@ -128,6 +128,16 @@ fn key(user: &str) -> String {
     user.trim().to_ascii_lowercase()
 }
 
+/// Logged out: the next login is another one, whatever was wrong with this one.
+/// A locked account stays locked.
+pub fn forget_login(user: &str) {
+    with(|m| {
+        if let Some(e) = m.get_mut(&key(user)).filter(|e| e.block == Some(Block::Expired) || e.block.is_none()) {
+            *e = Entry::default();
+        }
+    });
+}
+
 /// Why this account can't play, as far as Roblox said.
 pub fn block(user: &str) -> Option<Block> {
     with(|m| m.get(&key(user)).and_then(|e| e.block))
