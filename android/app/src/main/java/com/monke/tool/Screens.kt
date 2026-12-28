@@ -349,66 +349,35 @@ internal object Screens {
             }
         }
     }
-
     /**
-     * A client's screen, live and ready to use. Frames come through an
-     * ImageReader, so the asked frame rate is a real cap: a frame that arrives
-     * too early is dropped instead of being drawn.
+     * A client's screen, live and ready to use: the display is drawn straight
+     * into the view's own texture. No frame copy, no bitmaps, nothing to leak.
      */
     @android.annotation.SuppressLint("ClickableViewAccessibility")
-    fun view(ctx: Context, pkg: String, screen: ClientScreen): android.view.View {
-        val view = android.widget.ImageView(ctx)
-        view.scaleType = android.widget.ImageView.ScaleType.FIT_XY
-        view.setBackgroundColor(android.graphics.Color.BLACK)
-        val reader = android.media.ImageReader.newInstance(
-            screen.w, screen.h, android.graphics.PixelFormat.RGBA_8888, 2,
-        )
-        // Two buffers and a bitmap kept across frames, so a capped stream does
-        // not allocate a megabyte a frame and stutter on the collector.
-        var padded = ByteArray(0)
-        var pixels = ByteArray(0)
-        // Three bitmaps in rotation: the view may still be drawing the last one
-        // when the next arrives, and writing a bitmap being drawn is a native
-        // crash.
-        val pool = arrayOfNulls<Bitmap>(3)
-        var slot = 0
-        // Conversion runs on its own thread; only the swap to the view is on main.
-        val worker = HandlerThread("monke-frame").apply { start() }
-        val frames = Handler(worker.looper)
-        reader.setOnImageAvailableListener({ r ->
-            val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-            try {
-                val plane = img.planes[0]
-                val w = img.width
-                val h = img.height
-                if (padded.size != plane.rowStride * h) padded = ByteArray(plane.rowStride * h)
-                if (pixels.size != w * 4 * h) pixels = ByteArray(w * 4 * h)
-                plane.buffer.rewind()
-                plane.buffer.get(padded)
-                for (y in 0 until h) System.arraycopy(padded, y * plane.rowStride, pixels, y * w * 4, w * 4)
-            } finally {
-                runCatching { img.close() }
+    fun view(ctx: Context, pkg: String, screen: ClientScreen): TextureView {
+        val view = TextureView(ctx)
+        var out: Surface? = null
+        view.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+                texture.setDefaultBufferSize(screen.w, screen.h)
+                out = Surface(texture).also { show(pkg, it) }
             }
-            frames.post {
-                val w = screen.w
-                val h = screen.h
-                slot = (slot + 1) % pool.size
-                val bmp = pool[slot]?.takeIf { it.width == w && it.height == h }
-                    ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { pool[slot] = it }
-                runCatching { bmp.copyPixelsFromBuffer(ByteBuffer.wrap(pixels)) }
-                main.post {
-                    if (view.isAttachedToWindow) view.setImageBitmap(bmp)
+
+            override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {
+                texture.setDefaultBufferSize(screen.w, screen.h)
+            }
+
+            override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+                out?.let {
+                    hide(pkg, it)
+                    it.release()
                 }
+                out = null
+                return true
             }
-        }, frames)
-        view.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(v: android.view.View) { show(pkg, reader.surface) }
-            override fun onViewDetachedFromWindow(v: android.view.View) {
-                hide(pkg, reader.surface)
-                worker.quitSafely()
-                runCatching { reader.close() }
-            }
-        })
+
+            override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+        }
         view.setOnTouchListener { v, e ->
             touch(pkg, e, v.width, v.height)
             true
