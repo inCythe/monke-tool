@@ -53,8 +53,8 @@ private class Checked(set: CloneSet) {
     val defaults: String = runCatching { jobOf(1, set.defaults) }.exceptionOrNull()?.let(::words).orEmpty()
     /** Clones that get in each other's way. */
     val together: String =
-        if (wrong.isNotEmpty()) "" else runCatching { jobsOf(set) }.exceptionOrNull()?.let(::words).orEmpty()
-    val ok = together.isEmpty() && wrong.isEmpty()
+        if (wrong.isNotEmpty() || jobs.isEmpty()) "" else runCatching { jobsOf(set) }.exceptionOrNull()?.let(::words).orEmpty()
+    val ok = jobs.isNotEmpty() && together.isEmpty() && wrong.isEmpty()
 }
 
 /** What the clones' packages are on this phone; null until that is known. */
@@ -110,15 +110,17 @@ private fun ReadyHead(checked: Checked, there: Map<String, Taken>?) {
     val (armed, confirm) = rememberConfirm()
     PageHeader(
         when {
+            all == 0 -> "No clones in the list"
             checked.wrong.size == 1 -> "Clone ${cloneLetters(checked.wrong[0])} needs a fix"
             checked.wrong.isNotEmpty() -> "${checked.wrong.size} clones need a fix"
             !checked.ok -> "Two clones clash"
-            work.source == null -> if (work.looking) "Looking for APKs…" else "Choose an APK to clone"
+            work.source == null -> if (work.looking) "Looking for APKs…" else "Roblox not found"
             work.checkError.isNotEmpty() -> "Choose another APK"
             pkgs.size < all -> "${pkgs.size} of $all clones ready"
             else -> if (all == 1) "1 clone ready" else "$all clones ready"
         },
-        "Saved APKs go to Download/Monke Clones",
+        if (work.source == null && !work.looking) "$ROBLOX is not installed. Install it or choose an APK."
+        else if (all == 0) "Tap Add clone, or make several with Quick set" else "Saved APKs go to Download/Monke Clones",
     ) {
         GhostButton("Save APKs", Ico.Download, enabled = ready) { work.build(install = false) }
         if (checked.ok && !sourceOk() && work.selected != ORIGINAL) {
@@ -126,7 +128,7 @@ private fun ReadyHead(checked: Checked, there: Map<String, Taken>?) {
         } else {
             val sure = armed == "all"
             PrimaryButton(
-                if (!sure) "Build and install ${pkgs.size}" else if (replaced == 1) "Replace 1 client?" else "Replace $replaced clients?",
+                if (!sure) "Build and install ${pkgs.size.takeIf { it > 0 } ?: ""}".trim() else if (replaced == 1) "Replace 1 client?" else "Replace $replaced clients?",
                 Ico.Copy, danger = sure, busy = false, Modifier.widthIn(min = 176.dp),
                 enabled = ready && there != null && pkgs.isNotEmpty(),
             ) { if (replaced == 0 || confirm("all")) work.build(install = true) }
@@ -203,7 +205,10 @@ private fun CloneList(checked: Checked, there: Map<String, Taken>?) {
         }
         GhostButton("Save", Ico.Download, modifier = Modifier.weight(1f)) { work.saveFile() }
     }
-    Small("Download/clones.json, the file of AppCloner on the PC. Monke keeps your changes without it.")
+    val sure = armed == "reset"
+    GhostButton(if (sure) "Reset the list?" else "Reset", Ico.Rotate, if (sure) Err else Fg, modifier = row) {
+        if (confirm("reset")) work.replace(DEFAULT_CLONE_SET)
+    }
 }
 
 @Composable
@@ -235,7 +240,7 @@ private fun sourceState(): Pair<String, Color> {
     val c = work.check
     return when {
         s == null && work.looking -> "Looking for APKs…" to Fg3
-        s == null -> "None chosen" to Err
+        s == null -> "Roblox not found" to Err
         work.checkError.isNotEmpty() -> "Can’t be used" to Err
         c == null -> "Checking…" to Fg3
         !isRoblox(c) -> "Not the original Roblox" to Warn
@@ -244,7 +249,7 @@ private fun sourceState(): Pair<String, Color> {
     }
 }
 
-private fun isRoblox(c: SourceCheck) = c.info.pkg.startsWith("com.roblox.")
+private fun isRoblox(c: SourceCheck) = c.info.pkg == ROBLOX
 
 // ---- right: the top of a pane ----------------------------------------------
 
@@ -323,7 +328,7 @@ private fun CloneHead(n: Int, checked: Checked, there: Map<String, Taken>?) {
             if (old == null || confirm("install $n")) work.build(install = true, only = n)
         }
         HeadButton("Save APK", Ico.Download, 106.dp, enabled = ready) { work.build(install = false, only = n) }
-        HeadButton(if (armed == "remove $n") "Off the list?" else "Remove", Ico.X, 112.dp, Err, enabled = checked.jobs.size > 1) {
+        HeadButton(if (armed == "remove $n") "Off the list?" else "Remove", Ico.X, 112.dp, Err) {
             if (confirm("remove $n")) work.remove(n)
         }
     }
@@ -440,6 +445,7 @@ private fun Original() {
     val c = work.check
     val notes = buildList {
         if (work.lookError.isNotEmpty()) add(work.lookError to Err)
+        else if (work.source == null && !work.looking) add("$ROBLOX is not installed on this phone. Install Roblox and tap Refresh, or choose an APK from the list." to Err)
         if (work.checkError.isNotEmpty()) add("This APK can’t be used. ${work.checkError}" to Err)
         else if (work.source != null && c == null) add("Checking the APK…" to Fg3)
         if (c != null) {
@@ -460,7 +466,7 @@ private fun Original() {
     } else if (work.lookError.isEmpty()) {
         Card(Modifier.fillMaxWidth()) {
             Text(
-                if (work.looking) "Looking for APKs…" else "No Roblox APK found. Install Roblox or put its APK on this phone, then tap Refresh.",
+                if (work.looking) "Looking for APKs…" else "No APK found. You can also put the Roblox APK in the Download folder and tap Refresh.",
                 color = Fg2, fontSize = META,
             )
         }
@@ -480,7 +486,7 @@ private fun SourceRow(s: CloneSource) {
         Icon(if (s.app) Ico.Phone else Ico.Download, if (on) AccentSoft else Fg3, 16.dp)
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
-            FitText(if (s.app) "Installed Roblox" else s.path.substringAfterLast('/'), if (on) Fg else Fg2, BODY, fontWeight = FontWeight.SemiBold)
+            FitText(if (s.app) (if (s.pkg == ROBLOX) "Installed Roblox" else "Installed app") else s.path.substringAfterLast('/'), if (on) Fg else Fg2, BODY, fontWeight = FontWeight.SemiBold)
             val version = s.version.ifEmpty { if (on) work.check?.info?.versionName.orEmpty() else "" }
             val day = if (s.changed > 0) DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(s.changed * 1000)) else ""
             FitText(listOf(if (s.split) "In several parts" else version, "${mb(s.bytes)} MB", day).filter { it.isNotEmpty() }.joinToString(", "), Fg3, META)
@@ -495,7 +501,7 @@ private fun SourceRow(s: CloneSource) {
 @Composable
 private fun QuickSet() {
     val work = ClonerWork
-    var count by remember(work.loads) { mutableStateOf(work.set.clones.size.toString()) }
+    var count by remember(work.loads) { mutableStateOf(work.set.clones.size.coerceAtLeast(1).toString()) }
     var first by remember(work.loads) { mutableStateOf("A") }
     val pkg = work.set.defaults["package"] as? String
     val now = pkg?.takeIf { it.indexOf("{}") == it.length - 2 }?.removeSuffix("{}").orEmpty()

@@ -155,10 +155,13 @@ internal fun ClientTiles(model: AppModel, opened: String?, rail: Boolean, choose
         }
     }
     if (rail) {
-        Column(
-            Modifier.width(RAIL).fillMaxHeight().verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
-            Arrangement.spacedBy(7.dp), Alignment.CenterHorizontally,
-        ) { tiles() }
+        Column(Modifier.width(RAIL).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(
+                Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
+                Arrangement.spacedBy(7.dp), Alignment.CenterHorizontally,
+            ) { tiles() }
+            FitText("v${model.versionName}", Fg3, MICRO, Modifier.padding(start = 4.dp, end = 4.dp, bottom = 9.dp))
+        }
     } else if (model.clients.isNotEmpty()) {
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, bottom = 8.dp),

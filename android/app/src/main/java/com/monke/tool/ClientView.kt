@@ -95,7 +95,7 @@ internal fun ClientPreview(model: AppModel, client: Client, pageWidth: Dp, pageH
         contentAlignment = Alignment.Center,
     ) {
         Column(
-            Modifier.width(picture + PAD * 2 + if (tall) 0.dp else GAP + BUTTONS).panel()
+            Modifier.width(picture + PAD * 2 + if (tall) 0.dp else GAP + BUTTONS).clip(RoundedCornerShape(RADIUS)).background(Chrome)
                 // Only a tap beside the panel closes it.
                 .pointerInput(Unit) { detectTapGestures { } }.padding(PAD),
         ) {

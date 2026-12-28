@@ -174,12 +174,12 @@ internal fun windowOf(o: CloneOptions): String? = when {
     else -> null
 }
 
-/** Reads clones.json. Whatever is wrong with it, down to the clones themselves, is a [CloneError]. */
-internal fun readCloneSet(text: String): CloneSet {
+/** Reads clones.json. Whatever is wrong with it, down to the clones themselves, is a [CloneError]. [empty]: a list without clones is fine, as Monke's own file may have it. */
+internal fun readCloneSet(text: String, empty: Boolean = false): CloneSet {
     fun bad(why: String) = CloneError("$FILE: $why")
     val data = Json(text.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n')).read() as? Map<*, *>
     val list = data?.get("clones")
-    if (data == null || data.keys.any { it != "defaults" && it != "clones" } || isNothing(list)) {
+    if (data == null || data.keys.any { it != "defaults" && it != "clones" } || isNothing(list) && !(empty && list is Map<*, *>)) {
         throw CloneError("$FILE needs \"clones\" and may have \"defaults\", nothing else")
     }
     if (list !is Map<*, *>) throw bad("\"clones\" must be a list of letters with options, like \"A\": {}")

@@ -45,7 +45,7 @@ internal class CloneResult(val job: CloneJob, val text: String, val tone: Tone, 
 @SuppressLint("StaticFieldLeak") // the application's context
 @OptIn(ExperimentalCoroutinesApi::class)
 internal object ClonerWork {
-    private const val PREF_SOURCE = "cloner_source"
+    private const val PREF_SOURCE = "cloner_chosen"
     /** Finished clones and Monke itself, which are no originals. */
     private val OWN_FILES = Regex("/Monke Clones/|/monke-app[^/]*$")
 
@@ -112,7 +112,7 @@ internal object ClonerWork {
     fun load(ctx: Context) {
         if (::app.isInitialized) return
         app = ctx.applicationContext
-        set = runCatching { readCloneSet(saved.readText()) }.getOrDefault(DEFAULT_CLONE_SET)
+        set = runCatching { readCloneSet(saved.readText(), empty = true) }.getOrDefault(DEFAULT_CLONE_SET)
         interrupted = mark.exists()
         // What a crash in the middle of a build left behind.
         model.scope.launch(Dispatchers.IO) {
@@ -160,7 +160,7 @@ internal object ClonerWork {
         model.scope.launch(writer) {
             // A half typed name could not be read again, so the last good set stays.
             unsaved = when {
-                runCatching { jobsOf(new) }.isFailure -> "Not saved until this is fixed"
+                runCatching { if (new.clones.isEmpty()) jobOf(1, new.defaults) else jobsOf(new) }.isFailure -> "Not saved until this is fixed"
                 else -> runCatching { write(new) }.exceptionOrNull()?.let { "Not saved. ${words(it)}" }.orEmpty()
             }
         }
@@ -216,24 +216,29 @@ internal object ClonerWork {
             sources = out.getOrDefault(emptyList())
             if (running) return@launch
             val last = source?.key ?: prefs().getString(PREF_SOURCE, null)
-            val pick = sources.find { it.key == last } ?: sources.singleOrNull { it.app }
+            val pick = sources.find { it.key == last } ?: sources.find { it.app && it.pkg == ROBLOX }
             if (pick == null) {
                 source = null
                 check = null
                 checkError = ""
             } else if (pick != source || check == null && pick != checking) {
-                choose(pick)
+                use(pick)
             }
         }
     }
 
+    /** Only what the person chose is remembered. */
     fun choose(s: CloneSource) {
         if (running) return
+        prefs().edit().putString(PREF_SOURCE, s.key).apply()
+        use(s)
+    }
+
+    private fun use(s: CloneSource) {
         source = s
         check = null
         checkError = ""
         checking = s
-        prefs().edit().putString(PREF_SOURCE, s.key).apply()
         model.scope.launch {
             val out = withContext(Dispatchers.IO) { files.withLock { if (source == s) runCatching { inspect(s) } else null } }
             if (out == null || source != s) return@launch

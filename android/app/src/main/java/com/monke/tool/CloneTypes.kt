@@ -12,6 +12,9 @@ import java.util.SortedMap
  */
 internal class CloneError(message: String) : Exception(message)
 
+/** The original Roblox app. */
+internal const val ROBLOX = "com.roblox.client"
+
 /** Options by their name in clones.json: folder, floating, regular, label, package, keep_icon, lite, target_sdk. */
 internal typealias CloneOptions = Map<String, Any>
 

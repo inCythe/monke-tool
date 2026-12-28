@@ -24,3 +24,6 @@ monke-config.json
 *.iml
 .DS_Store
 Thumbs.db
+
+# Kept outside the repo
+/DESIGN*.md
