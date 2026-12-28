@@ -1,0 +1,223 @@
+package com.monke.tool
+
+import com.android.apksig.ApkSigner
+import com.android.apksig.ApkVerifier
+import com.android.apksig.DefaultApkSignerEngine
+import com.android.apksig.apk.ApkUtils
+import com.android.apksig.util.DataSink
+import com.android.apksig.util.DataSinks
+import com.android.apksig.util.DataSource
+import com.android.apksig.util.DataSources
+import com.android.apksig.util.RunnablesExecutor
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.KeyFactory
+import java.security.MessageDigest
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.security.spec.PKCS8EncodedKeySpec
+import java.util.concurrent.CancellationException
+
+/**
+ * The public AOSP test key. ANDROID_ID depends on this certificate, so every clone signed with it
+ * reports the same HWID as the original.
+ */
+private const val CERT_SHA256 = "a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc"
+
+private val PACKAGE = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
+
+/** Reads the cloner's own files; [open] gets their names in assets/cloner. */
+internal fun loadCloneParts(open: (String) -> InputStream): CloneParts {
+    fun bytes(name: String) = open(name).use { it.readBytes() }
+    val lite = liteLists(bytes("lite.json").toString(Charsets.UTF_8))
+    return CloneParts(
+        floatDex = bytes("floating.dex"),
+        drop = lite["drop"] ?: throw CloneError("lite.json has no \"drop\""),
+        blank = lite["blank"] ?: throw CloneError("lite.json has no \"blank\""),
+        key = KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(bytes("testkey.pk8"))),
+        cert = bytes("testkey.x509.pem").inputStream().use {
+            CertificateFactory.getInstance("X.509").generateCertificate(it) as X509Certificate
+        },
+    )
+}
+
+/** lite.json is `{"drop": [names], "blank": [names]}`. Not read with org.json so that it also works on the PC. */
+private fun liteLists(text: String): Map<String, Set<String>> {
+    if ('\\' in text) throw CloneError("lite.json has names that can't be read")
+    val lists = HashMap<String, MutableSet<String>>()
+    var list: MutableSet<String>? = null
+    for (m in Regex("\"([^\"]*)\"\\s*(:)?").findAll(text)) {
+        val s = m.groupValues[1]
+        if (m.groupValues[2].isNotEmpty()) list = lists.getOrPut(s) { HashSet() } else list?.add(s)
+    }
+    return lists
+}
+
+/** How many files that "lite" leaves out or empties are not in this version. */
+internal fun missingLite(names: Collection<String>, parts: CloneParts): Int {
+    val have = names.toHashSet()
+    return (parts.drop + parts.blank).count { it !in have }
+}
+
+private fun sha256(c: X509Certificate) =
+    MessageDigest.getInstance("SHA-256").digest(c.encoded).joinToString("") { "%02x".format(it) }
+
+/** Reports what is read through it, so that signing and checking can show progress and be stopped. */
+private class Watched(private val from: DataSource, private val step: (Long) -> Unit) : DataSource {
+    override fun size() = from.size()
+    override fun slice(offset: Long, size: Long) = Watched(from.slice(offset, size), step)
+
+    override fun feed(offset: Long, size: Long, sink: DataSink) {
+        var at = 0L
+        while (at < size) {
+            val n = minOf(size - at, 1L shl 20)
+            step(n)
+            from.feed(offset + at, n, sink)
+            at += n
+        }
+    }
+
+    override fun getByteBuffer(offset: Long, size: Int): ByteBuffer {
+        step(size.toLong())
+        return from.getByteBuffer(offset, size)
+    }
+
+    override fun copyTo(offset: Long, size: Int, dest: ByteBuffer) {
+        step(size.toLong())
+        from.copyTo(offset, size, dest)
+    }
+}
+
+/** Counts bytes into a share of [total]. */
+private class Meter(private val total: Long, private val progress: (Float) -> Unit, private val cancelled: () -> Boolean) {
+    private var done = 0L
+
+    fun step(n: Long) {
+        if (cancelled()) throw CancellationException()
+        done += n
+        progress((done.toFloat() / total).coerceAtMost(1f))
+    }
+}
+
+/**
+ * Same as `apksigner sign --v4-signing-enabled false`: which schemes are used depends on the APK's minSdk.
+ * With an engine of our own, because apksig's usual one works in several threads and waits forever when
+ * one of them fails (a stop, a full memory, a read error).
+ */
+private fun sign(raw: File, done: File, parts: CloneParts, progress: (Float) -> Unit, cancelled: () -> Boolean) {
+    // Read once to copy, then once each for the v2 and the v3 signature.
+    val meter = Meter(raw.length() * 3, progress, cancelled)
+    val minSdk = ApkZip(raw).use {
+        ApkUtils.getMinSdkVersionFromBinaryAndroidManifest(ByteBuffer.wrap(it.read("AndroidManifest.xml")))
+    }
+    // The name ends up in META-INF, as the PC tool takes it from the key's file name.
+    val signer = DefaultApkSignerEngine.SignerConfig.Builder("testkey", parts.key, listOf(parts.cert)).build()
+    val engine = DefaultApkSignerEngine.Builder(listOf(signer), minSdk).build()
+    engine.setExecutor(RunnablesExecutor.SINGLE_THREADED)
+    RandomAccessFile(raw, "r").use { from ->
+        RandomAccessFile(done, "rw").use { to ->
+            to.setLength(0)
+            ApkSigner.Builder(engine)
+                .setInputApk(Watched(DataSources.asDataSource(from), meter::step))
+                .setOutputApk(DataSinks.asDataSink(to), Watched(DataSources.asDataSource(to), meter::step))
+                .build()
+                .sign()
+        }
+    }
+}
+
+/** SHA-256 of the certificates the APK is signed with. A broken signature is an error. */
+private fun certificates(apk: File, progress: (Float) -> Unit = {}, cancelled: () -> Boolean = { false }): Set<String> =
+    RandomAccessFile(apk, "r").use { raf ->
+        val meter = Meter(raf.length().coerceAtLeast(1), progress, cancelled)
+        val r = ApkVerifier.Builder(Watched(DataSources.asDataSource(raf), meter::step)).build().verify()
+        if (!r.isVerified) throw CloneError("the signature of ${apk.name} is not valid: ${r.allErrors.firstOrNull() ?: "unknown reason"}")
+        r.signerCertificates.map(::sha256).toSet()
+    }
+
+/** Without the test key the clones' HWID differs from the original's; the clones still match each other. */
+internal fun sourceHasTestKey(apk: File): Boolean = readable { certificates(apk) == setOf(CERT_SHA256) }
+
+/** Whatever a damaged APK or a full disk sets off becomes a [CloneError]. */
+private fun <T> readable(work: () -> T): T = try {
+    work()
+} catch (e: CloneError) {
+    throw e
+} catch (e: CancellationException) {
+    throw e
+} catch (e: IOException) {
+    throw CloneError("reading or writing failed: ${e.message ?: e}")
+} catch (e: OutOfMemoryError) {
+    throw CloneError("not enough memory")
+} catch (e: Exception) {
+    throw CloneError("this APK is damaged or not supported: ${e.message ?: e}")
+}
+
+/** Looks at the finished file, so that only a good APK gets the final name. */
+private fun check(apk: File, pkg: String, progress: (Float) -> Unit, cancelled: () -> Boolean) {
+    ApkZip(apk).use { z ->
+        z.misaligned()?.let { throw CloneError("$it is not aligned in the clone") }
+        val got = readApkInfo(z.read("AndroidManifest.xml")).pkg
+        if (got != pkg) throw CloneError("the clone's package is $got, expected $pkg")
+    }
+    if (certificates(apk, progress, cancelled) != setOf(CERT_SHA256)) throw CloneError("the clone is signed with the wrong certificate")
+}
+
+/**
+ * Makes the clone [job] of the APK [src] as [dst]. [progress] gets what is being done and the share of the whole
+ * build. [cancelled] true ends it with a CancellationException. Only a checked APK gets the name
+ * [dst]; an older file there stays until then.
+ */
+internal fun buildClone(
+    src: File, dst: File, job: CloneJob, parts: CloneParts, icons: CloneIcons,
+    progress: (step: String, share: Float) -> Unit, cancelled: () -> Boolean,
+) {
+    var stopped = false
+    val stop = { if (cancelled()) stopped = true; stopped }
+    val raw = File(dst.path + ".raw")
+    val done = File(dst.path + ".part")
+    try {
+        readable {
+            if (!PACKAGE.matches(job.pkg)) throw CloneError("not a valid package name: ${job.pkg}")
+            if (src.canonicalFile == dst.canonicalFile) throw CloneError("the clone would overwrite the original")
+            progress("Preparing", 0f)
+            val replace = LinkedHashMap<String, ByteArray>()
+            ApkZip(src).use { z ->
+                val images = if (job.keepIcon) emptyMap() else icons.replacements(z.names, z::read, job.number)
+                val manifest = z.read("AndroidManifest.xml")
+                val old = readApkInfo(manifest).pkg
+                replace["AndroidManifest.xml"] =
+                    patchManifest(manifest, job.pkg, job.label, !job.regular, job.targetSdk, job.floating, images.isNotEmpty())
+                replace["resources.arsc"] = patchResources(z.read("resources.arsc"), old, job.pkg)
+                replace.putAll(images)
+                if (stop()) throw CancellationException()
+                job.folder?.let { replace.putAll(folderReplacements(z.names, z::read, it)) }
+            }
+            if (stop()) throw CancellationException()
+            dst.absoluteFile.parentFile?.mkdirs()
+            val none = emptySet<String>()
+            writeApk(
+                src, raw, replace, if (job.lite) parts.drop else none, if (job.lite) parts.blank else none,
+                if (job.floating) parts.floatDex else null, { progress("Copying", 0.05f + 0.3f * it) }, stop,
+            )
+            replace.clear()
+            sign(raw, done, parts, { progress("Signing", 0.35f + 0.45f * it) }, stop)
+            raw.delete()
+            check(done, job.pkg, { progress("Checking", 0.8f + 0.2f * it) }, stop)
+            if (stop()) throw CancellationException()
+            Files.move(done.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            progress("Done", 1f)
+        }
+    } catch (e: Exception) {
+        // apksig wraps some errors, so a stop may arrive as another one.
+        throw if (stopped) CancellationException("cancelled") else e
+    } finally {
+        raw.delete()
+        done.delete()
+    }
+}

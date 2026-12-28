@@ -357,8 +357,12 @@ pub fn client_changes() -> u64 {
 /// Like [`run_on_this_device`], but a script that reports it could not do its
 /// job is an error. The plain runner returns any output as a success.
 pub fn run_client_action(script: &str) -> Result<String, String> {
+    run_client_action_timeout(script, 120)
+}
+
+pub fn run_client_action_timeout(script: &str, timeout_secs: u64) -> Result<String, String> {
     let turn = client_turn();
-    let out = run_on_this_device(script);
+    let out = run_on_this_device_timeout(script, timeout_secs);
     drop(turn);
     CLIENT_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let out = out?;
@@ -375,6 +379,7 @@ fn script_failure(out: &str) -> Option<String> {
         match mark {
             "ALIVE" => Some(format!("{pkg} is still running")),
             "LOGIN_KEPT" => Some(format!("the saved login of {pkg} could not be removed")),
+            "SIGNED_IN" => Some(format!("someone is signed in to {pkg}. Wait until the account shows here, then log out first")),
             "OPEN_FAILED" => Some(format!("{pkg} did not open")),
             "BAD_TARGET" => Some(format!("{pkg} has no valid place or link")),
             _ => None,
@@ -1627,6 +1632,36 @@ fn parse_installed(out: &str) -> Option<Vec<(String, bool)>> {
     )
 }
 
+/// `None`: the phone did not give its list. The name must be checked before.
+pub fn is_installed(package: &str) -> Option<bool> {
+    let out = run_on_this_device(&installed_script(&[package.to_string()])).ok()?;
+    parse_installed(&out)?.first().map(|(_, there)| *there)
+}
+
+/// Close a client and remove it with its data, for [`uninstall_result`]. Monke may
+/// not have noticed a new login yet, so the phone's own files are asked first.
+pub fn uninstall_script(package: &str) -> String {
+    let p = package.trim();
+    format!(
+        r#"if tr , '\n' 2>/dev/null < /data/data/{p}/files/appData/LocalStorage/appStorage.json | grep -qE '"UserId"[[:space:]]*:[[:space:]]*"?[1-9]'; then echo "SIGNED_IN {p}"; else {}; echo "SAID $(pm uninstall {p} 2>&1 | tail -n 1)"; {}; fi"#,
+        kill_script(p),
+        installed_script(&[p.to_string()])
+    )
+}
+
+/// The phone's list decides: an app that is gone is a success, whatever was said.
+pub fn uninstall_result(out: &str) -> Result<(), String> {
+    let said = out.lines().find_map(|l| l.trim().strip_prefix("SAID ")).unwrap_or("").trim();
+    match parse_installed(out).and_then(|l| l.first().map(|(_, there)| *there)) {
+        Some(false) => Ok(()),
+        None if said == "Success" => Ok(()),
+        // Only the updates of an app that came with the phone can go.
+        Some(true) if said == "Success" => Err("Android kept it: it came with this phone, or belongs to another user".into()),
+        _ if said.is_empty() => Err("the phone did not answer. Try again.".into()),
+        _ => Err(format!("Android refused: {}", truncate(said, 160))),
+    }
+}
+
 /// Which clients were uninstalled, told by several looks.
 #[derive(Default)]
 pub struct Uninstalled {
@@ -2257,6 +2292,39 @@ mod tests {
     }
 
     /// Runs the real scripts on a folder that looks like the phone's storage.
+    /// Runs the real script with a made-up `pm`.
+    #[test]
+    fn uninstalling_is_judged_by_the_phones_list() {
+        let run = |said: &str, left: &str| {
+            let phone = format!(r#"am() {{ :; }}; dumpsys() {{ :; }}; pm() {{ case "$1" in uninstall) [ "$2" = astral.A ] && echo '{said}';; list) printf '{left}';; esac; }}; "#);
+            let out = std::process::Command::new("sh").args(["-c", &format!("{phone}{}", super::uninstall_script("astral.A"))]).output().unwrap();
+            assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+            super::uninstall_result(&String::from_utf8_lossy(&out.stdout))
+        };
+        let (gone, there) = ("package:com.monke.tool\\npackage:astral.AB\\n", "package:com.monke.tool\\npackage:astral.A\\n");
+        assert_eq!(run("Success", gone), Ok(()));
+        assert_eq!(run("Failure [not installed for 0]", gone), Ok(()), "removed by hand before");
+        assert_eq!(run("Success", ""), Ok(()));
+        assert!(run("Failure [DELETE_FAILED_DEVICE_POLICY_MANAGER]", there).unwrap_err().contains("DEVICE_POLICY_MANAGER"));
+        assert!(run("Success", there).unwrap_err().contains("came with this phone"));
+        assert!(run("", "").is_err());
+        // Someone signed in that Monke doesn't know of yet.
+        let dir = std::env::temp_dir().join(format!("monke-signed-{}", std::process::id()));
+        let store = dir.join("astral.A/files/appData/LocalStorage");
+        std::fs::create_dir_all(&store).unwrap();
+        for (text, stays) in [(r#"{"Username":"x","UserId":"123"}"#, true), (r#"{"UserId":77,"a":1}"#, true), (r#"{"UserId":"","a":"1"}"#, false), (r#"{"UserId":"-1"}"#, false)] {
+            std::fs::write(store.join("appStorage.json"), text).unwrap();
+            let s = super::uninstall_script("astral.A").replace("/data/data", &dir.to_string_lossy().replace('\\', "/"));
+            let phone = "am() { :; }; dumpsys() { :; }; pm() { echo Success; }; ";
+            let out = std::process::Command::new("sh").args(["-c", &format!("{phone}{s}")]).output().unwrap();
+            let out = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert_eq!((super::script_failure(&out).is_some(), out.contains("SAID")), (stays, !stays), "{text}: {out}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = super::uninstall_script("astral.A");
+        assert!(s.len() < 4096 && s.matches("force-stop").count() == 1);
+    }
+
     #[test]
     fn heartbeat_script_reaches_every_autoexec_folder() {
         let dir = std::env::temp_dir().join(format!("monke-auto-{}", std::process::id()));

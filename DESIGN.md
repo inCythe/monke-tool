@@ -94,7 +94,7 @@ such as "No executor, 80s". Meters: `Ok`, from 75 % `Warn`, from 90 % `Err`.
 
 ## 5. Parts
 
-**Logo.** `icon.png`: the monkey with sunglasses over an M on a yellow tile, also
+**Logo.** `res/drawable/logo.xml`: an M in gold that is a monkey's face, on a dark violet tile, also
 the app's icon. 26 in the sidebar with the name "Monke Tool" (18, bold) after a
 gap of 10.
 

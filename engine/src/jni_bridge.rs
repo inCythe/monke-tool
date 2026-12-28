@@ -1567,6 +1567,95 @@ pub extern "system" fn Java_com_monke_tool_Native_closeClient<'l>(
     jstring_out(&mut env, &out)
 }
 
+/// Remove a client nobody is signed in to from the phone.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_uninstallClient<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    pkg: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let p = text_arg(&mut env, &pkg);
+    let res = crate::clients::uninstall(&Config::load(), &p);
+    let out = done(res.map(|()| String::new()), &format!("uninstall {p}"));
+    jstring_out(&mut env, &out)
+}
+
+// ---- the Client Cloner (cloner.rs) -------------------------------------------
+
+fn text_arg(env: &mut JNIEnv<'_>, s: &jni::objects::JString<'_>) -> String {
+    env.get_string(s).map(Into::into).unwrap_or_default()
+}
+
+/// APKs to clone from, newest first: kind, path, bytes, changed, version,
+/// separated by U+001F, joined by U+001E; else "ERR " and the reason.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_cloneSources<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
+    init_logging();
+    let out = match crate::cloner::sources() {
+        Ok(all) => all.iter().map(|s| s.row()).collect::<Vec<_>>().join("\u{1e}"),
+        Err(e) => format!("ERR {e}"),
+    };
+    jstring_out(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_fetchApk<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    path: jni::objects::JString<'l>,
+    to: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let (path, to) = (text_arg(&mut env, &path), text_arg(&mut env, &to));
+    jstring_out(&mut env, &crate::cloner::fetch(&path, &to).err().unwrap_or_default())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_installClone<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    apk: jni::objects::JString<'l>,
+    pkg: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let (apk, pkg) = (text_arg(&mut env, &apk), text_arg(&mut env, &pkg));
+    let res = crate::cloner::install(&apk, &pkg);
+    let out = done(res.map(|()| String::new()), &format!("install the clone {pkg}"));
+    jstring_out(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_saveClone<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    apk: jni::objects::JString<'l>,
+    name: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let (apk, name) = (text_arg(&mut env, &apk), text_arg(&mut env, &name));
+    jstring_out(&mut env, &crate::cloner::save(&apk, &name).err().unwrap_or_default())
+}
+
+/// The text of Download/clones.json, else "ERR " and the reason.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_readCloneSet<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
+    init_logging();
+    let out = crate::cloner::read_set().unwrap_or_else(|e| format!("ERR {e}"));
+    jstring_out(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_saveCloneSet<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    file: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let file = text_arg(&mut env, &file);
+    jstring_out(&mut env, &crate::cloner::save_set(&file).err().unwrap_or_default())
+}
+
 // ---- the clients' own screens (screens.rs) ----------------------------------
 
 /// Starts the helper that owns the screens; it reports to Monke by broadcast.
@@ -1716,7 +1805,8 @@ pub extern "system" fn Java_com_monke_tool_Native_openAllClients<'l>(mut env: JN
             if account.is_some_and(|a| (cfg.check_locked && crate::locks::block(&a.username).is_some()) || monitored(&a.username)) {
                 return false;
             }
-            !crate::clients::overview(&cfg).iter().any(|c| c.pkg == pkg && c.open)
+            // Neither open nor removed meanwhile.
+            crate::clients::overview(&cfg).iter().any(|c| c.pkg == pkg && !c.open)
         };
         if !wanted() {
             continue;

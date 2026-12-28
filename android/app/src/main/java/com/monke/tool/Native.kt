@@ -68,6 +68,22 @@ object Native {
     /** Every client, signed in or not. Closed ones stay closed until someone opens them. */
     external fun openAllClients(signedOut: Boolean): String
     external fun closeAllClients(): String
+    /** Removes such a client from the phone, with its data. */
+    external fun uninstallClient(pkg: String): String
+
+    // The Client Cloner's work as root (cloner.rs). "" on success, else the reason.
+    /** APKs to clone from: kind ("app" or "file"), path, bytes, changed (epoch seconds), version or ""; U+001F and U+001E. */
+    external fun cloneSources(): String
+    /** Copies an APK into the file [to], which Monke has made. */
+    external fun fetchApk(path: String, to: String): String
+    /** Installs a finished clone over an older one of the same package. */
+    external fun installClone(apk: String, pkg: String): String
+    /** Copies a finished clone to Download/Monke Clones/[name].apk. */
+    external fun saveClone(apk: String, name: String): String
+    /** Download/clones.json, or "ERR reason". */
+    external fun readCloneSet(): String
+    /** Copies [file] to Download/clones.json. */
+    external fun saveCloneSet(file: String): String
     /** Asks Roblox whether the account can play; "" when it answered. */
     external fun checkAccount(user: String): String
 

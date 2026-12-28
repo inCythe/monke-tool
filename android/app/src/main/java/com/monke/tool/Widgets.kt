@@ -125,7 +125,7 @@ internal fun FitText(
 
 /** Monke's own icon. */
 @Composable
-internal fun Mark(size: Dp) = Image(painterResource(R.mipmap.ic_launcher), null, Modifier.size(size))
+internal fun Mark(size: Dp) = Image(painterResource(R.drawable.logo), null, Modifier.size(size))
 
 @Composable
 internal fun Brand(compact: Boolean = false) {

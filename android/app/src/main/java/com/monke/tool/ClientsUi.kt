@@ -133,10 +133,10 @@ internal fun AppModel.lookOf(c: Client): Look {
 
 // ---- actions ---------------------------------------------------------------
 
-/** [ask]: the first tap turns the button into "Sure?". */
+/** [ask]: the first tap turns the button into [asks]. */
 internal class Action(
     val label: String, val icon: Ico, val ask: Boolean = false, val danger: Boolean = false,
-    val enabled: Boolean = true, val main: Boolean = false, val call: () -> String,
+    val enabled: Boolean = true, val main: Boolean = false, val asks: String = "Sure?", val call: () -> String,
 )
 
 /** Every action of a client, always all of them and in the same places. */
@@ -145,6 +145,8 @@ private fun actionsOf(c: Client): List<Action> {
         Action("Open", Ico.Play, enabled = !c.isOpen, main = true) { Native.openClient(c.pkg) },
         Action("Restart", Ico.Rotate, enabled = c.isOpen) { Native.openClient(c.pkg) },
         Action("Close", Ico.X, enabled = c.isOpen) { Native.closeClient(c.pkg) },
+        // Without an account to take off the list, it is the app that goes.
+        Action("Delete", Ico.Trash, ask = true, danger = true, asks = "Uninstall?") { Native.uninstallClient(c.pkg) },
     )
     return listOf(
         Action(if (c.isOpen) c.joinLabel else "Join", Ico.Rotate, enabled = c.mode != ClientMode.Blocked, main = true) { Native.rejoinAccount(user) },
@@ -158,12 +160,14 @@ private fun actionsOf(c: Client): List<Action> {
 
 @Composable
 private fun ActionButton(model: AppModel, c: Client, a: Action, confirm: Pair<String?, (String) -> Boolean>, fontSize: TextUnit, start: Boolean, modifier: Modifier) {
-    val armed = confirm.first == a.label
+    // The second tap counts only for the same client, with the same meaning.
+    val key = c.pkg + a.label + a.asks
+    val armed = confirm.first == key
     GroupButton(
-        if (armed) "Sure?" else a.label, a.icon, fontSize, modifier,
+        if (armed) a.asks else a.label, a.icon, fontSize, modifier,
         if (a.danger || armed) Err else Fg, model.pending[c.pkg] == null && a.enabled,
         start = start, main = a.main && !armed,
-    ) { if (!a.ask || confirm.second(a.label)) model.act(c.pkg, c.name, a.label, a.call) }
+    ) { if (!a.ask || confirm.second(key)) model.act(c.pkg, c.name, a.label, a.call) }
 }
 
 /** All buttons of a client below each other, beside its picture. */

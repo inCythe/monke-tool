@@ -59,6 +59,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Native.load()
+        ClonerWork.load(this)
         OrientationOverlay.applyFromConfig(this)
         Thread { runCatching { Native.ensureDisplay() } }.apply { isDaemon = true }.start()
         // Monitoring only starts when asked to: opening the app never picks a
@@ -98,6 +99,7 @@ class MainActivity : ComponentActivity() {
 
 internal enum class Tab(val label: String, val icon: Ico) {
     Clients("Clients", Ico.Grid),
+    Cloner("Client Cloner", Ico.Copy),
     Activity("Activity", Ico.Activity),
     Settings("Settings", Ico.Settings),
 }
@@ -414,6 +416,7 @@ private fun App() {
             val page: @Composable () -> Unit = {
                 when (tab) {
                     Tab.Clients -> ClientsPage(model) { opened = it }
+                    Tab.Cloner -> ClonerPage()
                     Tab.Settings -> SettingsPage(model)
                     Tab.Activity -> ActivityPage(model)
                 }
@@ -511,7 +514,7 @@ private fun BottomNav(selected: Tab, onSelect: (Tab) -> Unit) {
                         Icon(t.icon, if (on) Accent else Fg3, 20.dp)
                     }
                     Spacer(Modifier.height(3.dp))
-                    Text(t.label, color = if (on) Fg else Fg3, fontSize = MICRO, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
+                    FitText(t.label, if (on) Fg else Fg3, MICRO, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal)
                 }
             }
         }

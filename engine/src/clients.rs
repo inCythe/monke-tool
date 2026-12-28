@@ -23,6 +23,9 @@ impl<T: Clone> Cached<T> {
         }
         g.as_ref().map(|(_, v)| v.clone())
     }
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 /// Every app that opens Roblox links the way the Roblox client does. Then a line
@@ -73,10 +76,16 @@ pub fn window_of(package: &str) -> Window {
     KINDS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(x, _)| x == p).map_or(Window::AppCloner, |(_, w)| *w)
 }
 
-/// Installed clients, sorted, so each keeps its place.
-pub fn installed(cfg: &Config) -> Vec<String> {
-    static FOUND: Cached<Vec<String>> = Cached::new();
-    let mut all = FOUND
+static FOUND: Cached<Vec<String>> = Cached::new();
+
+/// A client was installed or removed: the next look asks the phone again.
+pub fn forget() {
+    FOUND.clear();
+}
+
+/// The clients the phone has.
+pub fn found(cfg: &Config) -> Vec<String> {
+    FOUND
         .get(Duration::from_secs(60), || {
             let out = run_script(cfg, &cfg.pad_code, FIND).ok()?;
             let v = packages_in(&out);
@@ -86,11 +95,44 @@ pub fn installed(cfg: &Config) -> Vec<String> {
             *KINDS.lock().unwrap_or_else(|e| e.into_inner()) = kinds_in(&out);
             Some(v)
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// Installed clients and those of the accounts, sorted, so each keeps its place.
+pub fn installed(cfg: &Config) -> Vec<String> {
+    let mut all = found(cfg);
     all.extend(cfg.accounts.iter().map(|a| a.package_or_default().to_string()));
     all.sort();
     all.dedup();
     all
+}
+
+/// Whether `package` may be removed: `Ok(false)` when it is no client the phone
+/// has, so it can only be gone already. An account goes with its client
+/// ([`device::Uninstalled`]), so one that has an account stays.
+fn may_uninstall(package: &str, clients: &[String], cfg: &Config) -> Result<bool, String> {
+    if package == "com.monke.tool" || packages_in(package) != [package] {
+        return Err("this is not a Roblox client".into());
+    }
+    if let Some(a) = cfg.accounts.iter().find(|a| a.package_or_default().trim() == package) {
+        return Err(format!("{} is signed in to it now. Log out first.", a.username));
+    }
+    Ok(clients.iter().any(|c| c == package))
+}
+
+/// Removes a client nobody is signed in to from the phone, with its data.
+pub fn uninstall(cfg: &Config, package: &str) -> Result<(), String> {
+    let out = if may_uninstall(package, &found(cfg), cfg)? {
+        device::run_client_action(&device::uninstall_script(package)).and_then(|o| device::uninstall_result(&o))
+    } else {
+        match device::is_installed(package) {
+            Some(false) => Ok(()),
+            Some(true) => Err("this is not a Roblox client".into()),
+            None => Err("the phone did not answer. Try again.".into()),
+        }
+    };
+    forget();
+    out
 }
 
 /// Shell step that rewrites a settings file of a closed client: without the lines
@@ -240,6 +282,29 @@ mod tests {
         let out = String::from_utf8_lossy(&o.stdout).to_string();
         assert_eq!(packages_in(&out), ["astral.floatA", "free.nokaA", "free.nokaB", "free.nokaC"], "{out}");
         assert_eq!(kinds_in(&out), [("astral.floatA".to_string(), Window::Astral), ("free.nokaB".to_string(), Window::Plain)], "{out}");
+    }
+
+    #[test]
+    fn only_clients_without_an_account_can_be_removed() {
+        let mut cfg = Config::default();
+        cfg.accounts = vec![crate::model::Account { username: "Someone".into(), package: "free.nokaB".into(), ..Default::default() }];
+        let clients = ["free.nokaA", "free.nokaB", "com.monke.tool"].map(String::from);
+        assert_eq!(may_uninstall("free.nokaA", &clients, &cfg), Ok(true));
+        assert_eq!(may_uninstall("free.nokaC", &clients, &cfg), Ok(false));
+        assert!(may_uninstall("free.nokaB", &clients, &cfg).unwrap_err().contains("Someone"));
+        for bad in ["com.monke.tool", "", "free.nokaA; reboot", "free.nokaA\nfree.nokaA", " free.nokaA"] {
+            assert!(may_uninstall(bad, &clients, &cfg).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_forgotten_list_is_read_again() {
+        let c: Cached<u8> = Cached::new();
+        let hour = Duration::from_secs(3600);
+        assert_eq!((c.get(hour, || Some(1)), c.get(hour, || Some(2))), (Some(1), Some(1)));
+        c.clear();
+        // The last client is gone: nothing found must not bring the old list back.
+        assert_eq!((c.get(hour, || None), c.get(hour, || Some(3))), (None, Some(3)));
     }
 
     #[test]

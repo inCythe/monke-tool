@@ -11,6 +11,7 @@
 //!   `android_main` below.
 
 pub mod clients;
+pub mod cloner;
 pub mod dash;
 pub mod device;
 pub mod engine;

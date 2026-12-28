@@ -12,8 +12,8 @@ android {
         applicationId = "com.monke.tool"
         minSdk = 26
         targetSdk = 34
-        versionCode = 74
-        versionName = "0.9.16"
+        versionCode = 75
+        versionName = "0.10.0"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
@@ -47,4 +47,6 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    // Signs and checks the clones of the Client Cloner.
+    implementation("com.android.tools.build:apksig:8.7.3")
 }
