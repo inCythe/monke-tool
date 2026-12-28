@@ -1316,7 +1316,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                         launch_owned,
                         launch_timer,
                         prev_detail: old_detail.clone(),
-                        restarting,
+                        // The client is already in a game: the restart is over,
+                        // even if its own flag was never cleared.
+                        restarting: restarting
+                            && !matches!(st, crate::device::ClientState::InGame),
                         restart_timer,
                         launch_timeout: cfg.launch_timeout,
                         teleport_grace: cfg.teleport_grace_s,
@@ -1391,6 +1394,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                             rt.starting_since = view.starting_since;
                             if view.online {
                                 rt.failures = 0;
+                                rt.restarting = false;
                             }
                             rt.last_check = Some(now);
                         }
