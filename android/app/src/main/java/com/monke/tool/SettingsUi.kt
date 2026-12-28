@@ -334,7 +334,7 @@ internal fun SettingsPage(model: AppModel) {
                 { SwitchRow("Close clients before the first launch", "Gives monitoring a clean start", f.kills) { v -> edit { f.kills = v } } },
             )
             Group.Clients -> Rows(
-                { NumberRow("Card preview cap", "Seconds between card picture updates. 0 stops them.", f.cardRefresh, "1", "s") { v -> edit { f.cardRefresh = v } } },
+                { NumberRow("Card Preview Speed", "Seconds between card picture updates. 0 stops them.", f.cardRefresh, "1", "s") { v -> edit { f.cardRefresh = v } } },
                 {
                     ChoiceRow(
                         "Picture sharpness", "Width the card pictures are scaled to. Wider is sharper and heavier.",
