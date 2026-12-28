@@ -363,7 +363,6 @@ internal object Screens {
         val reader = android.media.ImageReader.newInstance(
             screen.w, screen.h, android.graphics.PixelFormat.RGBA_8888, 2,
         )
-        var last = 0L
         // Two buffers and a bitmap kept across frames, so a capped stream does
         // not allocate a megabyte a frame and stutter on the collector.
         var padded = ByteArray(0)
@@ -378,10 +377,6 @@ internal object Screens {
         val frames = Handler(worker.looper)
         reader.setOnImageAvailableListener({ r ->
             val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-            val now = SystemClock.elapsedRealtime()
-            val gap = 1000L / liveFps.coerceIn(1, 60)
-            if (now - last < gap) { runCatching { img.close() }; return@setOnImageAvailableListener }
-            last = now
             try {
                 val plane = img.planes[0]
                 val w = img.width

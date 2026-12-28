@@ -77,8 +77,6 @@ private class SettingsForm {
     var checkLocked by mutableStateOf(true)
     var clientHeight by mutableStateOf(720)
     var cardRefresh by mutableStateOf("1000")
-    var liveFps by mutableStateOf("30")
-    var clientFps by mutableStateOf("0")
     var cardPx by mutableStateOf("360")
     var showPics by mutableStateOf(true)
     var showBar by mutableStateOf(true)
@@ -121,8 +119,6 @@ private class SettingsForm {
         checkLocked = o.optBoolean("check_locked", true)
         clientHeight = o.optInt("client_height", 720)
         cardRefresh = (o.optLong("card_refresh_ms", 1000) / 1000).toString()
-        liveFps = o.optInt("live_fps", 30).toString()
-        clientFps = o.optInt("client_fps_cap", 0).toString()
         cardPx = o.optInt("card_picture_px", 360).toString()
         showPics = o.optBoolean("show_card_pictures", true)
         showBar = o.optBoolean("show_countdown_bar", true)
@@ -170,8 +166,6 @@ private class SettingsForm {
             .put("check_locked", checkLocked)
             .put("client_height", clientHeight)
             .put("card_refresh_ms", l(cardRefresh, 1).coerceIn(0, 60) * 1000)
-            .put("live_fps", i(liveFps, 30).coerceIn(1, 60))
-            .put("client_fps_cap", i(clientFps, 0).coerceIn(0, 120))
             .put("card_picture_px", i(cardPx, 360).coerceIn(160, 640))
             .put("show_card_pictures", showPics)
             .put("show_countdown_bar", showBar)
@@ -340,17 +334,7 @@ internal fun SettingsPage(model: AppModel) {
                 { SwitchRow("Close clients before the first launch", "Gives monitoring a clean start", f.kills) { v -> edit { f.kills = v } } },
             )
             Group.Clients -> Rows(
-                { NumberRow("Live update speed", "Seconds between card picture updates. 0 stops them.", f.cardRefresh, "1", "s") { v -> edit { f.cardRefresh = v } } },
-                {
-                    SettingRow("Preview frame rate", "Frames per second sent to the opened client's picture. 1 to 60.") {
-                        InlineField(f.liveFps, "30", suffix = "fps") { v -> edit { f.liveFps = v.take(2) } }
-                    }
-                },
-                {
-                    SettingRow("Client FPS cap", "Caps Roblox's own frame rate through its frame flag when the client starts. 0 leaves it alone. Needs root.") {
-                        InlineField(f.clientFps, "0", suffix = "fps") { v -> edit { f.clientFps = v.take(3) } }
-                    }
-                },
+                { NumberRow("Card preview cap", "Seconds between card picture updates. 0 stops them.", f.cardRefresh, "1", "s") { v -> edit { f.cardRefresh = v } } },
                 {
                     ChoiceRow(
                         "Picture sharpness", "Width the card pictures are scaled to. Wider is sharper and heavier.",
