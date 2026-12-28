@@ -903,7 +903,15 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
             if let Err(e) = crate::device::close_clients(&cfg, &cfg.pad_code, &pkgs) {
                 log(&shared, Level::Error, format!("could not close every client: {e}"));
             }
-            guard = Guard::new(snapshot(&shared).len());
+            // Everything was just closed on purpose: hold the watchdog for a
+            // cooldown, or it reads the kill as "offline" and starts a second
+            // restart on top of the launch queue.
+            let restarted_at = Instant::now();
+            let accounts = snapshot(&shared).len();
+            guard = Guard::new(accounts);
+            for idx in 0..accounts {
+                guard.mark(idx, restarted_at);
+            }
             exec_watch.clear();
             prev_session.clear();
             launch_all(&cfg, &shared, &stop, false);
@@ -1960,7 +1968,7 @@ fn send_event(
     tone: Option<apis::Tone>,
     ping: Option<&str>,
 ) {
-    if cfg.webhook_url.trim().is_empty() || !cfg.webhook_events {
+    if cfg.webhook_url.trim().is_empty() {
         return;
     }
     let mut embed = status_snapshot(shared, Some(headline), Some(note), tone);

@@ -364,31 +364,47 @@ internal object Screens {
             screen.w, screen.h, android.graphics.PixelFormat.RGBA_8888, 2,
         )
         var last = 0L
+        // Two buffers and a bitmap kept across frames, so a capped stream does
+        // not allocate a megabyte a frame and stutter on the collector.
+        var padded = ByteArray(0)
+        var pixels = ByteArray(0)
+        var frame: Bitmap? = null
+        // Conversion runs on its own thread; only the swap to the view is on main.
+        val worker = HandlerThread("monke-frame").apply { start() }
+        val frames = Handler(worker.looper)
         reader.setOnImageAvailableListener({ r ->
             val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+            val now = SystemClock.elapsedRealtime()
+            val gap = 1000L / liveFps.coerceIn(1, 60)
+            if (now - last < gap) { runCatching { img.close() }; return@setOnImageAvailableListener }
+            last = now
             try {
-                val gap = 1000L / liveFps.coerceIn(1, 60)
-                val now = SystemClock.elapsedRealtime()
-                if (now - last < gap) return@setOnImageAvailableListener
-                last = now
                 val plane = img.planes[0]
                 val w = img.width
                 val h = img.height
-                val padded = ByteArray(plane.rowStride * h)
+                if (padded.size != plane.rowStride * h) padded = ByteArray(plane.rowStride * h)
+                if (pixels.size != w * 4 * h) pixels = ByteArray(w * 4 * h)
                 plane.buffer.rewind()
                 plane.buffer.get(padded)
-                val bytes = ByteArray(w * 4 * h)
-                for (y in 0 until h) System.arraycopy(padded, y * plane.rowStride, bytes, y * w * 4, w * 4)
-                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                bmp.copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
-                main.post { view.setImageBitmap(bmp) }
+                for (y in 0 until h) System.arraycopy(padded, y * plane.rowStride, pixels, y * w * 4, w * 4)
             } finally {
                 runCatching { img.close() }
             }
-        }, main)
+            frames.post {
+                val w = screen.w
+                val h = screen.h
+                val bmp = frame ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { frame = it }
+                bmp.copyPixelsFromBuffer(ByteBuffer.wrap(pixels))
+                main.post { view.setImageBitmap(bmp) }
+            }
+        }, frames)
         view.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: android.view.View) { show(pkg, reader.surface) }
-            override fun onViewDetachedFromWindow(v: android.view.View) { hide(pkg, reader.surface) }
+            override fun onViewDetachedFromWindow(v: android.view.View) {
+                hide(pkg, reader.surface)
+                worker.quitSafely()
+                runCatching { reader.close() }
+            }
         })
         view.setOnTouchListener { v, e ->
             touch(pkg, e, v.width, v.height)
