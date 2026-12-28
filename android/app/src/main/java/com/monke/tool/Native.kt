@@ -32,7 +32,7 @@ object Native {
     external fun setScreens(spec: String)
     /** "width|height|density" from the settings. */
     external fun screenSize(): String
-    /** Packages, separated by commas. */
+    /** "package=1,…"; 1 = has AppCloner's title bar, 0 = has none. */
     external fun installedClients(): String
     /** Adds a line to Activity. */
     external fun note(text: String, bad: Boolean)

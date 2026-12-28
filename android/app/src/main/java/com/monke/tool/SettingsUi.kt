@@ -76,6 +76,7 @@ private class SettingsForm {
     var checkBan by mutableStateOf(false)
     var checkLocked by mutableStateOf(true)
     var clientHeight by mutableStateOf(720)
+    var fpsCap by mutableStateOf("0")
     var cardRefresh by mutableStateOf("1000")
     var cardPx by mutableStateOf("360")
     var showPics by mutableStateOf(true)
@@ -118,6 +119,7 @@ private class SettingsForm {
         checkBan = o.optBoolean("check_ban", false)
         checkLocked = o.optBoolean("check_locked", true)
         clientHeight = o.optInt("client_height", 720)
+        fpsCap = o.optInt("client_fps_cap", 0).toString()
         cardRefresh = (o.optLong("card_refresh_ms", 1000) / 1000).toString()
         cardPx = o.optInt("card_picture_px", 360).toString()
         showPics = o.optBoolean("show_card_pictures", true)
@@ -165,6 +167,7 @@ private class SettingsForm {
             .put("check_ban", checkBan)
             .put("check_locked", checkLocked)
             .put("client_height", clientHeight)
+            .put("client_fps_cap", i(fpsCap, 0).let { if (it <= 0) 0 else it.coerceIn(5, 240) })
             .put("card_refresh_ms", l(cardRefresh, 1).coerceIn(0, 60) * 1000)
             .put("card_picture_px", i(cardPx, 360).coerceIn(160, 640))
             .put("show_card_pictures", showPics)
@@ -334,6 +337,7 @@ internal fun SettingsPage(model: AppModel) {
                 { SwitchRow("Close clients before the first launch", "Gives monitoring a clean start", f.kills) { v -> edit { f.kills = v } } },
             )
             Group.Clients -> Rows(
+                { NumberRow("Client FPS cap", "Of every client, 5 or more. 0 is no cap. Needs the executor. Used from the next start of monitoring.", f.fpsCap, "0", "FPS") { v -> edit { f.fpsCap = v } } },
                 { NumberRow("Card Preview Speed", "Seconds between card picture updates. 0 stops them.", f.cardRefresh, "1", "s") { v -> edit { f.cardRefresh = v } } },
                 {
                     ChoiceRow(
@@ -395,7 +399,7 @@ internal fun SettingsPage(model: AppModel) {
                 },
                 { SwitchRow("Accounts", "The state of every account", f.whAccounts) { v -> edit { f.whAccounts = v } } },
                 { SwitchRow("Phone health", "CPU, RAM, swap, disk, temperature and uptime", f.whDevice) { v -> edit { f.whDevice = v } } },
-                { SwitchRow("Alerts", "A message for each rejoin and ban", f.whEvents) { v -> edit { f.whEvents = v } } },
+                { SwitchRow("Alerts", "All alert messages. Off sends only the status message", f.whEvents) { v -> edit { f.whEvents = v } } },
                 { SwitchRow("Rejoin alerts", "Send a message when an account rejoins", f.whRejoin) { v -> edit { f.whRejoin = v } } },
                 { SwitchRow("Ban alerts", "Send a message when an account is banned", f.whBan) { v -> edit { f.whBan = v } } },
                 { SwitchRow("Screenshot", "Attach the screen to messages", f.whScreenshot) { v -> edit { f.whScreenshot = v } } },

@@ -780,7 +780,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
     let mut low_mem: std::collections::HashMap<i64, u32> =
         std::collections::HashMap::new();
     let mut last_health = Instant::now() - Duration::from_secs(60);
-    let mut last_scripts = Instant::now() - Duration::from_secs(60);
+    // Whether each account's FPS cap held when it was last told.
+    let mut cap_told: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let log_events = crate::device::spawn_logcat_events(&cfg, stop.clone());
     // Account sync (storage scan) runs on its own thread so a slow shell call
     // never delays the monitor loop.
@@ -835,6 +836,11 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                 );
             }
         });
+    }
+
+    // Roblox reads it when it starts, so before the first launch.
+    if let Err(e) = crate::device::write_fps_flag(&cfg, &cfg.pad_code) {
+        log(&shared, Level::Warn, format!("could not write the FPS cap for Roblox: {e}"));
     }
 
     // Fire every client now; nothing waits for a slow account.
@@ -921,25 +927,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
 
         // Slow health snapshot (focus, wakefulness, memory) every 30 s,
         // sampled off-thread so the probe loop never waits for it.
-        // The autoexec folders appear only once an executor has run, so the
-        // heartbeat is put back on every one of them through the session, not
-        // just at the start.
-        if last_scripts.elapsed() >= Duration::from_secs(45) {
-            last_scripts = Instant::now();
-            let cfg_s = cfg.clone();
-            let shared_s = shared.clone();
-            thread::spawn(move || {
-                let n = crate::device::install_heartbeat_script(&cfg_s, &cfg_s.pad_code);
-                if n > 0 {
-                    log(
-                        &shared_s,
-                        Level::Ok,
-                        format!("executor heartbeat in {n} autoexec folder(s)"),
-                    );
-                }
-            });
-        }
-
         if last_health.elapsed() >= Duration::from_secs(30) {
             last_health = Instant::now();
             let mut pads: Vec<String> = targets
@@ -1073,6 +1060,21 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                 Default::default()
             };
             let now_secs = now_epoch();
+            if cfg.client_fps_cap > 0 {
+                for (user, beat) in &beats {
+                    let Some((fps, held)) = beat.fps else { continue };
+                    if now_secs - beat.t > EXEC_STALE_SECS || cap_told.insert(user.clone(), held) == Some(held) {
+                        continue;
+                    }
+                    let cap = cfg.client_fps_cap;
+                    let (level, text) = if held {
+                        (Level::Ok, format!("{user} runs at {fps} FPS (cap {cap})"))
+                    } else {
+                        (Level::Warn, format!("{user} runs at {fps} FPS, the cap of {cap} has no effect"))
+                    };
+                    log(&shared, level, text);
+                }
+            }
             let health_now = health_map
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1984,6 +1986,11 @@ pub fn status_snapshot(
     )
 }
 
+/// "Alerts" is the switch for all of them; rejoins and bans have their own too.
+fn wants_events(cfg: &Config) -> bool {
+    cfg.webhook_events && !cfg.webhook_url.trim().is_empty()
+}
+
 fn send_event(
     cfg: &Config,
     shared: &SharedRef,
@@ -1992,7 +1999,7 @@ fn send_event(
     tone: Option<apis::Tone>,
     ping: Option<&str>,
 ) {
-    if cfg.webhook_url.trim().is_empty() {
+    if !wants_events(cfg) {
         return;
     }
     let mut embed = status_snapshot(shared, Some(headline), Some(note), tone);
@@ -2358,10 +2365,6 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                 "{}; i=0; while [ $i -lt {ticks} ]; do P=$(pidof {pkg}); [ -n \"$P\" ] && break; sleep 0.2; i=$((i+1)); done; pidof {pkg}",
                 launch_sequence(pkg, server)
             );
-            if cfg.client_fps_cap > 0 {
-                let line = crate::device::apply_client_fps(pkg, cfg.client_fps_cap);
-                log(shared, Level::Info, format!("{}: {line}", acc.username));
-            }
             let launched = crate::device::run_client_script(cfg, &pad, &script);
             drop(turn);
             drop(launch);
@@ -2589,9 +2592,6 @@ fn restart(
     if stop.load(Ordering::Relaxed) || LOGOUT_IN_PROGRESS.load(Ordering::Relaxed) || wanted_row(shared, account).is_none() {
         return;
     }
-    if cfg.client_fps_cap > 0 {
-        crate::device::apply_client_fps(&package, cfg.client_fps_cap);
-    }
     let launched = crate::device::run_client_script(cfg, &pad, &launch_sequence(&package, server));
     drop(turn);
     drop(launch);
@@ -2734,6 +2734,17 @@ pub fn rejoin_now(cfg: Config, shared: SharedRef, idx: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn alerts_switch_turns_events_off() {
+        let mut cfg = Config { webhook_url: "https://example.com/hook".into(), ..Config::default() };
+        assert!(super::wants_events(&cfg));
+        cfg.webhook_events = false;
+        assert!(!super::wants_events(&cfg));
+        cfg.webhook_events = true;
+        cfg.webhook_url = " ".into();
+        assert!(!super::wants_events(&cfg));
+    }
+
     #[test]
     fn no_launch_starts_once_stopping_and_stop_sees_running_ones() {
         use super::*;

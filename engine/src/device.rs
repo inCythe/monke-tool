@@ -1172,11 +1172,63 @@ pub fn cookie_values(
 pub const HEARTBEAT_LUA: &str = r#"-- Monke Tool executor heartbeat: wait for game load + LocalPlayer, then write
 -- immediately and keep updating every 0.5s. Retry startup errors while the
 -- DataModel is still initializing (autoexec can run before the game is ready).
+local cap, fps, capped = MONKE_FPS_CAP, nil, true
+
+-- Keeps the game at `cap` FPS and measures what it really runs at. A way that
+-- does not slow it down is followed by the next one.
+local function limit(user)
+  local mark = "monke_fps_" .. user .. ".txt"
+  local function setting(n)
+    local s = UserSettings():GetService("UserGameSettings")
+    if not pcall(function() s.FramerateCap = n end) then sethiddenproperty(s, "FramerateCap", n) end
+  end
+  if cap <= 0 then
+    -- Roblox keeps its own setting, so undo what an earlier cap left there.
+    pcall(function()
+      if isfile(mark) then
+        setting(-1)
+        delfile(mark)
+      end
+    end)
+    return
+  end
+  local ways = {
+    function() (setfpscap or set_fps_cap)(cap) end,
+    function() setfflag("DFIntTaskSchedulerTargetFps", tostring(cap)) end,
+    function()
+      writefile(mark, "1")
+      setting(cap)
+    end,
+  }
+  local frames = 0
+  game:GetService("RunService").RenderStepped:Connect(function() frames = frames + 1 end)
+  local way, over = 1, 0
+  while true do
+    for i = 1, way do pcall(ways[i]) end
+    local from, at = frames, os.clock()
+    task.wait(5)
+    fps = math.floor((frames - from) / (os.clock() - at) + 0.5)
+    if fps <= cap * 1.15 + 1 then
+      over, capped = 0, true
+    else
+      over = over + 1
+      if over >= 2 then
+        if way < #ways then way, over = way + 1, 0 else capped = false end
+      end
+    end
+  end
+end
+
+local limiting = false
 local function beat()
   local Players = game:GetService("Players")
   repeat
     task.wait(0.5)
   until game:IsLoaded() and Players.LocalPlayer ~= nil
+  if not limiting then
+    limiting = true
+    task.spawn(limit, Players.LocalPlayer.Name)
+  end
   local counter = 0
   while true do
     pcall(function()
@@ -1189,8 +1241,9 @@ local function beat()
         pcall(function() job = tostring(game.JobId or "") end)
         counter = counter + 1
         local data = string.format(
-          '{"t":%d,"counter":%d,"place":%d,"user":"%s","job":"%s"}',
-          os.time(), counter, place, user, job
+          '{"t":%d,"counter":%d,"place":%d,"user":"%s","job":"%s"%s}',
+          os.time(), counter, place, user, job,
+          fps and string.format(',"fps":%d,"capped":%d', fps, capped and 1 or 0) or ""
         )
         if writefile then writefile("monke_exec_" .. user .. ".json", data) end
       end
@@ -1203,6 +1256,11 @@ while true do
   task.wait(0.5)
 end
 "#;
+
+/// [`HEARTBEAT_LUA`] with the FPS cap from the settings; 0 leaves the FPS alone.
+fn heartbeat_lua(cap: u32) -> String {
+    HEARTBEAT_LUA.replace("MONKE_FPS_CAP", &cap.to_string())
+}
 
 /// The file for the autoexec folder: `body` runs now and, through the
 /// executor's `queue_on_teleport`, again after every teleport, also where
@@ -1300,7 +1358,7 @@ pub fn install_heartbeat_script(cfg: &Config, pad_code: &str) -> usize {
         let script = format!(
             // monke_prompt.lua: versions 0.6.4 to 0.6.24 put it there.
             "rm -f \"{d}/monke_prompt.lua\"; echo {} | base64 -d > \"{d}/monke_heartbeat.lua\" 2>/dev/null && echo ok",
-            b64(&queued_on_teleport("monke_heartbeat", HEARTBEAT_LUA)),
+            b64(&queued_on_teleport("monke_heartbeat", &heartbeat_lua(cfg.client_fps_cap))),
         );
         if run_script(cfg, pad_code, &script)
             .map(|o| o.contains("ok"))
@@ -1364,6 +1422,8 @@ pub fn write_exec_request(
 pub struct Heartbeat {
     pub t: i64,
     pub token: String,
+    /// Measured FPS while a cap is set, and whether the cap holds.
+    pub fps: Option<(u32, bool)>,
 }
 
 /// Delete the old heartbeat file(s) before arming a new executor check.
@@ -1426,6 +1486,8 @@ fn parse_heartbeats(out: &str) -> (std::collections::HashMap<String, Heartbeat>,
             .and_then(|r| r[..r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len())].parse::<i64>().ok())
             .unwrap_or(0)
             .max(mtime.parse().unwrap_or(0));
+        let number = |key: &str| after(key).and_then(|r| r[..r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len())].parse::<u32>().ok());
+        let fps = number("\"fps\":").map(|n| (n, number("\"capped\":") != Some(0)));
         let token = after("\"token\":").and_then(|r| r.split('"').nth(1)).unwrap_or("").to_string();
         // The path goes into a root shell script again.
         if !path.contains('\'') {
@@ -1433,6 +1495,9 @@ fn parse_heartbeats(out: &str) -> (std::collections::HashMap<String, Heartbeat>,
         }
         let beat = map.entry(user.to_string()).or_default();
         if t >= beat.t || beat.token.is_empty() {
+            if t >= beat.t {
+                beat.fps = fps;
+            }
             beat.t = t.max(beat.t);
             if !token.is_empty() {
                 beat.token = token;
@@ -1582,38 +1647,43 @@ pub fn launcher_step(pkg: &str) -> String {
     )
 }
 
-/// Cap the client's own frame rate through Roblox's task scheduler flag.
-///
-/// Roblox reads `ClientAppSettings.json` on start, so the file is rewritten
-/// before every launch; the existing flags are kept. Root only, and the same
-/// path on Android 10 and up. Returns a line for the log.
-pub fn apply_client_fps(package: &str, fps: u32) -> String {
-    let pkg = package.trim();
-    if fps == 0 {
-        return "client fps cap off".into();
+/// Where the Roblox app itself looks for flags to override when it starts. One
+/// file for every client.
+const FLAGS_FILE: &str = "/data/local/tmp/ClientAppSettings.json";
+const FPS_FLAG: &str = "DFIntTaskSchedulerTargetFps";
+
+/// The flags file with the FPS cap in it, or without it for 0. Other flags stay.
+/// `None`: nothing to change.
+fn flags_with_cap(old: &str, cap: u32) -> Option<String> {
+    let mut flags: serde_json::Map<String, Value> = if old.trim().is_empty() {
+        Default::default()
+    } else {
+        // Not ours to repair.
+        serde_json::from_str(old.trim()).ok()?
+    };
+    let before = flags.clone();
+    if cap == 0 {
+        flags.remove(FPS_FLAG);
+    } else {
+        flags.insert(FPS_FLAG.into(), cap.to_string().into());
     }
-    let path = format!("/data/data/{pkg}/files/ClientAppSettings.json");
-    let mut flags: serde_json::Map<String, serde_json::Value> = run_local(&format!("cat {path}"))
-        .ok()
-        .and_then(|t| serde_json::from_str(t.trim()).ok())
-        .unwrap_or_default();
-    let before = flags.get("DFIntTaskSchedulerTargetFps").cloned();
-    let want = serde_json::Value::from(fps);
-    if before.as_ref() == Some(&want) {
-        return format!("client fps cap {fps} already set");
-    }
-    flags.insert("DFIntTaskSchedulerTargetFps".into(), want.clone());
-    let body = serde_json::Value::Object(flags).to_string().replace('\'', "'\\''");
-    let dir = format!("/data/data/{pkg}/files");
-    let cmd = format!(
-        "mkdir -p {dir} 2>/dev/null; printf '%s' '{body}' > {path} 2>/dev/null; chmod 660 {path} 2>/dev/null; grep -c DFIntTaskSchedulerTargetFps {path} 2>/dev/null"
-    );
-    match run_local(&cmd) {
-        Ok(out) if out.trim().parse::<u32>().unwrap_or(0) > 0 => {
-            format!("client fps cap {fps} written to {pkg}")
-        }
-        Ok(_) => format!("client fps cap: {path} could not be read back"),
-        Err(e) => format!("client fps cap: {e}"),
+    (flags != before).then(|| Value::Object(flags).to_string())
+}
+
+/// Puts the FPS cap where Roblox reads it at its next start. The script in the
+/// game ([`heartbeat_lua`]) sets it as well and measures the result.
+pub fn write_fps_flag(cfg: &Config, pad_code: &str) -> Result<(), String> {
+    let old = run_script(cfg, pad_code, &format!("cat {FLAGS_FILE} 2>/dev/null; true"))?;
+    let Some(new) = flags_with_cap(&old, cfg.client_fps_cap) else { return Ok(()) };
+    let script = if new == "{}" {
+        format!("rm -f {FLAGS_FILE}; echo ok")
+    } else {
+        format!("echo {} | base64 -d > {FLAGS_FILE} && chmod 644 {FLAGS_FILE} && echo ok", b64(&new))
+    };
+    match run_script(cfg, pad_code, &script) {
+        Ok(o) if o.contains("ok") => Ok(()),
+        Ok(o) => Err(o.trim().to_string()),
+        Err(e) => Err(e),
     }
 }
 
@@ -2019,6 +2089,17 @@ mod tests {
         assert!(warm.starts_with("COLD=\"  \"; "));
     }
 
+    #[test]
+    fn fps_flag_leaves_other_flags_alone() {
+        use super::flags_with_cap as f;
+        assert_eq!(f("", 15).unwrap(), r#"{"DFIntTaskSchedulerTargetFps":"15"}"#);
+        assert_eq!(f("", 0), None);
+        assert_eq!(f(r#"{"DFIntTaskSchedulerTargetFps":"15"}"#, 15), None);
+        assert_eq!(f(r#"{"DFIntTaskSchedulerTargetFps":"15"}"#, 0).unwrap(), "{}");
+        assert_eq!(f(r#"{"FFlagX":"True","DFIntTaskSchedulerTargetFps":30}"#, 0).unwrap(), r#"{"FFlagX":"True"}"#);
+        assert_eq!(f("not json", 15), None);
+    }
+
     /// Runs the real scripts on a folder that looks like the phone's storage.
     #[test]
     fn heartbeats_are_searched_once_and_then_read_in_place() {
@@ -2031,8 +2112,8 @@ mod tests {
         };
         for (folder, user, text) in [
             ("Arceus X/Workspace", "PlayerOne", r#"{"t":99999999990,"counter":3,"place":1,"user":"PlayerOne","job":""}"#),
-            ("Other/Workspace", "PlayerOne", r#"{"t":5,"user":"PlayerOne"}"#),
-            ("Arceus X/Workspace", "Player_Two", "{\"t\":99999999991,\n\"token\":\"abc\"}\n"),
+            ("Other/Workspace", "PlayerOne", r#"{"t":5,"user":"PlayerOne","fps":60,"capped":0}"#),
+            ("Arceus X/Workspace", "Player_Two", "{\"t\":99999999991,\n\"token\":\"abc\",\"fps\":15,\"capped\":1}\n"),
             ("Arceus X/Workspace", "Empty", ""),
         ] {
             std::fs::create_dir_all(dir.join(folder)).unwrap();
@@ -2042,6 +2123,7 @@ mod tests {
         assert_eq!((map.len(), files.len()), (3, 4), "{files:?}");
         assert_eq!(map["PlayerOne"].t, 99999999990, "the newer of two files");
         assert_eq!((map["Player_Two"].t, map["Player_Two"].token.as_str()), (99999999991, "abc"));
+        assert_eq!((map["PlayerOne"].fps, map["Player_Two"].fps), (None, Some((15, true))));
         assert!(map["Empty"].t > 0, "the file's own time");
         let one: super::BeatFiles = files.into_iter().filter(|(u, _)| u == "PlayerOne").collect();
         let script = super::heartbeat_script(&one, false);
@@ -2080,11 +2162,12 @@ mod tests {
     /// Printed for a run in a real Lua: `cargo test lua_scripts -- --nocapture`.
     #[test]
     fn lua_scripts_can_be_quoted_and_queue_themselves() {
-        for (name, body) in [("monke_heartbeat", super::HEARTBEAT_LUA)] {
+        for (name, body) in [("monke_heartbeat", &super::heartbeat_lua(15)), ("monke_heartbeat", &super::heartbeat_lua(0))] {
+            assert!(!body.contains("MONKE_FPS_CAP"));
             let lua = super::queued_on_teleport(name, body);
             assert_eq!(lua.matches("[==[").count(), 3, "the quote and both copies of the queue line");
             assert_eq!(lua.matches("]==]").count(), 1, "nothing inside may end the quote");
-            assert_eq!(lua.matches(body).count(), 2);
+            assert_eq!(lua.matches(body.as_str()).count(), 2);
             println!("\u{1}{name}\u{2}{lua}\u{3}");
         }
     }

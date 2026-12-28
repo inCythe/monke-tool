@@ -137,8 +137,8 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
     var cardRefreshMs by mutableStateOf(1000L)
     /** Width the card pictures are scaled to. */
     var cardPicturePx by mutableStateOf(360)
-    /** Frame rate asked of the opened client's display. */
-    var liveFps by mutableStateOf(30)
+    /** FPS cap of the clients, 0 = none. */
+    var fpsCap by mutableStateOf(0)
     var showPictures by mutableStateOf(true)
     var showBar by mutableStateOf(true)
     var dimClosed by mutableStateOf(true)
@@ -305,12 +305,11 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
             execCheck = ec
             cardRefreshMs = cfg?.optLong("card_refresh_ms", 1000L)?.coerceIn(0L, 60_000L) ?: 1000L
             cardPicturePx = cfg?.optInt("card_picture_px", 360)?.coerceIn(160, 640) ?: 360
-            liveFps = cfg?.optInt("live_fps", 30)?.coerceIn(1, 60) ?: 30
+            fpsCap = cfg?.optInt("client_fps_cap", 0) ?: 0
             showPictures = cfg?.optBoolean("show_card_pictures", true) ?: true
             showBar = cfg?.optBoolean("show_countdown_bar", true) ?: true
             dimClosed = cfg?.optBoolean("dim_closed_cards", true) ?: true
             Screens.pictureWidth = cardPicturePx
-            Screens.liveFps = liveFps
             publish(s, a, o, err)
         }
     }

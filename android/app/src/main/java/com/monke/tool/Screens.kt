@@ -173,12 +173,13 @@ internal object Screens {
         val (w, h, dpi) = Native.screenSize().split('|').map { it.toInt() }
         val bar = titleBar(app)
         var list = ""
-        for (p in pkgs) {
+        for (entry in pkgs) {
+            val p = entry.substringBefore('=')
             val out = ask(to, ScreenHelper.MAKE) {
                 writeString(p)
                 writeInt(w)
-                // The plain Roblox app has no title bar.
-                writeInt(if (p == "com.roblox.client") h else h + bar)
+                // Only clones made with AppCloner have a title bar.
+                writeInt(if (entry.endsWith("=0")) h else h + bar)
                 writeInt(dpi)
                 writeInt(if (resize) 1 else 0)
             }

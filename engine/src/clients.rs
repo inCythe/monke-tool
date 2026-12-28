@@ -25,8 +25,11 @@ impl<T: Clone> Cached<T> {
     }
 }
 
-/// Every app that opens Roblox links the way the Roblox client does.
-const FIND: &str = r#"cmd package query-activities --brief -a android.intent.action.VIEW -d roblox://placeId=1 2>/dev/null | grep -oE '[A-Za-z0-9_.]+/[A-Za-z0-9_.]*ActivityProtocolLaunch' | cut -d/ -f1; pm list packages 2>/dev/null | sed 's/^package://' | grep -E '^(free\.noka[A-Z]|com\.roblox\.client)$'; true"#;
+/// Every app that opens Roblox links the way the Roblox client does. Then a line
+/// `PLAIN <package>` for each one that is certainly not made with AppCloner: only
+/// those clones carry its classes, and only they draw a title bar. What can't be
+/// read gets no line and counts as having one.
+const FIND: &str = r#"L=$( { cmd package query-activities --brief -a android.intent.action.VIEW -d roblox://placeId=1 2>/dev/null | grep -oE '[A-Za-z0-9_.]+/[A-Za-z0-9_.]*ActivityProtocolLaunch' | cut -d/ -f1; pm list packages 2>/dev/null | sed 's/^package://' | grep -E '^(free\.noka[A-Z]|com\.roblox\.client)$'; } | sort -u); echo "$L"; for p in $L; do D=$(dumpsys package $p 2>/dev/null); case "$D" in *com.applisto.appcloner*) ;; *"Package [$p]"*) echo "PLAIN $p";; esac; done; true"#;
 
 fn packages_in(out: &str) -> Vec<String> {
     let ok = |p: &str| p.contains('.') && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'));
@@ -36,13 +39,32 @@ fn packages_in(out: &str) -> Vec<String> {
     v
 }
 
+/// The packages without a title bar, from the output of [`FIND`].
+fn plain_in(out: &str) -> Vec<String> {
+    out.lines().filter_map(|l| l.trim().strip_prefix("PLAIN ")).map(String::from).collect()
+}
+
+/// The packages [`FIND`] last saw without a title bar.
+static PLAIN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether this client draws AppCloner's title bar. Yes until the phone was asked.
+pub fn has_title_bar(package: &str) -> bool {
+    let p = package.trim();
+    p != "com.roblox.client" && !PLAIN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|x| x == p)
+}
+
 /// Installed clients, sorted, so each keeps its place.
 pub fn installed(cfg: &Config) -> Vec<String> {
     static FOUND: Cached<Vec<String>> = Cached::new();
     let mut all = FOUND
         .get(Duration::from_secs(60), || {
-            let v = packages_in(&run_script(cfg, &cfg.pad_code, FIND).ok()?);
-            (!v.is_empty()).then_some(v)
+            let out = run_script(cfg, &cfg.pad_code, FIND).ok()?;
+            let v = packages_in(&out);
+            if v.is_empty() {
+                return None;
+            }
+            *PLAIN.lock().unwrap_or_else(|e| e.into_inner()) = plain_in(&out);
+            Some(v)
         })
         .unwrap_or_default();
     all.extend(cfg.accounts.iter().map(|a| a.package_or_default().to_string()));
@@ -68,8 +90,8 @@ fn fill_script(package: &str, w: i32, h: i32) -> String {
 /// process to end: a client that still runs is not changed.
 pub fn place_step(package: &str) -> String {
     let p = package.trim();
-    // The plain Roblox app fills its screen by itself.
-    let Some(s) = crate::screens::of(p).filter(|_| p != "com.roblox.client") else {
+    // Clients without AppCloner's window fill their screen by themselves.
+    let Some(s) = crate::screens::of(p).filter(|_| has_title_bar(p)) else {
         return "true".into();
     };
     format!(r#"i=0; while [ $i -lt 15 ] && [ -n "$(pidof {p})" ]; do sleep 0.2; i=$((i+1)); done; [ -n "$(pidof {p})" ] && echo "NOT_PLACED {p}"; {}"#, fill_script(p, s.w, s.h))
@@ -132,6 +154,24 @@ pub fn overview(cfg: &Config) -> Vec<Seen> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_appcloner_clones_have_a_title_bar() {
+        let out = "com.roblox.client\nfree.nokaA\nfree.nokaB\nPLAIN com.roblox.client\nPLAIN free.nokaB\n";
+        assert_eq!(packages_in(out), ["com.roblox.client", "free.nokaA", "free.nokaB"]);
+        assert_eq!(plain_in(out), ["com.roblox.client", "free.nokaB"]);
+        assert!(has_title_bar("free.neverAsked") && !has_title_bar("com.roblox.client"));
+    }
+
+    /// Runs the real script with a made-up phone: A is from AppCloner, B is not, C can't be read.
+    #[test]
+    fn find_script_tells_the_clones_apart() {
+        let phone = r#"cmd() { echo "  free.nokaA/com.roblox.client.ActivityProtocolLaunch"; }; pm() { printf 'package:free.nokaA\npackage:free.nokaB\npackage:free.nokaC\npackage:other.app\n'; }; dumpsys() { case $2 in free.nokaA) echo "Package [free.nokaA] (1)"; echo "free.nokaA/com.applisto.appcloner.classes.DefaultProvider";; free.nokaB) echo "Package [free.nokaB] (2)";; esac; }; "#;
+        let Ok(o) = std::process::Command::new("sh").arg("-c").arg(format!("{phone}{FIND}")).output() else { return };
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        assert_eq!(packages_in(&out), ["free.nokaA", "free.nokaB", "free.nokaC"], "{out}");
+        assert_eq!(plain_in(&out), ["free.nokaB"], "{out}");
+    }
 
     #[test]
     fn clients_are_found_by_what_they_open() {

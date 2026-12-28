@@ -462,7 +462,9 @@ private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () 
                 val fps = model.fps[c.pkg] ?: 0
                 if (fps > 0 && c.open) {
                     if (below || look.time.isNotEmpty()) Spacer(Modifier.width(9.dp))
-                    FitText("$fps fps", if (fps >= 24) Ok else if (fps >= 12) Warn else Err, MICRO, fontWeight = FontWeight.Medium)
+                    // A capped client is fine when it reaches its cap.
+                    val good = if (model.fpsCap > 0) minOf(24, model.fpsCap * 4 / 5) else 24
+                    FitText("$fps fps", if (fps >= good) Ok else if (fps >= good / 2) Warn else Err, MICRO, fontWeight = FontWeight.Medium)
                 }
                 if (look.more.isNotEmpty() && (!below || warn)) {
                     if (below || look.time.isNotEmpty()) Spacer(Modifier.width(9.dp))

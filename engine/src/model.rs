@@ -263,9 +263,7 @@ pub struct Config {
     pub launch_in_game_delay_s: u64,
     /// Milliseconds between card picture updates; 0 stops them.
     pub card_refresh_ms: u64,
-    /// Frames per second asked of the opened client's display (1-60).
-    pub live_fps: u32,
-    /// Frame cap written into the client's own Roblox flag; 0 leaves it alone.
+    /// FPS cap of every client; 0 leaves it alone.
     pub client_fps_cap: u32,
     /// Start monitoring by itself when the app is opened.
     pub start_on_open: bool,
@@ -330,7 +328,6 @@ impl Default for Config {
             defaults_rev: DEFAULTS_REV,
             launch_in_game_delay_s: 10,
             card_refresh_ms: 1000,
-            live_fps: 30,
             client_fps_cap: 0,
             start_on_open: false,
             card_picture_px: 360,
