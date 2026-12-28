@@ -66,7 +66,7 @@ class MainActivity : ComponentActivity() {
         val startOnOpen = runCatching {
             org.json.JSONObject(Native.configJson()).optBoolean("start_on_open", false)
         }.getOrDefault(false)
-        if (startOnOpen && !MonkeService.wantRunning(this)) MonkeService.start(this)
+        if (startOnOpen) MonkeService.start(this)
         setContent { MonkeTheme { App() } }
     }
 
