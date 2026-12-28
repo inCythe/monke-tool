@@ -555,6 +555,8 @@ pub struct AccountRuntime {
     /// Executor heartbeat for the current session: None = not checked yet,
     /// Some(true) = heartbeat seen, Some(false) = missing (client restarted).
     pub exec: Option<bool>,
+    /// FPS of the game as its executor measured it, while that is fresh.
+    pub fps: Option<u32>,
     /// Place id from the latest join marker ("0" = not joined yet).
     pub place_id: String,
     /// Experience-ban stop: set when the client logged a ban; cleared on a
@@ -582,6 +584,7 @@ impl AccountRuntime {
             restarting: false,
             last_check: None,
             exec: None,
+            fps: None,
             place_id: String::new(),
             banned: false,
             timer: String::new(),

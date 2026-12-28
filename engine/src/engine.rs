@@ -1430,6 +1430,11 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                             rt.banned = cfg.check_ban && (rt.banned || probe.banned);
                             rt.timer = final_timer;
                             rt.exec = if cfg.exec_check { exec_flag } else { None };
+                            rt.fps = beats
+                                .get(&username)
+                                .filter(|b| in_game_probe && now_secs - b.t <= EXEC_STALE_SECS)
+                                .and_then(|b| b.fps)
+                                .map(|(fps, _)| fps);
                             rt.disconnect_since = view.teleport_since;
                             rt.backgrounded_since = view.backgrounded_since;
                             rt.starting_since = view.starting_since;

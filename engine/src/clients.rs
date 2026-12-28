@@ -99,10 +99,12 @@ pub fn place_step(package: &str) -> String {
 
 /// Which clients are on the phone as a real app, not only as a leftover
 /// background service: they have a process and activities. With the screens
-/// those are on.
-fn open_script(pkgs: &[String]) -> String {
+/// those are on. Unless it must be `fresh`, a dump the state check made in the
+/// last 3 s is good enough: each one holds up the whole system for a moment.
+fn open_script(pkgs: &[String], fresh: bool) -> String {
+    let old = if fresh { -1 } else { 3 };
     format!(
-        r#"A=$(dumpsys activity activities 2>/dev/null | awk '/^ *Display #/ {{ n = $2; gsub(/[^0-9]/, "", n) }} /Hist +#/ {{ for (i = 1; i < NF; i++) if ($i == "u0") {{ split($(i+1), a, "/"); k = a[1] " " n; if (!(k in seen)) {{ seen[k]; print k " " }} }} }}'); for p in {}; do W=$(echo "$A" | grep -F "$p " | grep "^$p " | cut -d' ' -f2 | tr '\n' ' '); [ -n "$W" ] && [ -n "$(pidof $p)" ] && echo "OPEN $p $W"; done; echo DONE"#,
+        r#"F=/data/local/tmp/.monke_act; d() {{ if [ -s $F ] && [ $(( $(date +%s) - $(stat -c %Y $F 2>/dev/null || echo 0) )) -le {old} ]; then cat $F; else dumpsys activity activities 2>/dev/null; fi; }}; A=$(d | awk '/^ *Display #/ {{ n = $2; gsub(/[^0-9]/, "", n) }} /Hist +#/ {{ for (i = 1; i < NF; i++) if ($i == "u0") {{ split($(i+1), a, "/"); k = a[1] " " n; if (!(k in seen)) {{ seen[k]; print k " " }} }} }}'); for p in {}; do W=$(echo "$A" | grep -F "$p " | grep "^$p " | cut -d' ' -f2 | tr '\n' ' '); [ -n "$W" ] && [ -n "$(pidof $p)" ] && echo "OPEN $p $W"; done; echo DONE"#,
         pkgs.join(" ")
     )
 }
@@ -126,8 +128,8 @@ fn open_in(out: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
-fn open_among(cfg: &Config, all: &[String]) -> Result<Vec<(String, bool)>, String> {
-    let out = run_script(cfg, &cfg.pad_code, &open_script(all))?;
+fn open_among(cfg: &Config, all: &[String], fresh: bool) -> Result<Vec<(String, bool)>, String> {
+    let out = run_script(cfg, &cfg.pad_code, &open_script(all, fresh))?;
     if !out.contains("DONE") {
         return Err("the open clients could not be read".into());
     }
@@ -141,8 +143,9 @@ pub fn overview(cfg: &Config) -> Vec<Seen> {
     let all = installed(cfg);
     // Something was opened or closed since: the buttons must not lag behind.
     let now = device::client_changes();
-    let age = if SEEN.swap(now, Ordering::SeqCst) == now { Duration::from_secs(5) } else { Duration::ZERO };
-    let open = OPEN.get(age, || open_among(cfg, &all).ok()).unwrap_or_default();
+    let fresh = SEEN.swap(now, Ordering::SeqCst) != now;
+    let age = if fresh { Duration::ZERO } else { Duration::from_secs(5) };
+    let open = OPEN.get(age, || open_among(cfg, &all, fresh).ok()).unwrap_or_default();
     all.into_iter()
         .map(|pkg| {
             let on_main = open.iter().find(|(p, _)| *p == pkg).map(|(_, m)| *m);
@@ -185,7 +188,7 @@ mod tests {
         let dump = format!("Display #0 (activities from top to bottom):\n{}{}Display #12 (activities from top to bottom):\n{}", row("com.monke.tool"), row("free.nokaB"), row("free.nokaA"));
         // C only has its background service, AB is another app.
         let pkgs = ["free.nokaA", "free.nokaB", "free.nokaC", "free.noka"].map(String::from);
-        let script = format!("dumpsys() {{ printf '%s' '{dump}'; }}; pidof() {{ echo 1; }}; {}", open_script(&pkgs));
+        let script = format!("dumpsys() {{ printf '%s' '{dump}'; }}; pidof() {{ echo 1; }}; {}", open_script(&pkgs, true));
         let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
         assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
         let out = String::from_utf8_lossy(&out.stdout).to_string();

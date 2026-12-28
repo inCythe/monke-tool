@@ -142,8 +142,6 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
     var showPictures by mutableStateOf(true)
     var showBar by mutableStateOf(true)
     var dimClosed by mutableStateOf(true)
-    /** Frames per second each client draws, as measured from its pictures. */
-    var fps by mutableStateOf<Map<String, Int>>(emptyMap())
     var timerBases by mutableStateOf<Map<String, TimerBase>>(emptyMap())
     var now by mutableLongStateOf(SystemClock.elapsedRealtime())
 
@@ -376,7 +374,6 @@ private fun App() {
                 if (every > 0 && MainActivity.shown && opened == null) {
                     val live = model.clients.filter { it.open && !it.outside }
                     Screens.refresh(live.map { it.pkg }.toSet())
-                    withContext(Dispatchers.Main) { model.fps = live.associate { it.pkg to Screens.fpsOf(it.pkg) } }
                     delay(every)
                 } else {
                     delay(500)

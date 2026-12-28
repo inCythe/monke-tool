@@ -674,7 +674,7 @@ impl DetectedApp {
 /// us the two fields without moving the file. Note `UserId` is stored as a
 /// *quoted string* (e.g. `"UserId":"12189323555"`), which is why a numeric
 /// pattern finds nothing.
-const STORAGE_SCAN: &str = r#"for f in /data/data/*/files/appData/LocalStorage/appStorage.json /data/user/*/*/files/appData/LocalStorage/appStorage.json; do [ -f "$f" ] || continue; u=$(tr , "\n" < "$f" | grep -E '"Username"[[:space:]]*:' | head -n1 | cut -d: -f2- | tr -d '"'); i=$(tr , "\n" < "$f" | grep -E '"UserId"[[:space:]]*:' | head -n1 | cut -d: -f2- | tr -d '"'); echo "APP|$f|$u|$i"; done"#;
+const STORAGE_SCAN: &str = r#"for f in /data/data/*/files/appData/LocalStorage/appStorage.json /data/user/[1-9]*/*/files/appData/LocalStorage/appStorage.json; do [ -f "$f" ] || continue; u=$(tr , "\n" < "$f" | grep -E '"Username"[[:space:]]*:' | head -n1 | cut -d: -f2- | tr -d '"'); i=$(tr , "\n" < "$f" | grep -E '"UserId"[[:space:]]*:' | head -n1 | cut -d: -f2- | tr -d '"'); echo "APP|$f|$u|$i"; done"#;
 
 /// What a client is doing right now, judged from its Roblox logcat stream.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -776,6 +776,8 @@ const LOG_MARKERS: &str = concat!(
 /// a marker word (the shell's own stdout lands in logcat under another tag).
 fn probe_script(pkgs: &[&str], cold: &[&str], incremental: bool) -> String {
     let mut script = format!("COLD=\" {} \"; SUM=0; ", cold.join(" "));
+    // `-t <time>` starts at the last line read instead of sending the whole log.
+    script.push_str("R() { logcat \"$@\" -v epoch -s Roblox --pid=$pid 2>/dev/null; }; ");
     script.push_str(
         "if [ ! -s /data/local/tmp/.monke_act ] || [ $(( $(date +%s) - $(stat -c %Y /data/local/tmp/.monke_act 2>/dev/null || echo 0) )) -gt 2 ]; then if mkdir /data/local/tmp/.monke_act.lock 2>/dev/null; then T=/data/local/tmp/.monke_act.$$; dumpsys activity activities > $T 2>/dev/null && mv $T /data/local/tmp/.monke_act; rmdir /data/local/tmp/.monke_act.lock 2>/dev/null; else sleep 1; fi; fi; for p in ",
     );
@@ -785,11 +787,11 @@ fn probe_script(pkgs: &[&str], cold: &[&str], incremental: bool) -> String {
     );
     if incremental {
         script.push_str(
-            r#"C=/data/local/tmp/monke_lc_$p; W=/data/local/tmp/monke_lc_new_$p; CP=$(cut -d' ' -f1 $C 2>/dev/null); CE=$(cut -d' ' -f2 $C 2>/dev/null); case "$COLD" in *" $p "*) CP="";; esac; if [ "$CP" != "$pid" ]; then N=1; CE=$(stat -c %Y /proc/$pid 2>/dev/null); fi; O=$(logcat -d -v epoch -s Roblox --pid=$pid 2>/dev/null | awk -v c="$CE" -v w="$W" -v p="$p" '$1+0>c { t=$1; last=t; sub(/^[ 	]*[0-9.]+ +[0-9]+ +[0-9]+ +[A-Z] +[A-Za-z0-9_.]+ *: ?/, ""); if ($0 !~ /Log::Creator/ && $0 ~ /"#,
+            r#"C=/data/local/tmp/monke_lc_$p; W=/data/local/tmp/monke_lc_new_$p; CP=$(cut -d' ' -f1 $C 2>/dev/null); CE=$(cut -d' ' -f2 $C 2>/dev/null); case "$COLD" in *" $p "*) CP="";; esac; if [ "$CP" != "$pid" ]; then N=1; CE=$(stat -c %Y /proc/$pid 2>/dev/null); fi; O=$(case "$CE" in (*.*) R -t "$CE" || R -d;; (*) R -d;; esac | awk -v c="$CE" -v w="$W" -v p="$p" '$1+0>c { t=$1; last=t; sub(/^[ 	]*[0-9.]+ +[0-9]+ +[0-9]+ +[A-Z] +[A-Za-z0-9_.]+ *: ?/, ""); if ($0 !~ /Log::Creator/ && $0 ~ /"#,
         );
     } else {
         script.push_str(
-            r#"O=$(logcat -d -v epoch -s Roblox --pid=$pid 2>/dev/null | awk -v p="$p" '{ t=$1; sub(/^[ 	]*[0-9.]+ +[0-9]+ +[0-9]+ +[A-Z] +[A-Za-z0-9_.]+ *: ?/, ""); if ($0 !~ /Log::Creator/ && $0 ~ /"#,
+            r#"O=$(R -d | awk -v p="$p" '{ t=$1; sub(/^[ 	]*[0-9.]+ +[0-9]+ +[0-9]+ +[A-Z] +[A-Za-z0-9_.]+ *: ?/, ""); if ($0 !~ /Log::Creator/ && $0 ~ /"#,
         );
     }
     script.push_str(LOG_MARKERS);
@@ -1174,7 +1176,7 @@ pub const HEARTBEAT_LUA: &str = r#"-- Monke Tool executor heartbeat: wait for ga
 -- DataModel is still initializing (autoexec can run before the game is ready).
 local cap, fps, capped = MONKE_FPS_CAP, nil, true
 
--- Keeps the game at `cap` FPS and measures what it really runs at. A way that
+-- Measures the FPS the game really runs at and keeps it at `cap`, if there is one. A way that
 -- does not slow it down is followed by the next one.
 local function limit(user)
   local mark = "monke_fps_" .. user .. ".txt"
@@ -1190,9 +1192,8 @@ local function limit(user)
         delfile(mark)
       end
     end)
-    return
   end
-  local ways = {
+  local ways = cap <= 0 and {} or {
     function() (setfpscap or set_fps_cap)(cap) end,
     function() setfflag("DFIntTaskSchedulerTargetFps", tostring(cap)) end,
     function()
@@ -1204,11 +1205,11 @@ local function limit(user)
   game:GetService("RunService").RenderStepped:Connect(function() frames = frames + 1 end)
   local way, over = 1, 0
   while true do
-    for i = 1, way do pcall(ways[i]) end
+    for i = 1, math.min(way, #ways) do pcall(ways[i]) end
     local from, at = frames, os.clock()
     task.wait(5)
     fps = math.floor((frames - from) / (os.clock() - at) + 0.5)
-    if fps <= cap * 1.15 + 1 then
+    if cap <= 0 or fps <= cap * 1.15 + 1 then
       over, capped = 0, true
     else
       over = over + 1
@@ -1332,13 +1333,18 @@ fn client_dirs(cfg: &Config) -> String {
     packages.iter().map(|p| format!(" /data/data/{p} /storage/emulated/0/Android/data/{p}")).collect()
 }
 
-/// `find` in the folders of [`client_dirs`]; Roblox keeps thousands of files in
-/// the ones it skips.
-fn find_in_clients(clients: &str, what: &str) -> String {
-    if clients.is_empty() {
+/// How many folders deep every search goes; a file can be in the deepest one.
+const DEEP: u32 = 6;
+/// Around an executor's own folder, where its files are.
+const NEAR: u32 = 3;
+
+/// `find` in `roots`. It leaves out Roblox's caches, thousands of files each, and
+/// `Android`, the folders of all apps: the clients' own are roots themselves.
+fn find_in(roots: &str, deep: u32, what: &str) -> String {
+    if roots.is_empty() {
         return "true".into();
     }
-    format!(r"find{clients} -maxdepth 6 \( -name cache -o -name app_webview \) -prune -o {what} -print 2>/dev/null")
+    format!(r"find{roots} -maxdepth {deep} \( -name cache -o -name app_webview -o -name Android \) -prune -o {what} -print 2>/dev/null")
 }
 
 /// Lists the autoexec folders of any executor (the name differs between Arceus,
@@ -1346,9 +1352,37 @@ fn find_in_clients(clients: &str, what: &str) -> String {
 /// `/sdcard/` with the slash, because `find` does not follow the link itself.
 fn find_autoexec(clients: &str) -> String {
     format!(
-        r#"n() {{ grep -iE "/(autoexec|autoexecute|auto_exec|auto-exec)$"; }}; for b in /storage/emulated/0 /sdcard/; do F=$(find "$b" -maxdepth 3 -type d 2>/dev/null | n); [ -n "$F" ] && break; done; {{ echo "$F"; {} | n; }} | while read -r f; do [ -n "$f" ] && echo "DIR $f"; done; echo "SEEN $(ls /storage/emulated/0 2>/dev/null | wc -l)""#,
-        find_in_clients(clients, "-type d")
+        r#"n() {{ grep -iE "/(autoexec|autoexecute|auto_exec|auto-exec)$"; }}; F=$({} | n); [ -z "$F" ] && F=$({} | n); echo "$F" | while read -r f; do [ -n "$f" ] && echo "DIR $f"; done; echo "SEEN $(ls /storage/emulated/0 2>/dev/null | wc -l)""#,
+        find_in(&format!(" /storage/emulated/0{clients}"), DEEP, "-type d"),
+        find_in(" /sdcard/", DEEP, "-type d")
     )
+}
+
+/// The folders the executors live in, as roots for [`find_in`]: the parents of
+/// their autoexec folders. Empty until those were found.
+static EXECUTORS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn homes_of(autoexec: &[String]) -> String {
+    let mut homes: Vec<String> = autoexec
+        .iter()
+        .filter_map(|d| d.trim_end_matches('/').rsplit_once('/'))
+        .map(|(home, _)| format!(" '{}'", home.replace('\'', r"'\''")))
+        .collect();
+    homes.sort();
+    homes.dedup();
+    homes.concat()
+}
+
+/// Where to look for the files of the running script: near the executors, or
+/// everywhere.
+fn find_files(cfg: &Config, name: &str, everywhere: bool) -> String {
+    let homes = EXECUTORS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let what = format!("-type f -name '{name}'");
+    if everywhere || homes.is_empty() {
+        find_in(&format!(" /storage/emulated/0{}", client_dirs(cfg)), DEEP + 1, &what)
+    } else {
+        find_in(&homes, NEAR, &what)
+    }
 }
 
 /// The autoexec folders, or why there are none.
@@ -1386,6 +1420,7 @@ pub fn install_heartbeat_script(cfg: &Config, pad_code: &str) -> Result<usize, S
         return Err("only Monke on the phone itself can install the script".into());
     }
     let dirs = parse_autoexec(&run_script(cfg, pad_code, &find_autoexec(&client_dirs(cfg)))?)?;
+    *EXECUTORS.lock().unwrap_or_else(|e| e.into_inner()) = homes_of(&dirs);
     let file = Config::data_dir().join("monke_heartbeat.lua");
     std::fs::write(&file, queued_on_teleport("monke_heartbeat", &heartbeat_lua(cfg.client_fps_cap)))
         .map_err(|e| format!("Monke could not save the script: {e}"))?;
@@ -1453,7 +1488,7 @@ pub fn write_exec_request(
 pub struct Heartbeat {
     pub t: i64,
     pub token: String,
-    /// Measured FPS while a cap is set, and whether the cap holds.
+    /// Measured FPS, and whether the cap holds (true without one).
     pub fps: Option<(u32, bool)>,
     /// The game's own word on being connected; only used to overrule the log.
     pub up: Option<bool>,
@@ -1463,50 +1498,48 @@ pub struct Heartbeat {
 /// Because the Lua loop rewrites the file every 2s while in game, a missing
 /// file after the join timeout means the executor did not inject.
 pub fn clear_heartbeats(cfg: &Config, pad_code: &str, users: &[String]) {
-    if users.is_empty() {
-        return;
-    }
+    let known = BEAT_FILES.lock().unwrap_or_else(|e| e.into_inner()).files.clone();
     let mut script = String::new();
-    let clients = client_dirs(cfg);
     for u in users {
         let u = u.trim().replace(['\'', '/', ' '], "");
         if u.is_empty() {
             continue;
         }
-        script.push_str(&format!(
-            "{{ find /storage/emulated/0 -maxdepth 5 -type f -name 'monke_exec_{u}.json' 2>/dev/null; {}; }} | while read -r f; do rm -f \"$f\" 2>/dev/null; done; ",
-            find_in_clients(&clients, &format!("-type f -name 'monke_exec_{u}.json'"))
-        ));
+        for (_, f) in known.iter().filter(|(user, _)| *user == u) {
+            script += &format!("rm -f '{f}'; ");
+        }
+        script += &format!(r#"{} | while read -r f; do rm -f "$f"; done; "#, find_files(cfg, &format!("monke_exec_{u}.json"), false));
     }
     if !script.is_empty() {
         let _ = run_script(cfg, pad_code, &script);
     }
 }
 
-/// Where each account's heartbeat file is, and when the storage was last
-/// searched for them. Searching reads thousands of folders, reading a known
-/// file next to nothing, so the search is rare.
-static BEAT_FILES: std::sync::Mutex<(BeatFiles, Option<Instant>)> = std::sync::Mutex::new((Vec::new(), None));
-const BEAT_SEARCH_EVERY: Duration = Duration::from_secs(15);
+/// Where each account's heartbeat file is, and when they were last searched.
+/// Reading a known file costs next to nothing, a look near the executors
+/// little, and a search of the whole storage reads thousands of folders.
+struct BeatFinder {
+    files: BeatFiles,
+    near: Option<Instant>,
+    everywhere: Option<Instant>,
+}
+static BEAT_FILES: std::sync::Mutex<BeatFinder> = std::sync::Mutex::new(BeatFinder { files: Vec::new(), near: None, everywhere: None });
+const BEAT_NEAR_EVERY: Duration = Duration::from_secs(15);
+const BEAT_EVERYWHERE_EVERY: Duration = Duration::from_secs(120);
 /// The Lua script writes every half second.
 const BEAT_OLD_SECS: i64 = 15;
 
 /// (account, file); two executors can each have a file for the same account.
 type BeatFiles = Vec<(String, String)>;
 
-/// Reads the known `files`, or searches with `clients` from [`client_dirs`].
-fn heartbeat_script(files: &BeatFiles, search: Option<&str>) -> String {
+/// Reads the known `files` and those the command `find` lists, if any.
+fn heartbeat_script(files: &BeatFiles, find: Option<&str>) -> String {
     let mut s = String::from(r#"b() { M=$(stat -c %Y "$1" 2>/dev/null); [ -n "$M" ] && echo "HB $M $1" && head -c 400 "$1" 2>/dev/null | tr -d '\n' && echo; }; "#);
-    if let Some(clients) = search {
-        // Also finds the files that are known already.
-        s += &format!(
-            r#"{{ find /storage/emulated/0 -maxdepth 5 -type f -name 'monke_exec_*.json' 2>/dev/null; {}; }} | while read -r f; do b "$f"; done; "#,
-            find_in_clients(clients, "-type f -name 'monke_exec_*.json'")
-        );
-    } else {
-        for (_, f) in files {
-            s += &format!("b '{f}'; ");
-        }
+    for (_, f) in files {
+        s += &format!("b '{f}'; ");
+    }
+    if let Some(find) = find {
+        s += &format!(r#"{find} | while read -r f; do b "$f"; done; "#);
     }
     s + "true"
 }
@@ -1545,6 +1578,8 @@ fn parse_heartbeats(out: &str) -> (std::collections::HashMap<String, Heartbeat>,
             }
         }
     }
+    files.sort();
+    files.dedup();
     (map, files)
 }
 
@@ -1559,18 +1594,88 @@ pub fn read_heartbeats(
         return Default::default();
     }
     let mut known = BEAT_FILES.lock().unwrap_or_else(|e| e.into_inner());
-    let watched: BeatFiles = known.0.iter().filter(|(u, _)| users.contains(u)).cloned().collect();
+    let watched: BeatFiles = known.files.iter().filter(|(u, _)| users.contains(u)).cloned().collect();
     let run = |files: &BeatFiles, search: Option<&str>| parse_heartbeats(&run_script(cfg, pad_code, &heartbeat_script(files, search)).unwrap_or_default());
     let (map, _) = if watched.is_empty() { Default::default() } else { run(&watched, None) };
     // An account without a fresh beat may have its file somewhere else by now.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let silent = users.iter().any(|u| map.get(u).is_none_or(|b| now - b.t > BEAT_OLD_SECS));
-    if !silent || known.1.is_some_and(|at| at.elapsed() < BEAT_SEARCH_EVERY) {
+    let due = |last: Option<Instant>, every: Duration| last.is_none_or(|at| at.elapsed() >= every);
+    if !silent || !due(known.near, BEAT_NEAR_EVERY) {
         return map;
     }
-    let (all, files) = run(&Vec::new(), Some(&client_dirs(cfg)));
-    *known = (files, Some(Instant::now()));
+    let everywhere = due(known.everywhere, BEAT_EVERYWHERE_EVERY);
+    if !everywhere && EXECUTORS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return map;
+    }
+    let (all, files) = run(&known.files, Some(&find_files(cfg, "monke_exec_*.json", everywhere)));
+    known.files = files;
+    known.near = Some(Instant::now());
+    if everywhere {
+        known.everywhere = known.near;
+    }
     all
+}
+
+/// Says for each package whether it is installed, after the line `LIST` that
+/// proves the phone gave its full list (Monke itself is in it). A clone in
+/// another user's space is only seen by its folder.
+fn installed_script(packages: &[String]) -> String {
+    format!(
+        r#"L=$(pm list packages 2>/dev/null); case "$L" in *package:com.monke.tool*) echo LIST;; *) exit 0;; esac; for p in {}; do if echo "$L" | grep -qxF "package:$p"; then echo "PKG $p yes"; elif ls -d /data/user/[1-9]*/$p >/dev/null 2>&1; then echo "PKG $p yes"; else echo "PKG $p no"; fi; done"#,
+        packages.join(" ")
+    )
+}
+
+fn parse_installed(out: &str) -> Option<Vec<(String, bool)>> {
+    let mut lines = out.lines().map(str::trim);
+    lines.by_ref().find(|l| *l == "LIST")?;
+    Some(
+        lines
+            .filter_map(|l| l.strip_prefix("PKG ")?.rsplit_once(' '))
+            .map(|(p, yes)| (p.to_string(), yes == "yes"))
+            .collect(),
+    )
+}
+
+/// Which clients were uninstalled, told by several looks.
+#[derive(Default)]
+pub struct Uninstalled {
+    missed: std::collections::HashMap<String, u32>,
+    at: Option<Instant>,
+}
+
+impl Uninstalled {
+    /// Two in a row: an update takes a package away for a moment.
+    const SURE: u32 = 2;
+
+    fn note(&mut self, seen: Vec<(String, bool)>) {
+        for (pkg, there) in seen {
+            if there {
+                self.missed.remove(&pkg);
+            } else {
+                *self.missed.entry(pkg).or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// Ask the phone about `packages`, every 30 s, sooner after a first miss.
+    pub fn look(&mut self, cfg: &Config, pad_code: &str, packages: &[String]) {
+        let unsure = self.missed.values().any(|n| *n < Self::SURE);
+        let ok = |p: &String| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'));
+        let packages: Vec<String> = packages.iter().filter(|p| ok(p)).cloned().collect();
+        if packages.is_empty() || !unsure && self.at.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        if let Some(seen) = run_script(cfg, pad_code, &installed_script(&packages)).ok().and_then(|o| parse_installed(&o)) {
+            self.at = Some(Instant::now());
+            self.note(seen);
+        }
+    }
+
+    pub fn gone(&self) -> Vec<String> {
+        self.missed.iter().filter(|(_, n)| **n >= Self::SURE).map(|(p, _)| p.clone()).collect()
+    }
 }
 
 pub fn detect_accounts(cfg: &Config, pad_code: &str) -> Result<Vec<DetectedApp>, String> {
@@ -2124,6 +2229,7 @@ mod tests {
     fn cold_packages_ignore_the_cursor_file() {
         let s = super::probe_script(&["free.nokaA", "free.nokaB"], &["free.nokaA"], true);
         assert!(s.starts_with("COLD=\" free.nokaA \"; SUM=0; "));
+        assert!(s.contains(r#"R -t "$CE" || R -d"#), "only new lines");
         assert!(s.contains(r#"case "$COLD" in *" $p "*) CP="";; esac"#));
         // A package with a session view keeps its cursor.
         let warm = super::probe_script(&["free.nokaA"], &[], true);
@@ -2139,6 +2245,26 @@ mod tests {
         assert_eq!(f(r#"{"DFIntTaskSchedulerTargetFps":"15"}"#, 0).unwrap(), "{}");
         assert_eq!(f(r#"{"FFlagX":"True","DFIntTaskSchedulerTargetFps":30}"#, 0).unwrap(), r#"{"FFlagX":"True"}"#);
         assert_eq!(f("not json", 15), None);
+    }
+
+    #[test]
+    fn uninstalled_clients_are_told_from_a_failed_look() {
+        let ask = |list: &str| {
+            let script = format!("pm() {{ printf '{list}'; }}; {}", super::installed_script(&["free.nokaA".into(), "free.noka".into()]).replace("/data/user", "/nowhere"));
+            let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+            super::parse_installed(&String::from_utf8_lossy(&out.stdout))
+        };
+        assert_eq!(ask(""), None);
+        assert_eq!(ask("package:other\\n"), None, "not the full list");
+        let mut u = super::Uninstalled::default();
+        let seen = ask("package:com.monke.tool\\npackage:free.nokaA\\n").unwrap();
+        assert_eq!(seen, [("free.nokaA".to_string(), true), ("free.noka".to_string(), false)]);
+        u.note(seen.clone());
+        assert!(u.gone().is_empty(), "one miss can be an update");
+        u.note(seen);
+        assert_eq!(u.gone(), ["free.noka"]);
+        u.note(vec![("free.noka".into(), true)]);
+        assert!(u.gone().is_empty(), "installed again");
     }
 
     /// Runs the real scripts on a folder that looks like the phone's storage.
@@ -2161,7 +2287,7 @@ mod tests {
         assert!(super::parse_autoexec(&run(&find)).unwrap_err().contains("cannot see"));
         std::fs::create_dir_all(dir.join("st/Download")).unwrap();
         assert!(super::parse_autoexec(&run(&find)).unwrap_err().contains("(1 folders)"));
-        for d in ["Arceus X/Autoexec", "Delta/autoexecute", "It's/auto-exec"] {
+        for d in ["Arceus X/Autoexec", "1/2/3/4/5/autoexecute", "It's/auto-exec", "1/2/3/4/5/6/autoexec"] {
             std::fs::create_dir_all(dir.join("st").join(d)).unwrap();
         }
         let dirs = super::parse_autoexec(&run(&find)).unwrap();
@@ -2173,6 +2299,11 @@ mod tests {
         assert_eq!(dirs.len(), 5, "{dirs:?}");
         assert!(super::place_script("/f", "/data/data/free.nokaA/files/autoexec").contains("chown"));
         assert!(!super::place_script("/f", "/storage/emulated/0/Delta/autoexec").contains("chown"));
+        // The status file is looked for next to them, with any name.
+        std::fs::create_dir_all(dir.join("st/It's/Workspace")).unwrap();
+        std::fs::write(dir.join("st/It's/Workspace/monke_exec_A.json"), "{}").unwrap();
+        let near = run(&super::find_in(&super::homes_of(&dirs), super::NEAR, "-type f -name 'monke_exec_*.json'"));
+        assert!(near.trim().ends_with("It's/Workspace/monke_exec_A.json") && near.lines().count() == 1, "{near}");
         let text = super::queued_on_teleport("monke_heartbeat", &super::heartbeat_lua(15));
         let file = format!("{root}/own.lua");
         std::fs::write(&file, &text).unwrap();
@@ -2199,14 +2330,17 @@ mod tests {
             ("Other/Workspace", "PlayerOne", r#"{"t":5,"user":"PlayerOne","up":0,"fps":60,"capped":0}"#),
             ("Arceus X/Workspace", "Player_Two", "{\"t\":99999999991,\n\"token\":\"abc\",\"up\":1,\"fps\":15,\"capped\":1}\n"),
             ("Arceus X/Workspace", "Empty", ""),
-            ("own/free.nokaA/files/a/Workspace", "Inside", r#"{"t":99999999992}"#),
-            ("own/free.nokaA/cache/a/b/c", "Cached", "{}"),
+            ("Android/data/free.nokaA/files/a/b/c/Workspace", "Inside", r#"{"t":99999999992}"#),
+            ("Android/data/free.nokaA/cache/a", "Cached", "{}"),
+            ("Android/data/other.app/files", "Other", "{}"),
+            ("1/2/3/4/5/6", "Deep", "{}"),
+            ("1/2/3/4/5/6/7", "TooDeep", "{}"),
         ] {
             std::fs::create_dir_all(dir.join(folder)).unwrap();
             std::fs::write(dir.join(folder).join(format!("monke_exec_{user}.json")), text).unwrap();
         }
-        let (map, files) = run(super::heartbeat_script(&Vec::new(), Some(" /storage/emulated/0/own/free.nokaA /storage/emulated/0/own/gone")));
-        assert_eq!((map.len(), files.len()), (4, 5), "{files:?}");
+        let (map, files) = run(super::heartbeat_script(&Vec::new(), Some(&super::find_in(" /storage/emulated/0 /storage/emulated/0/Android/data/free.nokaA /storage/emulated/0/gone", super::DEEP + 1, "-type f -name 'monke_exec_*.json'"))));
+        assert_eq!((map.len(), files.len()), (5, 6), "{files:?}");
         assert_eq!(map["Inside"].t, 99999999992, "in the client's own folder");
         assert_eq!(map["PlayerOne"].t, 99999999990, "the newer of two files");
         assert_eq!((map["Player_Two"].t, map["Player_Two"].token.as_str()), (99999999991, "abc"));

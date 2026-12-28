@@ -59,7 +59,7 @@ const SYNC_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 /// Apply one sync pass to a config. Returns true when anything changed.
 /// - a package changed account (username / user_id) -> update that account
 /// - a new client package appeared -> add it
-/// - a package confirmed gone 5 times in a row -> remove it
+/// - an uninstalled package -> remove it
 /// - the default place is empty -> adopt the place a client is in
 fn apply_sync(
     cfg: &mut Config,
@@ -119,7 +119,7 @@ fn apply_sync(
 pub(crate) fn sync_accounts(shared: &SharedRef) {
     use std::time::Instant;
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    static MISSING: Mutex<Option<std::collections::HashMap<String, u32>>> = Mutex::new(None);
+    static GONE: Mutex<Option<crate::device::Uninstalled>> = Mutex::new(None);
 
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -146,69 +146,22 @@ pub(crate) fn sync_accounts(shared: &SharedRef) {
     // A successful scan may legitimately be empty (no clients); transient
     // shell failures are retried inside detect_accounts. Only add valid
     // entries; never remove accounts just because a scan missed them.
-    let detected = crate::device::detect_accounts(&snap, &pad).ok();
+    let mut detected = crate::device::detect_accounts(&snap, &pad).ok();
 
-    // Auto-remove an uninstalled client only after it has been confirmed
-    // missing five times in a row, and never while the engine is running.
-    let mut gone: Vec<String> = Vec::new();
-    let running = crate::state::lock(shared).running;
-    let pkgs: Vec<String> = {
-        let mut v: Vec<String> = snap
-            .accounts
-            .iter()
-            .map(|a| a.package_or_default().trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
-        v.sort();
-        v.dedup();
-        v
+    // An uninstalled client takes its account along, also while monitoring. A
+    // login it left behind must not bring the account back.
+    let gone: Vec<String> = {
+        let mut pkgs: Vec<String> = snap.accounts.iter().map(|a| a.package_or_default().trim().to_string()).collect();
+        pkgs.extend(detected.iter().flatten().map(|d| d.package.clone()));
+        pkgs.sort();
+        pkgs.dedup();
+        let mut looks = GONE.lock().unwrap_or_else(|e| e.into_inner());
+        let looks = looks.get_or_insert_with(Default::default);
+        looks.look(&snap, &pad, &pkgs);
+        looks.gone()
     };
-    if running {
-        *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    } else if !pkgs.is_empty() {
-        let mut script = String::new();
-        for p in &pkgs {
-            script.push_str(&format!(
-                "if [ -d /data/data/{p} ] || [ -d /data/user/0/{p} ]; then echo \"PKG {p} yes\"; else echo \"PKG {p} no\"; fi; "
-            ));
-        }
-        if let Ok(out) = crate::device::run_script(&snap, &pad, &script) {
-            let mut seen_any = false;
-            let mut gone_now: Vec<String> = Vec::new();
-            let mut present_now: Vec<String> = Vec::new();
-            for line in out.lines() {
-                if let Some(rest) = line.trim().strip_prefix("PKG ") {
-                    if let Some(pkg) = rest.strip_suffix(" yes") {
-                        seen_any = true;
-                        present_now.push(pkg.trim().to_string());
-                    } else if let Some(pkg) = rest.strip_suffix(" no") {
-                        seen_any = true;
-                        gone_now.push(pkg.trim().to_string());
-                    }
-                }
-            }
-            if seen_any {
-                let mut m = MISSING.lock().unwrap_or_else(|e| e.into_inner());
-                let map = m.get_or_insert_with(std::collections::HashMap::new);
-                // Detected accounts are proof the package/data exists.
-                if let Some(found) = &detected {
-                    present_now.extend(found.iter().map(|d| d.package.clone()));
-                }
-                for p in &present_now {
-                    map.remove(p);
-                }
-                for p in &gone_now {
-                    let streak = map.entry(p.clone()).or_insert(0);
-                    *streak += 1;
-                    if *streak >= 5 {
-                        gone.push(p.clone());
-                    }
-                }
-                for p in &gone {
-                    map.remove(p);
-                }
-            }
-        }
+    if let Some(found) = &mut detected {
+        found.retain(|d| !gone.contains(&d.package));
     }
 
     let mut place: Option<String> = None;
@@ -253,7 +206,18 @@ pub(crate) fn sync_accounts(shared: &SharedRef) {
         return;
     }
     crate::state::mirror_accounts(&mut guard, &cfg.accounts);
+    let left: Vec<String> = guard
+        .config
+        .accounts
+        .iter()
+        .filter(|a| gone.iter().any(|g| g == a.package_or_default()) && !cfg.accounts.iter().any(|b| b.package == a.package))
+        .map(|a| format!("{} removed: its client {} was uninstalled", a.username, a.package_or_default()))
+        .collect();
     guard.config = cfg;
+    drop(guard);
+    for text in left {
+        crate::state::log(shared, crate::model::Level::Action, text);
+    }
 }
 
 /// Client states while the engine is stopped, for `status` and `accounts`.
@@ -660,7 +624,7 @@ pub extern "system" fn Java_com_monke_tool_Native_status<'l>(
 
 /// Accounts for the dashboard, records separated by U+001E and fields by
 /// U+001F: username, status, uptime, package, executor, timer, open, outside
-/// its own screen.
+/// its own screen, FPS the executor measured.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_monke_tool_Native_accounts<'l>(
     mut env: JNIEnv<'l>,
@@ -760,6 +724,10 @@ pub extern "system" fn Java_com_monke_tool_Native_accounts<'l>(
         out.push('\u{1f}');
         out.push_str(&a.timer);
         out.push_str(&open_flag(&a.account));
+        out.push('\u{1f}');
+        if let Some(fps) = a.fps.filter(|_| online_like) {
+            out.push_str(&fps.to_string());
+        }
     }
     drop(s);
     jstring_out(&mut env, &out)

@@ -459,7 +459,7 @@ private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () 
                     Spacer(Modifier.width(5.dp))
                     FitText(if (warn) look.time else "${look.time} in game", Fg2, MICRO)
                 }
-                val fps = model.fps[c.pkg] ?: 0
+                val fps = c.fps
                 if (fps > 0 && c.open) {
                     if (below || look.time.isNotEmpty()) Spacer(Modifier.width(9.dp))
                     // A capped client is fine when it reaches its cap.

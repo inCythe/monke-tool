@@ -284,16 +284,6 @@ internal object Screens {
     @Volatile
     var pictureWidth = 360
 
-    /** Frame rate the opened client asks the display for, from the settings. */
-    @Volatile
-    var liveFps = 30
-
-    /** Frames per second a client is drawing, measured from the helper's frame numbers. */
-    private class Rate(var number: Int, var at: Long, var fps: Int = 0)
-    private val rates = HashMap<String, Rate>()
-
-    fun fpsOf(pkg: String): Int = synchronized(rates) { rates[pkg]?.fps ?: 0 }
-
     fun refresh(pkgs: Set<String>) = synchronized(pairs) {
         val to = helper
         if (to == null) pairs.clear() else pairs.keys.retainAll(pkgs)
@@ -307,17 +297,6 @@ internal object Screens {
                 writeInt(pictureWidth)
             }
             val (number, w, h) = out.removePrefix("OK ").split(' ').mapNotNull { it.toIntOrNull() }.takeIf { it.size == 3 } ?: continue
-            synchronized(rates) {
-                val now = System.currentTimeMillis()
-                val last = rates[pkg]
-                if (last == null || now - last.at < 300) {
-                    if (last == null) rates[pkg] = Rate(number, now)
-                } else {
-                    last.fps = (((number - last.number).coerceAtLeast(0)) * 1000f / (now - last.at)).toInt()
-                    last.number = number
-                    last.at = now
-                }
-            }
             val data = bytes?.takeIf { it.size == w * h * 2 } ?: continue
             val pair = old?.takeIf { it.w == w && it.h == h } ?: Pair(w, h).also { pairs[pkg] = it }
             new[pkg] = pair.write(data, number)

@@ -11,6 +11,8 @@ internal data class Client(
     val open: Boolean,
     /** On the phone's own screen, although it has one inside Monke. */
     val outside: Boolean = false,
+    /** What the game really runs at, measured by the executor's script; 0 = not known. */
+    val fps: Int = 0,
 ) {
     val name: String get() = user ?: "No account"
 
@@ -42,7 +44,7 @@ internal data class Client(
 
 /** Everything on the phone, in the order of their letters. */
 internal fun clientsOf(accounts: List<Acc>, others: List<Client>): List<Client> =
-    (accounts.map { Client(it.pkg, it.user, it.status, it.open, it.outside) } + others).sortedBy { it.pkg }
+    (accounts.map { Client(it.pkg, it.user, it.status, it.open, it.outside, it.fps) } + others).sortedBy { it.pkg }
 
 internal fun toneOf(c: Client, running: Boolean): Tone = when (c.mode) {
     ClientMode.SignedOut, ClientMode.SignedOutClosed -> Tone.Idle
