@@ -584,6 +584,8 @@ pub struct AccountRuntime {
     /// When that worker had closed the old client and started the new one. In
     /// game before that is still the old client.
     pub relaunched: Option<Instant>,
+    /// When the monitor last began to read a log that says in game.
+    pub in_game_at: Option<Instant>,
     pub last_check: Option<Instant>,
     /// Executor heartbeat for the current session: None = not checked yet,
     /// Some(true) = heartbeat seen, Some(false) = missing (client restarted).
@@ -616,6 +618,7 @@ impl AccountRuntime {
             starting_since: None,
             restarting: false,
             relaunched: None,
+            in_game_at: None,
             last_check: None,
             exec: None,
             fps: None,

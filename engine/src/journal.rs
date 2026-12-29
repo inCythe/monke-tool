@@ -333,6 +333,13 @@ mod tests {
         assert_eq!(markers("journal.testB"), ["1970-01-01T00:00:01.500Z other"]);
     }
 
+    /// The version in the journal and in Discord messages is the engine's own.
+    #[test]
+    fn the_engine_has_the_apps_version() {
+        let gradle = include_str!("../../android/app/build.gradle.kts");
+        assert!(gradle.contains(&format!("versionName = \"{}\"", env!("CARGO_PKG_VERSION"))));
+    }
+
     #[test]
     fn times_look_like_the_ones_in_roblox_logs() {
         assert_eq!(stamp(1_798_515_262.0149), "2026-12-29T03:34:22.015Z");

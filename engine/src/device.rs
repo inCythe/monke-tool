@@ -766,7 +766,7 @@ pub(crate) const LOG_MARKERS: &str = concat!(
     r"|Disconnection Notification|[Bb]anned|Detected application backgrounding",
     r"|nativeAppBridgeV2LeaveGame|endGameInBackground",
     r"|raiseTeleportInitFailedEvent|Teleport failed|Teleport init failed",
-    r"|Connection accepted from|Assigned peer id|onnection attempt failed|falling back to RakNet|Failed to connect to server",
+    r"|Connection accepted from|Assigned peer id|onnection attempt failed|Handshake complete|Failed to connect to server",
 );
 
 /// How much of a log line the probe sends, and how much for one client.
@@ -819,7 +819,7 @@ fn probe_script(pkgs: &[&str], cold: &[&str], incremental: bool) -> String {
     script
 }
 
-fn now_epoch() -> f64 {
+pub(crate) fn now_epoch() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -2246,7 +2246,7 @@ mod tests {
         let keep = [
             "Sending disconnect with reason: 267", "Lost connection with reason", "Disconnected from server", "Kicked (Error Code: 267)",
             "Disconnection Notification. Reason: 1", "Teleport failed", "raiseTeleportInitFailedEvent",
-            "Connection accepted from 1.1.1.1|5", "Assigned peer id = 5", "RbxTransport connection closed, falling back to RakNet. Reason: NoResponse", "Failed to connect to server at 1.1.1.1|5, no response.", "(ID = 17: Connection attempt failed)",
+            "Connection accepted from 1.1.1.1|5", "Assigned peer id = 5", "1.1.1.1:5. Handshake complete. scid=ab", "Failed to connect to server at 1.1.1.1|5, no response.", "(ID = 17: Connection attempt failed)",
         ];
         let line = |tag: &str, t: &str| format!("2026-12-21T18:00:00.000Z,1.0,t,6 [FLog::{tag}] {t}");
         let mut input: String = keep.iter().map(|t| line("Network", t) + "\n").collect();

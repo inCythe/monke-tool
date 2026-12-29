@@ -1308,8 +1308,11 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                         relaunched,
                         launch_extra,
                     ) = {
-                        let g = lock(&shared);
-                        let Some(rt) = g.accounts.get(idx) else { continue };
+                        let mut g = lock(&shared);
+                        let Some(rt) = g.accounts.get_mut(idx) else { continue };
+                        if in_game_probe {
+                            rt.in_game_at = Some(read_from);
+                        }
                         (
                             rt.status,
                             rt.detail.clone(),
@@ -1322,6 +1325,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                             rt.launch_extra_s,
                         )
                     };
+                    // Loading a new server has the whole time, however long leaving the old one took.
+                    let tele_since = tele_since.map(|t| since_join(t, now, crate::device::now_epoch() - probe.join_epoch));
                     // Adopted while this round was reading: its probe predates
                     // the seed. Checked after the status was read, because the
                     // resume pass queues the seed before it sets Online.
@@ -2094,6 +2099,20 @@ fn evidence(pkg: &str, what: &str) {
     }
 }
 
+/// When the teleport's time limit starts to count: at the new join line, which is
+/// `ago` seconds old, once there is one.
+fn since_join(first: Instant, now: Instant, ago: f64) -> Instant {
+    Duration::try_from_secs_f64(ago).ok().and_then(|ago| now.checked_sub(ago)).map_or(first, |join| join.max(first))
+}
+
+/// Whether the monitor has seen this client in game since `started`. Its view goes back
+/// to the start; a single look at the log misses a join line that is already pushed out.
+fn seen_in_game(shared: &SharedRef, account: &Account, started: Instant) -> bool {
+    wanted_row(shared, account)
+        .and_then(|row| lock(shared).accounts.get(row).and_then(|rt| rt.in_game_at))
+        .is_some_and(|at| at >= started)
+}
+
 /// Why a client counts as disconnected, for whoever checks the verdict later.
 fn verdict(window: Option<u32>, view: Option<&crate::logscan::SessionView>) -> String {
     use crate::journal::stamp;
@@ -2570,6 +2589,7 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
             let deadline = Instant::now() + Duration::from_secs(base);
             let mut joined = false;
             let mut join_failed = false;
+            let started = Instant::now();
             let mut dead_since: Option<Instant> = None;
             let mut disconnected_since: Option<Instant> = None;
             loop {
@@ -2589,7 +2609,7 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
                     .ok()
                     .and_then(|m| m.get(pkg).copied())
                     .unwrap_or(crate::device::ClientState::Dead);
-                if st == crate::device::ClientState::InGame {
+                if st == crate::device::ClientState::InGame || seen_in_game(shared, acc, started) {
                     joined = true;
                     break;
                 }
@@ -2823,7 +2843,8 @@ fn wait_online(
     let step = 0.5f32;
     let pkg = account.package_or_default().to_string();
     let pad = cfg.effective_pad(account);
-    let deadline = Instant::now() + Duration::from_secs(cfg.launch_timeout);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(cfg.launch_timeout);
     loop {
         if !sleep_interruptible(stop, step) {
             return;
@@ -2838,7 +2859,7 @@ fn wait_online(
             .ok()
             .and_then(|m| m.get(&pkg).copied())
             .unwrap_or(crate::device::ClientState::Dead);
-        if st == crate::device::ClientState::InGame {
+        if st == crate::device::ClientState::InGame || seen_in_game(shared, account, started) {
             // Resolver sets Online on its next tick; only announce here.
             log(
                 shared,
@@ -2950,6 +2971,30 @@ mod tests {
         let quiet = crate::logscan::SessionView { join_epoch: dropped.join_epoch + 100.0, ..dropped };
         assert!(super::verdict(None, Some(&quiet)).starts_with("the session ended without an error line"));
         assert_eq!(super::verdict(None, None), "nothing read from its log");
+    }
+
+    #[test]
+    fn a_teleport_gets_its_whole_time_after_the_join() {
+        let now = Instant::now() + Duration::from_secs(1000);
+        let first = now - Duration::from_secs(170);
+        assert_eq!(super::since_join(first, now, 40.0), now - Duration::from_secs(40));
+        // Still leaving: the last join line is older than the teleport.
+        assert_eq!(super::since_join(first, now, 600.0), first);
+        assert_eq!(super::since_join(first, now, 1.8e9), first);
+        assert_eq!(super::since_join(first, now, -3.0), first);
+    }
+
+    #[test]
+    fn a_client_the_monitor_saw_in_game_has_launched() {
+        let shared = rows(1);
+        lock(&shared).accounts[0].status = Status::Launching;
+        let account = lock(&shared).accounts[0].account.clone();
+        let started = Instant::now();
+        assert!(!super::seen_in_game(&shared, &account, started));
+        lock(&shared).accounts[0].in_game_at = Some(started);
+        assert!(super::seen_in_game(&shared, &account, started));
+        // Seen before this launch: that was the old client.
+        assert!(!super::seen_in_game(&shared, &account, started + Duration::from_secs(1)));
     }
 
     #[test]

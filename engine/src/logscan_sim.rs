@@ -224,14 +224,18 @@ fn oracle(log: &[Line], end: f64) -> Truth {
             let here = rest.iter().take_while(|l| !is_join(&l.1));
             let last_word = here.into_iter().find_map(|(t, l)| match number(l, "Disconnect code:") {
                 Some(code) => Some((*t, Some(code))),
+                // Roblox gives up in two lines, a few ms apart; this is the first.
+                None if l.contains("Failed to connect to server at") => Some((*t, Some(279))),
                 None => l.contains("Server RobloxGitHash").then_some((*t, None)),
             });
             playing = false;
             match last_word {
                 Some((_, None)) => truth.spans.push((t, Health::Fine, "joining")),
                 Some((proof, Some(code))) => {
-                    truth.spans.push((t, Health::Down, "failing join"));
-                    truth.losses.push(Loss { from: t, proof, until, what: format!("join failed, code {code}") });
+                    // Until Roblox gives up it is still trying.
+                    truth.spans.push((t, Health::Fine, "joining"));
+                    truth.spans.push((proof, Health::Down, "failed join"));
+                    truth.losses.push(Loss { from: proof, proof, until, what: format!("join failed, code {code}") });
                 }
                 None => truth.spans.push((t, Health::Unknown, "join without an outcome")),
             }
@@ -428,16 +432,19 @@ impl Rng {
 }
 
 /// How a session ends, and whether real logs show it (else it is only counted).
-const KINDS: [(&str, bool); 9] = [
+const KINDS: [(&str, bool); 10] = [
     ("goes on", true),
     ("join fails, 279", true),
     ("closed after accepted", true),
     ("kicked while playing", true),
     ("log ends midway", true),
     ("IsTeleporting from a script", true),
+    // Never seen to work, but Roblox tries it.
+    ("RakNet fallback works", true),
+    // 2026-12-29, six clients teleporting at once: 0.12.3 restarted five of them.
+    ("slow phone", true),
     // Never seen in a real log: guesses about what could come.
     ("IsTeleporting without the script tag", false),
-    ("RakNet fallback works", false),
     ("cold join fails, 279", false),
 ];
 
@@ -514,7 +521,7 @@ fn session(seed: u64) -> Session {
     if is("cold join fails, 279") {
         let falls = t + m.rng.within(11.0, 35.0);
         let proof = m.no_answer(falls);
-        m.lose(t, proof);
+        m.lose(proof, proof);
         return finish(m, kind, proof);
     }
     t += m.rng.skewed(0.1, 6.0);
@@ -577,7 +584,8 @@ fn session(seed: u64) -> Session {
         if ends && is("join fails, 279") {
             let falls = join + m.rng.within(11.0, 35.0);
             let proof = m.no_answer(falls);
-            m.lose(join, proof);
+            m.truth.spans.push((join, Health::Fine, "joining"));
+            m.lose(proof, proof);
             return finish(m, kind, proof);
         }
         let mut accept = join + m.rng.skewed(0.1, 6.0);
@@ -586,8 +594,14 @@ fn session(seed: u64) -> Session {
             m.say(falls, "DFLog::NetworkClient", "RbxTransport connection closed, falling back to RakNet. Reason: NoResponse: 1 (No Response)");
             accept = falls + m.rng.within(0.5, 10.0);
         }
+        if is("slow phone") {
+            accept = join + m.rng.within(6.0, 75.0);
+            if m.rng.chance(0.5) {
+                m.say(join + 0.7, "DFLog::RbxTransportRnaExpConnection", &format!("{}. Handshake complete. scid=ab, dcid=cd", server.replace('|', ":")));
+            }
+        }
         let answered = m.accepted(accept, &server.clone());
-        t = (accept + m.rng.skewed(5.0, 60.0)).max(answered);
+        t = (accept + m.rng.skewed(5.0, if is("slow phone") { 120.0 } else { 60.0 })).max(answered);
         if ends && is("closed after accepted") {
             // After the old one's end: before it, nobody could tell the two apart.
             let at = (accept + m.rng.within(1.0, 20.0)).max(old_done + 0.1).max(answered);

@@ -17,8 +17,9 @@ pub enum EventKind {
     Ready,
     /// The server just joined answers. The one left behind never logs this again.
     Answered,
-    /// The server just joined can't be reached: the first try failed, or all of them.
-    ConnectFailed,
+    /// Roblox gave up reaching the server just joined and shows error 279.
+    /// `sure`: in the words only Roblox's own connection uses.
+    ConnectFailed { sure: bool },
     /// Any teleport handshake marker (doTeleport, ...).
     Teleport,
     /// `Teleported.`: the old server is left for good.
@@ -158,13 +159,13 @@ pub struct Disconnect {
 const STALE_TEARDOWN_SECS: f64 = 10.0;
 /// How long after the ready marker the old server's connection may still end.
 const CLEANUP_SECS: f64 = 300.0;
-/// Servers answer within 6 s, on a phone with six clients. Without an answer Roblox
-/// tries again after 11 to 48 s and shows 279 another 20 to 39 s later. None of 7
-/// second tries worked, and 4 of 12 failed teleports logged nothing at all.
-const NO_ANSWER_SECS: f64 = 30.0;
+/// Only for a log that says nothing. Roblox tries again after 11 to 48 s without an
+/// answer and gives up another 20 to 39 s later; a client that is still trying must
+/// not be restarted (it was with 30 s here, in 0.12.3).
+const NO_ANSWER_SECS: f64 = 120.0;
 /// The next join line comes within 21 s of leaving the old server, on the slowest
 /// phone seen. After this long there is none coming.
-const NO_JOIN_SECS: f64 = 60.0;
+const NO_JOIN_SECS: f64 = 90.0;
 /// A join that reaches UGCGame without a join line and stays quiet this long
 /// is a failed join (529 / expired session) rather than a slow load.
 const STUCK_JOIN_QUIET_SECS: f64 = 20.0;
@@ -253,7 +254,7 @@ pub fn parse_line(epoch: f64, payload: &str) -> Option<LogEvent> {
         let tail = &text[pos + "setStage: (stage:".len()..];
         let stage = tail.split(')').next().unwrap_or("").to_string();
         EventKind::Stage(stage)
-    } else if low.contains("connection accepted from") || low.contains("assigned peer id") {
+    } else if low.contains("connection accepted from") || low.contains("assigned peer id") || low.contains("handshake complete") {
         EventKind::Answered
     } else if low.contains("server robloxgithash") {
         EventKind::Ready
@@ -294,8 +295,8 @@ pub fn parse_line(epoch: f64, payload: &str) -> Option<LogEvent> {
             code,
             text: text.chars().take(80).collect(),
         }
-    } else if low.contains("connection attempt failed") || low.contains("failed to connect to server") || low.contains("connection closed, falling back to") {
-        EventKind::ConnectFailed
+    } else if low.contains("connection attempt failed") || low.contains("failed to connect to server") {
+        EventKind::ConnectFailed { sure: low.contains("failed to connect to server") }
     } else {
         return None;
     };
@@ -410,8 +411,10 @@ pub fn fold_from(
                     view.state = LogState::Starting;
                 }
             }
-            EventKind::ConnectFailed => {
-                if view.answer_due {
+            EventKind::ConnectFailed { sure } => {
+                // Also after a handshake: only a loaded game proves the connection.
+                if view.answer_due || (*sure && (view.state == LogState::Starting || (view.teleporting && view.join_pending))) {
+                    view.answer_due = true;
                     unreachable(&mut view, ev.epoch);
                 }
             }
@@ -802,8 +805,8 @@ mod tests {
                         // What the old server still had to say comes in the meantime.
                         let mut rest = all[..i].to_vec();
                         rest.extend(all[i..].iter().take_while(|e| e.kind != EventKind::Ready).filter(|e| matches!(e.kind, EventKind::Teardown(_) | EventKind::Disconnect { .. })).cloned());
-                        assert_eq!(fold(&rest, join + 29.0).state, LogState::Teleporting, "{join}");
-                        assert_eq!(fold(&rest, join + 31.0).state, LogState::Disconnected, "{join}");
+                        assert_eq!(fold(&rest, join + 119.0).state, LogState::Teleporting, "{join}");
+                        assert_eq!(fold(&rest, join + 121.0).state, LogState::Disconnected, "{join}");
                         assert_eq!(fold(&all[..=i], join + 170.0).state, LogState::Teleporting, "{join} answered, loads slowly");
                     }
                     _ => {}
@@ -905,21 +908,21 @@ mod tests {
     #[test]
     fn a_new_server_that_never_answers_ends_the_teleport() {
         let all = joining_the_next(&[]);
-        assert_eq!(fold(&all, 133.0).state, LogState::Teleporting);
-        let lost = fold(&all, 135.0);
+        assert_eq!(fold(&all, 223.0).state, LogState::Teleporting);
+        let lost = fold(&all, 225.0);
         assert_eq!((lost.state, lost.last_disconnect.as_ref().and_then(|d| d.code)), (LogState::Disconnected, Some(279)));
         // Still so on the next poll, until it answers after all or is joined again.
-        let lost = next_view(Some(lost), false, &[], 138.0);
+        let lost = next_view(Some(lost), false, &[], 228.0);
         assert_eq!(lost.state, LogState::Disconnected);
-        let late = [ev(139.0, &line(139.0, "Network", "Connection accepted from 1.1.1.1|6"))];
-        assert_eq!(next_view(Some(lost.clone()), false, &late, 139.0).state, LogState::Teleporting);
-        let retry = [ev(139.0, &line(139.0, "Output", "! Joining game 'c' place 2 at 1.1.1.1"))];
-        assert_eq!(next_view(Some(lost), false, &retry, 140.0).state, LogState::Teleporting);
+        let late = [ev(229.0, &line(229.0, "Network", "Connection accepted from 1.1.1.1|6"))];
+        assert_eq!(next_view(Some(lost.clone()), false, &late, 229.0).state, LogState::Teleporting);
+        let retry = [ev(229.0, &line(229.0, "Output", "! Joining game 'c' place 2 at 1.1.1.1"))];
+        assert_eq!(next_view(Some(lost), false, &retry, 230.0).state, LogState::Teleporting);
     }
 
     #[test]
     fn an_answered_teleport_may_load_as_long_as_it_takes() {
-        for answer in ["Connection accepted from 1.1.1.1|6", "Assigned peer id = 5"] {
+        for answer in ["Connection accepted from 1.1.1.1|6", "Assigned peer id = 5", "1.1.1.1:6. Handshake complete. scid=ab, dcid=cd"] {
             let all = joining_the_next(&[(105.0, "Network", answer)]);
             assert_eq!(fold(&all, 280.0).state, LogState::Teleporting, "{answer}");
         }
@@ -1001,18 +1004,23 @@ mod tests {
 
     /// The lines of a real 279, cut off as the phone sends them.
     #[test]
-    fn a_server_that_can_not_be_reached_is_given_up_after_the_first_try() {
+    fn a_server_that_can_not_be_reached_is_given_up_when_roblox_does() {
         let retry = (118.0, "NetworkClient", "RbxTransport connection closed, falling back to RakNet. Reason: NoResponse: 1 (No Response)");
         let over = (138.0, "NetworkClient", "Failed to connect to server after falling back from RbxTransport to RakNet. Disconnect co");
         let old = (120.0, "Network", "Time to disconnect replication data: 1113.2");
-        let all = joining_the_next(&[retry, old]);
-        let gone = fold(&all, 120.0);
+        // Trying a second way is no failure yet (0.12.3 restarted two clients there).
+        assert!(parse_line(118.0, &line(118.0, retry.1, retry.2)).is_none());
+        let all = joining_the_next(&[old]);
+        assert_eq!(fold(&all, 150.0).state, LogState::Teleporting);
+        let gone = fold(&joining_the_next(&[old, over]), 138.0);
         assert_eq!((gone.state, gone.last_disconnect.and_then(|d| d.code)), (LogState::Disconnected, Some(279)));
-        assert_eq!(fold(&joining_the_next(&[over]), 138.0).state, LogState::Disconnected);
         let answer = (121.0, "NetworkClient", "Connection accepted from 9.9.9.9|6");
-        assert_eq!(fold(&joining_the_next(&[retry, answer]), 160.0).state, LogState::Teleporting);
+        assert_eq!(fold(&joining_the_next(&[answer]), 160.0).state, LogState::Teleporting);
+        let hands = (104.3, "RbxTransportRnaExpConnection", "9.9.9.9:6. Handshake complete. scid=ab, dcid=cd");
+        assert_eq!(fold(&joining_the_next(&[hands]), 137.0).state, LogState::Teleporting);
+        assert_eq!(fold(&joining_the_next(&[hands, over]), 138.0).state, LogState::Disconnected);
         // The same for a client that was just opened.
-        let first: Vec<LogEvent> = [(1.0, "Output", "! Joining game 'a' place 1 at 1.1.1.1"), (20.0, retry.1, retry.2)]
+        let first: Vec<LogEvent> = [(1.0, "Output", "! Joining game 'a' place 1 at 1.1.1.1"), (20.0, over.1, over.2)]
             .iter()
             .map(|(at, tag, msg)| ev(*at, &line(*at, tag, msg)))
             .collect();
@@ -1027,11 +1035,11 @@ mod tests {
         let mut all = arrived(1.0);
         let start = all[..3].to_vec();
         all.truncate(all.len() - 4);
-        assert_eq!(fold(&all, 155.0).state, LogState::Teleporting);
-        assert_eq!(fold(&all, 161.0).state, LogState::Disconnected);
+        assert_eq!(fold(&all, 185.0).state, LogState::Teleporting);
+        assert_eq!(fold(&all, 191.0).state, LogState::Disconnected);
         // It may still go on.
-        let join = [ev(162.0, &line(162.0, "Output", "! Joining game 'b' place 2 at 1.1.1.1"))];
-        assert_eq!(next_view(Some(fold(&all, 161.0)), false, &join, 162.0).state, LogState::Teleporting);
+        let join = [ev(192.0, &line(192.0, "Output", "! Joining game 'b' place 2 at 1.1.1.1"))];
+        assert_eq!(next_view(Some(fold(&all, 191.0)), false, &join, 192.0).state, LogState::Teleporting);
         // Not left yet: the old server may take its time.
         assert_eq!(fold(&start, 270.0).state, LogState::Teleporting);
     }
