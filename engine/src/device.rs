@@ -766,6 +766,7 @@ const LOG_MARKERS: &str = concat!(
     r"|Disconnection Notification|[Bb]anned|Detected application backgrounding",
     r"|nativeAppBridgeV2LeaveGame|endGameInBackground",
     r"|raiseTeleportInitFailedEvent|Teleport failed|Teleport init failed",
+    r"|Connection accepted from|Assigned peer id|onnection attempt failed",
 );
 
 /// One shell round trip: pid + activity record, then Roblox logcat lines that
@@ -2220,6 +2221,7 @@ mod tests {
         let keep = [
             "Sending disconnect with reason: 267", "Lost connection with reason", "Disconnected from server", "Kicked (Error Code: 267)",
             "Disconnection Notification. Reason: 1", "Teleport failed", "raiseTeleportInitFailedEvent",
+            "Connection accepted from 1.1.1.1|5", "Assigned peer id = 5", "(ID = 17: Connection attempt failed)",
         ];
         let line = |tag: &str, t: &str| format!("2026-12-21T18:00:00.000Z,1.0,t,6 [FLog::{tag}] {t}");
         let mut input: String = keep.iter().map(|t| line("Network", t) + "\n").collect();
