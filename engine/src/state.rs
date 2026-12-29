@@ -191,6 +191,8 @@ fn push_log(s: &mut Shared, level: Level, msg: impl Into<String>) {
             _ => log::info!("{line}"),
         }
     }
+    // The list ends with the process and at the next start; the file does not.
+    crate::journal::line(level, &msg);
     s.logs.push(LogEntry { at, level, msg });
     if s.logs.len() > MAX_LOGS {
         let excess = s.logs.len() - MAX_LOGS;

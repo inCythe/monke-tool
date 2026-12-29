@@ -16,12 +16,15 @@ pub mod dash;
 pub mod device;
 pub mod engine;
 pub mod icons;
+pub mod journal;
 pub mod robloxlogs;
 pub mod screens;
 #[cfg(target_os = "android")]
 pub mod jni_bridge;
 pub mod locks;
 pub mod logscan;
+#[cfg(test)]
+mod logscan_sim;
 pub mod model;
 pub mod apis;
 pub mod state;

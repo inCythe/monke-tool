@@ -445,6 +445,8 @@ pub fn send(
             }
         }
         Err(ureq::Error::StatusCode(404)) if message_id.is_some() => Ok(Sent::Gone),
+        // Its text has the address in it, and that is a password.
+        Err(ureq::Error::BadUri(_)) => Err("webhook failed: the webhook address is not valid".into()),
         Err(e) => Err(format!("webhook failed: {e}")),
     }
 }

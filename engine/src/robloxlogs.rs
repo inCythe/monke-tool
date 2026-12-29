@@ -11,7 +11,7 @@ const FILES: usize = 4;
 const MAX_BYTES: usize = 6_000_000;
 
 /// From the first of these words on, the rest of a line is left out.
-const SECRETS: [&str; 15] = [
+pub(crate) const SECRETS: [&str; 15] = [
     "ticket", "joinscripturl", "roblosecurity", "_|warning", "token", "accesscode", "access_code", "linkcode", "api/webhooks/", "authorization",
     "bearer ", "cookie", "password", "secret", "api_key",
 ];
@@ -44,14 +44,33 @@ pub fn collect(pkg: &str, to: &str) -> Result<usize, String> {
     out.trim().lines().last().and_then(|n| n.trim().parse().ok()).ok_or_else(|| "the phone did not answer".into())
 }
 
+/// A running client keeps writing to its file, so that one is emptied and stays.
+fn clear_script(pkgs: &[&str]) -> String {
+    format!(
+        r#"N=0; for p in {}; do H=""; for i in $(pidof $p); do H="$H $(ls -l /proc/$i/fd 2>/dev/null)"; done; for f in /data/data/$p/files/appData/logs/*.log /data/user/[1-9]*/$p/files/appData/logs/*.log /storage/emulated/0/Android/data/$p/files/appData/logs/*.log; do [ -f "$f" ] || continue; case "$H" in *"${{f##*/}}"*) : > "$f";; *) rm -f "$f";; esac && N=$((N+1)); done; done; echo "$N""#,
+        pkgs.join(" ")
+    )
+}
+
+/// Deletes the log files of these clients. How many.
+pub fn clear(pkgs: &[&str]) -> Result<usize, String> {
+    if pkgs.is_empty() || !pkgs.iter().all(|p| package_name(p)) {
+        return Err("this is not a client".into());
+    }
+    let out = root(&clear_script(pkgs), 60)?;
+    out.trim().lines().last().and_then(|n| n.trim().parse().ok()).ok_or_else(|| "the phone did not answer".into())
+}
+
 fn clean(dir: &str) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("the logs could not be read: {e}");
     for f in std::fs::read_dir(dir).map_err(fail)? {
         let path = f.map_err(fail)?.path();
         let raw = std::fs::read(&path).map_err(fail)?;
+        // A file emptied while Roblox had it open begins with a hole.
         let text = String::from_utf8_lossy(&raw);
+        let text = text.trim_start_matches('\0');
         // Cut off in the middle, a line may start behind the word that marks it.
-        let whole = if raw.len() >= MAX_BYTES { text.split_once('\n').map_or("", |(_, rest)| rest) } else { &text };
+        let whole = if raw.len() >= MAX_BYTES { text.split_once('\n').map_or("", |(_, rest)| rest) } else { text };
         let safe: String = whole.lines().map(|l| scrub(l) + "\n").collect();
         std::fs::write(&path, safe).map_err(fail)?;
     }
@@ -89,6 +108,40 @@ mod tests {
         ] {
             assert_eq!(scrub(line), line);
         }
+    }
+
+    #[test]
+    fn clearing_takes_only_the_logs_of_the_chosen_clients() {
+        let dir = std::env::temp_dir().join(format!("monke-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = dir.to_string_lossy().replace('\\', "/");
+        let file = |pkg: &str, name: &str| {
+            let logs = dir.join(format!("data/data/{pkg}/files/appData/logs"));
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(logs.join(name), "text").unwrap();
+            logs.join(name)
+        };
+        let (old, open, other) = (file("free.nokaA", "1_last.log"), file("free.nokaA", "2 b_last.log"), file("free.nokaB", "1_last.log"));
+        let keep = file("free.nokaA", "settings.json");
+        std::fs::create_dir_all(dir.join("proc/77")).unwrap();
+        // Stands in for `ls -l /proc/77/fd`: the newest file is open.
+        let script = clear_script(&["free.nokaA", "free.nokaC"])
+            .replace("pidof $p", "echo 77")
+            .replace("ls -l /proc/$i/fd", "echo '5 -> /data/2 b_last.log'")
+            .replace("/data/data/$p", &format!("{at}/data/data/$p"))
+            .replace("/data/user", "/nowhere")
+            .replace("/storage/", "/nowhere/");
+        let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2", "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!old.exists() && other.exists() && keep.exists());
+        assert_eq!(std::fs::read(&open).unwrap(), b"");
+        // What Roblox then writes lands behind a hole.
+        std::fs::create_dir_all(dir.join("copy")).unwrap();
+        std::fs::write(dir.join("copy/a.log"), b"\0\0\0line\n").unwrap();
+        clean(&format!("{at}/copy")).unwrap();
+        assert_eq!(std::fs::read(dir.join("copy/a.log")).unwrap(), b"line\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(clear(&[]).is_err() && clear(&["a;reboot"]).is_err());
     }
 
     #[test]

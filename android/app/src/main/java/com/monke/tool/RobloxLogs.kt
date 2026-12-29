@@ -11,7 +11,7 @@ import java.util.zip.ZipOutputStream
 
 /** One ZIP with the Roblox logs of [clients] and Monke's own Activity. Not for the main thread. */
 internal object RobloxLogs {
-    /** Where it was saved. Throws with the reason. */
+    /** Where it was saved. Throws with the reason. [activity] is only for when the file with all of it can't be had. */
     fun save(ctx: Context, clients: List<Client>, activity: List<LogLine>, version: String): String {
         val dir = File(ctx.cacheDir, "logs")
         dir.deleteRecursively()
@@ -28,6 +28,9 @@ internal object RobloxLogs {
                 if (count > 0) name else null
             }.filterNotNull()
             if (folders.isEmpty()) error(if (clients.size == 1) "this client has no logs yet" else "no client has logs yet")
+            val journal = File(dir, "activity.txt")
+            val missing = Native.saveActivity(journal.path)
+            about.append(if (missing.isEmpty()) "\nTimes in monke-activity.txt are UTC, as in Roblox's logs.\n" else "\nThe Activity file is missing, $missing. These are the lines of the Activity page.\n")
             val zip = File(dir, "logs.zip")
             ZipOutputStream(zip.outputStream().buffered()).use { z ->
                 fun add(name: String, write: () -> Unit) {
@@ -36,7 +39,10 @@ internal object RobloxLogs {
                     z.closeEntry()
                 }
                 add("about.txt") { z.write(about.toString().toByteArray()) }
-                add("monke-activity.txt") { z.write(activity.joinToString("\n") { "${it.at}  ${it.level}  ${it.msg}" }.toByteArray()) }
+                add("monke-activity.txt") {
+                    if (missing.isEmpty()) journal.inputStream().use { it.copyTo(z) }
+                    else z.write(activity.joinToString("\n") { "${it.at}  ${it.level}  ${it.msg}" }.toByteArray())
+                }
                 folders.forEach { f ->
                     File(dir, f).listFiles().orEmpty().sortedBy { it.name }.forEach { log -> add("$f/${log.name}") { log.inputStream().use { it.copyTo(z) } } }
                 }

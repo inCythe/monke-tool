@@ -28,6 +28,7 @@ static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
 fn runtime() -> MutexGuard<'static, Runtime> {
     RUNTIME
         .get_or_init(|| {
+            crate::journal::open(&Config::data_dir());
             let shared: SharedRef = Arc::new(Mutex::new(Shared::default()));
             Mutex::new(Runtime {
                 shared,
@@ -309,6 +310,7 @@ pub extern "system" fn Java_com_monke_tool_Native_startEngine<'l>(
     let _starting = StartingFlag;
     cancel_open_all();
     let resume = resume != 0;
+    crate::journal::note(&format!("monitoring is asked to start (resume={resume})"));
     let shared = shared_ref();
 
     // Shell work first, with no lock held.
@@ -318,6 +320,7 @@ pub extern "system" fn Java_com_monke_tool_Native_startEngine<'l>(
     }
     if !crate::device::have_root() {
         let info = crate::device::probe_root().summary();
+        crate::journal::note(&format!("not started, root required: {info}"));
         return jstring_out(&mut env, &format!("root required: {info}"));
     }
     // Sorted here and not while monitoring runs: the engine finds its rows by
@@ -325,6 +328,7 @@ pub extern "system" fn Java_com_monke_tool_Native_startEngine<'l>(
     let pause = crate::engine::LogoutPause::begin();
     let cfg = Config::update(Config::sort_accounts).map_or_else(|_| Config::load(), |(c, ())| c);
     if cfg.accounts.is_empty() {
+        crate::journal::note("not started, no accounts configured");
         return jstring_out(&mut env, "no accounts configured");
     }
 
@@ -357,6 +361,8 @@ pub extern "system" fn Java_com_monke_tool_Native_stopEngine<'l>(
 ) -> jstring {
     cancel_open_all();
     let engine = runtime().engine.take();
+    // Closing the clients takes a while, and the process may end meanwhile.
+    crate::journal::note("monitoring is asked to stop");
     if let Some(engine) = engine {
         engine.signal_stop();
         engine.stop_async();
@@ -1658,6 +1664,49 @@ pub extern "system" fn Java_com_monke_tool_Native_collectLogs<'l>(
     let (pkg, dir) = (text_arg(&mut env, &pkg), text_arg(&mut env, &dir));
     let out = crate::robloxlogs::collect(&pkg, &dir).map_or_else(|e| format!("ERR {e}"), |n| n.to_string());
     jstring_out(&mut env, &out)
+}
+
+/// Deletes the Roblox logs of these clients, package names with spaces between.
+/// How many, else "ERR " and the reason.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_clearLogs<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    pkgs: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let pkgs = text_arg(&mut env, &pkgs);
+    let list: Vec<&str> = pkgs.split_whitespace().collect();
+    let out = crate::robloxlogs::clear(&list).map_or_else(|e| format!("ERR {e}"), |n| n.to_string());
+    jstring_out(&mut env, &out)
+}
+
+/// Empties Activity, the page and the file. "" or the reason.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_clearActivity<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
+    init_logging();
+    // The runtime opens the journal.
+    let shared = shared_ref();
+    let res = crate::journal::clear();
+    if res.is_ok() {
+        crate::state::lock(&shared).logs.clear();
+    }
+    jstring_out(&mut env, &res.err().unwrap_or_default())
+}
+
+/// Copies Activity of this and earlier processes to a file of Monke. "" or the reason.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_saveActivity<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    to: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let to = text_arg(&mut env, &to);
+    // The runtime opens the journal.
+    drop(runtime());
+    let res = crate::cloner::own_file(&to, "cache/").and_then(|()| crate::journal::save(std::path::Path::new(&to)));
+    jstring_out(&mut env, &res.err().unwrap_or_default())
 }
 
 #[unsafe(no_mangle)]

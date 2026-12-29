@@ -51,7 +51,7 @@ private val RAIL = 54.dp
 internal fun TopBar(model: AppModel, tab: Tab, onSelect: (Tab) -> Unit) {
     val wc = LocalWidthClass.current
     Row(Modifier.fillMaxWidth().height(46.dp).padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.width(RAIL), contentAlignment = Alignment.Center) { Mark(30.dp) }
+        Box(Modifier.width(RAIL), contentAlignment = Alignment.Center) { Mark(40.dp) }
         if (wc == WidthClass.Compact) {
             Text("Monke", Modifier.weight(1f), color = Fg, fontSize = SUBTITLE, fontWeight = FontWeight.Bold, maxLines = 1)
         } else {

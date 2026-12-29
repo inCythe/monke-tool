@@ -2,7 +2,10 @@ package com.monke.tool
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -45,11 +48,13 @@ private fun newestFirst(lines: List<LogLine>): List<LogItem> {
     }.asReversed()
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ActivityPage(model: AppModel) {
     val ctx = LocalContext.current
     var filter by rememberSaveable { mutableStateOf(LogFilter.All) }
     var words by rememberSaveable { mutableStateOf("") }
+    val (armed, confirm) = rememberConfirm()
     val all = model.logs
     val shown = remember(all, filter, words) { newestFirst(all.filter { filter.match(it.level) && it.msg.contains(words.trim(), ignoreCase = true) }) }
     val choices = remember(all) { LogFilter.entries.map { f -> f to "${f.label} ${all.count { f.match(it.level) }}" } }
@@ -58,8 +63,18 @@ internal fun ActivityPage(model: AppModel) {
         PageHeader("Activity", "Newest first. Times count from when Monke started.") {
             InlineField(words, "Search", number = false, modifier = Modifier.width(130.dp)) { words = it }
             Segments(choices, filter) { filter = it }
+        }
+        Spacer(Modifier.height(8.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             GhostButton(if (model.savingLogs) "Saving…" else "Save Roblox logs", Ico.Download, busy = model.savingLogs, enabled = model.clients.isNotEmpty()) {
                 model.saveLogs(model.clients)
+            }
+            GhostButton(
+                if (model.clearingLogs) "Clearing…" else if (armed == "roblox") "Sure?" else "Clear Roblox logs", Ico.Trash, if (armed == "roblox") Err else Fg,
+                busy = model.clearingLogs, enabled = model.clients.isNotEmpty() && !model.savingLogs,
+            ) { if (confirm("roblox")) model.clearLogs(model.clients) }
+            GhostButton(if (armed == "activity") "Sure?" else "Clear Activity", Ico.Trash, if (armed == "activity") Err else Fg, enabled = all.isNotEmpty()) {
+                if (confirm("activity")) model.clearActivity()
             }
             GhostButton("Copy", Ico.Copy, enabled = shown.isNotEmpty()) {
                 val text = shown.asReversed().joinToString("\n") { "${it.line.at}  ${levelName(it.line.level)}  ${it.line.msg}" }

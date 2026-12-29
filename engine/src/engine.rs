@@ -786,6 +786,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
     let mut last_health = Instant::now() - Duration::from_secs(60);
     let mut overruled_told: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let mut window_told: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    // Each client's last verdict, to write down why when it turns to Disconnected.
+    let mut judged: std::collections::HashMap<i64, crate::device::ClientState> = std::collections::HashMap::new();
     // Whether each account's FPS cap held when it was last told.
     let mut cap_told: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let log_events = crate::device::spawn_logcat_events(&cfg, stop.clone());
@@ -1061,15 +1063,17 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
             }
             let now = Instant::now();
 
-            // Read heartbeats once per cycle for every watched account.
-            let watched_users: Vec<String> = exec_watch
-                .keys()
-                .filter_map(|id| {
-                    targets
-                        .iter()
-                        .find(|(_, a)| a.user_id.trim().parse::<i64>().ok() == Some(*id))
-                        .map(|(_, a)| a.username.clone())
+            // Read heartbeats once per cycle for every watched account, and for those
+            // in a teleport: Roblox's error window is in there too.
+            let watched_users: Vec<String> = targets
+                .iter()
+                .filter(|(_, a)| {
+                    a.user_id.trim().parse::<i64>().is_ok_and(|id| {
+                        exec_watch.contains_key(&id)
+                            || matches!(probes.get(&id), Some(Ok(p)) if p.state == crate::device::ClientState::Teleporting)
+                    })
                 })
+                .map(|(_, a)| a.username.clone())
                 .collect();
             let beats = if cfg.exec_check {
                 crate::device::read_heartbeats(&cfg, &cfg.pad_code, &watched_users)
@@ -1149,8 +1153,12 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                         }
                         s => s,
                     };
+                    // The script of the server left behind runs on for minutes on a slow phone.
+                    let beat_here = beats
+                        .get(&username)
+                        .filter(|b| !last_job.get(&id).is_some_and(|old| from_old_server(&b.job, &probe.session_id, old)));
                     // Roblox's own error window is on the screen, whatever the log says.
-                    let window = error_window(beats.get(&username), now_secs)
+                    let window = error_window(beat_here, now_secs)
                         .filter(|_| matches!(st, crate::device::ClientState::InGame | crate::device::ClientState::Teleporting));
                     if window.is_none() {
                         window_told.remove(&id);
@@ -1160,7 +1168,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     let st = if window.is_some() { crate::device::ClientState::Disconnected } else { st };
                     // The log can be misread; the game itself knows better.
                     let overruled = st == crate::device::ClientState::Disconnected
-                        && still_connected(beats.get(&username), now_secs);
+                        && still_connected(beat_here, now_secs);
                     if overruled {
                         if overruled_told.insert(id) {
                             log(&shared, Level::Info, format!("{username}: Roblox's log looks like a disconnect, but the game is still connected"));
@@ -1238,9 +1246,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     let mut exec_loaded_now = false;
                     if cfg.exec_check {
                         if let Some(w) = exec_watch.get_mut(&id) {
-                            let beat = beats
-                                .get(&username)
-                                .filter(|b| !last_job.get(&id).is_some_and(|old| from_old_server(&b.job, &probe.session_id, old)));
+                            let beat = beat_here;
                             let out = w.apply_beat(beat.map(|b| b.t), now_secs, in_game_probe);
                             if let Some(b) = beat.filter(|b| !b.job.is_empty() && out.loaded_now) {
                                 last_job.insert(id, (b.job.clone(), probe.session_id.clone()));
@@ -1322,6 +1328,11 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     if adoption_pending(&pad, &pkg) {
                         disconnect_confirm.remove(&id);
                         continue;
+                    }
+                    if judged.insert(id, st) != Some(st) && st == crate::device::ClientState::Disconnected {
+                        let view = probe_views.get(&pad).and_then(|v| v.get(&pkg));
+                        // The name comes last: a word like "token" in it would cut the line there.
+                        evidence(&pkg, &format!("Disconnected: {} ({username})", verdict(window, view)));
                     }
 
                     if probe.banned && cfg.check_ban {
@@ -1406,6 +1417,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                         now,
                     };
                     let view = decide(&inp);
+                    if view.trigger_rejoin && st != crate::device::ClientState::Disconnected && old_status == Status::Online {
+                        let log_view = probe_views.get(&pad).and_then(|v| v.get(&pkg));
+                        evidence(&pkg, &format!("restarts as {:?}, \"{}\": {} ({username})", st, view.detail, verdict(None, log_view)));
+                    }
 
                     // Executor pill + countdown: deterministic from the watch,
                     // independent of probe flapping (teleport/background).
@@ -2069,6 +2084,38 @@ fn error_window(beat: Option<&crate::device::Heartbeat>, now: i64) -> Option<u32
     beat.filter(|b| now - b.t <= UP_FRESH_SECS)
         .and_then(|b| b.err)
         .filter(|c| matches!(classify_code(*c), CodeClass::Kick | CodeClass::JoinError))
+}
+
+/// Writes a verdict down with the log lines it was made from.
+fn evidence(pkg: &str, what: &str) {
+    crate::journal::note(&format!("{pkg} {what}"));
+    for line in crate::journal::markers(pkg) {
+        crate::journal::note(&format!("  {pkg} read {line}"));
+    }
+}
+
+/// Why a client counts as disconnected, for whoever checks the verdict later.
+fn verdict(window: Option<u32>, view: Option<&crate::logscan::SessionView>) -> String {
+    use crate::journal::stamp;
+    use crate::logscan::LogState;
+    let at = |t: f64| if t > 0.0 { stamp(t) } else { "never".into() };
+    let Some(v) = view else {
+        return window.map_or_else(|| "nothing read from its log".into(), |c| format!("error window with code {c}"));
+    };
+    let why = match (window, &v.last_disconnect) {
+        (Some(code), _) => format!("error window with code {code}, the log alone says {:?}", v.state),
+        _ if v.state == LogState::Banned => "banned, and the ban check is off".into(),
+        // An older one belongs to a session before this one.
+        (_, Some(d)) if d.epoch >= v.join_epoch => {
+            format!("\"{}\", code {}, at {}", d.text, d.code.map_or("none".into(), |c| c.to_string()), stamp(d.epoch))
+        }
+        _ => "the session ended without an error line".into(),
+    };
+    format!(
+        "{why}; place {}, joined {}, ready {}, left the old server {}, last line {}, teleporting {}, join pending {}, answer due {}",
+        if v.place.is_empty() { "0" } else { &v.place },
+        at(v.join_epoch), at(v.ready_epoch), at(v.left_epoch), at(v.last_epoch), v.teleporting, v.join_pending, v.answer_due,
+    )
 }
 
 /// "Alerts" is the switch for all of them; rejoins and bans have their own too.
@@ -2881,6 +2928,28 @@ mod tests {
             crate::state::sync_accounts(&mut s, &accounts);
         }
         shared
+    }
+
+    #[test]
+    fn a_disconnect_is_written_down_with_its_reason() {
+        use crate::logscan::{fold, parse_line};
+        let line = |t: f64, text: &str| parse_line(1_798_515_000.0 + t, &format!(",{t},x,6 {text}")).unwrap();
+        let mut events = vec![
+            line(1.0, "[FLog::Output] ! Joining game 'f9b1' place 8349889591 at 10.47.1.81"),
+            line(2.0, "[FLog::Network] server RobloxGitHash: x"),
+        ];
+        let playing = fold(&events, 1_798_515_003.0);
+        let by_window = super::verdict(Some(279), Some(&playing));
+        assert!(by_window.starts_with("error window with code 279, the log alone says InGame; place 8349889591, joined 2026-12-29T03:30:01.000Z"), "{by_window}");
+        events.push(line(9.0, "[FLog::Network] Sending disconnect with reason: 277"));
+        let dropped = fold(&events, 1_798_515_010.0);
+        assert_eq!(dropped.state, crate::logscan::LogState::Disconnected);
+        let by_log = super::verdict(None, Some(&dropped));
+        assert!(by_log.starts_with("\"Sending disconnect with reason: 277\", code 277, at 2026-12-29T03:30:09.000Z;"), "{by_log}");
+        // A disconnect of the session before says nothing about this one.
+        let quiet = crate::logscan::SessionView { join_epoch: dropped.join_epoch + 100.0, ..dropped };
+        assert!(super::verdict(None, Some(&quiet)).starts_with("the session ended without an error line"));
+        assert_eq!(super::verdict(None, None), "nothing read from its log");
     }
 
     #[test]

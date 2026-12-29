@@ -757,7 +757,7 @@ impl Default for ClientProbe {
 }
 
 /// Log predicates worth waking the engine for (POSIX ERE for awk).
-const LOG_MARKERS: &str = concat!(
+pub(crate) const LOG_MARKERS: &str = concat!(
     r"! Joining game|setStage: \(stage:|Server RobloxGitHash|doTeleport: url",
     r"|finishTeleportWithJoinScriptPayload|Teleported\.|Teleporting to",
     r"|teleportPlaceId|Client:Disconnect|Destroying MegaReplicator",
@@ -766,8 +766,12 @@ const LOG_MARKERS: &str = concat!(
     r"|Disconnection Notification|[Bb]anned|Detected application backgrounding",
     r"|nativeAppBridgeV2LeaveGame|endGameInBackground",
     r"|raiseTeleportInitFailedEvent|Teleport failed|Teleport init failed",
-    r"|Connection accepted from|Assigned peer id|onnection attempt failed|Closing connection to",
+    r"|Connection accepted from|Assigned peer id|onnection attempt failed|falling back to RakNet|Failed to connect to server",
 );
+
+/// How much of a log line the probe sends, and how much for one client.
+pub(crate) const LINE_CHARS: usize = 130;
+pub(crate) const CLIENT_CHARS: usize = 1120;
 
 /// One shell round trip: pid + activity record, then Roblox logcat lines that
 /// match a marker. `incremental` reads only lines after the per-package cursor
@@ -801,16 +805,13 @@ fn probe_script(pkgs: &[&str], cold: &[&str], incremental: bool) -> String {
         );
     }
     script.push_str(LOG_MARKERS);
-    if incremental {
-        script.push_str(
-            r#"/) { sub(/^[^,]*/, ""); print "EV|" p "|" t "|" substr($0,1,146) } } END { if (last != "") print last > w }' | tail -n 7); "#,
-        );
-    } else {
-        script.push_str(
-            r#"/) { sub(/^[^,]*/, ""); print "EV|" p "|" t "|" substr($0,1,146) } }' | tail -n 7); "#,
-        );
-    }
-    script.push_str(r#"if [ $SUM -gt 0 ] && [ $((SUM+${#O})) -gt 1250 ]; then rm -f $W; continue; fi; SUM=$((SUM+${#O})); echo "STATE|$p|ok"; echo "ACT|$p|$A"; [ -n "$N" ] && echo "NEW|$p"; [ -n "$O" ] && echo "$O"; "#);
+    // Without thread and level, and the newest lines that fit: a teleport on a slow
+    // phone writes a dozen of them between two polls.
+    script.push_str(&format!(
+        r#"/) {{ sub(/^[^,]*/, ""); sub(/,[0-9a-f]+,[0-9]+(,[A-Za-z]+)? \[/, ", ["); l[++n] = "EV|" p "|" t "|" substr($0,1,{LINE_CHARS}) }} }} END {{ {}for (i = n; i > 0 && (s += length(l[i]) + 1) <= {CLIENT_CHARS}; i--); while (++i <= n) print l[i] }}'); "#,
+        if incremental { r#"if (last != "") print last > w; "# } else { "" }
+    ));
+    script.push_str(r#"if [ $SUM -gt 0 ] && [ $((SUM+${#O})) -gt 1150 ]; then rm -f $W; continue; fi; SUM=$((SUM+${#O})); echo "STATE|$p|ok"; echo "ACT|$p|$A"; [ -n "$N" ] && echo "NEW|$p"; [ -n "$O" ] && echo "$O"; "#);
     if incremental {
         script.push_str(r#"[ -s $W ] && echo "$pid $(cat $W)" > $C && rm -f $W; "#);
     }
@@ -936,6 +937,9 @@ fn probe_round(
                 let pkg = f.next().unwrap_or("").to_string();
                 let epoch: f64 = f.next().unwrap_or("0").trim().parse().unwrap_or(0.0);
                 let payload = f.next().unwrap_or("");
+                if incremental {
+                    crate::journal::marker(&pkg, epoch, payload);
+                }
                 if let Some(ev) = crate::logscan::parse_line(epoch, payload) {
                     events.entry(pkg).or_default().push(ev);
                 }
@@ -2242,7 +2246,7 @@ mod tests {
         let keep = [
             "Sending disconnect with reason: 267", "Lost connection with reason", "Disconnected from server", "Kicked (Error Code: 267)",
             "Disconnection Notification. Reason: 1", "Teleport failed", "raiseTeleportInitFailedEvent",
-            "Connection accepted from 1.1.1.1|5", "Assigned peer id = 5", "Closing connection to 1.1.1.1:5", "(ID = 17: Connection attempt failed)",
+            "Connection accepted from 1.1.1.1|5", "Assigned peer id = 5", "RbxTransport connection closed, falling back to RakNet. Reason: NoResponse", "Failed to connect to server at 1.1.1.1|5, no response.", "(ID = 17: Connection attempt failed)",
         ];
         let line = |tag: &str, t: &str| format!("2026-12-21T18:00:00.000Z,1.0,t,6 [FLog::{tag}] {t}");
         let mut input: String = keep.iter().map(|t| line("Network", t) + "\n").collect();

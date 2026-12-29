@@ -183,6 +183,7 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
     }
 
     var savingLogs by mutableStateOf(false)
+    var clearingLogs by mutableStateOf(false)
         private set
 
     /** The Roblox logs of these clients in one ZIP, to send to someone. */
@@ -194,6 +195,29 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
             val out = withContext(Dispatchers.IO) { runCatching { RobloxLogs.save(ctx, of, activity, versionName) } }
             savingLogs = false
             out.onSuccess { toast("Saved to $it") }.onFailure { toast("Logs not saved: ${it.message}", error = true) }
+        }
+    }
+
+    /** Deletes the Roblox logs of these clients. */
+    fun clearLogs(of: List<Client>) {
+        if (savingLogs || clearingLogs) return
+        clearingLogs = true
+        scope.launch {
+            val out = withContext(Dispatchers.IO) { Native.clearLogs(of.joinToString(" ") { it.pkg }) }
+            clearingLogs = false
+            val whose = if (of.size == 1) "Client ${of[0].letter}: " else ""
+            when {
+                out.startsWith("ERR ") -> toast("Logs not cleared: ${out.drop(4)}", error = true)
+                out == "0" -> toast("${whose}no Roblox logs to clear")
+                else -> toast("$whose$out Roblox ${if (out == "1") "log" else "logs"} cleared")
+            }
+        }
+    }
+
+    fun clearActivity() {
+        scope.launch {
+            val err = withContext(Dispatchers.IO) { Native.clearActivity() }
+            if (err.isEmpty()) { logs = emptyList(); toast("Activity cleared") } else toast("Activity not cleared: $err", error = true)
         }
     }
 

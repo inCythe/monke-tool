@@ -82,6 +82,12 @@ object Native {
     external fun saveClone(apk: String, name: String): String
     /** Puts the newest Roblox logs of a client, without logins, into [dir] of Monke. How many, or "ERR reason". */
     external fun collectLogs(pkg: String, dir: String): String
+    /** Deletes the Roblox logs of the clients [pkgs], spaces between them. How many, or "ERR reason". */
+    external fun clearLogs(pkgs: String): String
+    /** Empties the Activity page and its file. "" or the reason. */
+    external fun clearActivity(): String
+    /** Copies Activity, also from before Monke's last restart, to the file [to] of Monke. "" or the reason. */
+    external fun saveActivity(to: String): String
     /** Copies [zip] to Download/Monke Logs/[name].zip. */
     external fun saveLogs(zip: String, name: String): String
     /** Download/clones.json, or "ERR reason". */

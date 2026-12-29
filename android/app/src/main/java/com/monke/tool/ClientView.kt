@@ -73,12 +73,23 @@ private val PAD = 12.dp
 private val GAP = 10.dp
 
 @Composable
-private fun SaveLogs(model: AppModel, c: Client, start: Boolean) {
+private fun SaveLogs(model: AppModel, c: Client, start: Boolean, modifier: Modifier) {
     GroupButton(
-        if (model.savingLogs) "Saving…" else "Save logs", Ico.Download, BODY, Modifier.fillMaxWidth().height(BUTTON),
+        if (model.savingLogs) "Saving…" else "Save logs", Ico.Download, BODY, modifier.height(BUTTON),
         busy = model.savingLogs, start = start,
     ) {
         model.saveLogs(listOf(c))
+    }
+}
+
+@Composable
+private fun ClearLogs(model: AppModel, c: Client, start: Boolean, modifier: Modifier) {
+    val (armed, confirm) = rememberConfirm()
+    GroupButton(
+        if (model.clearingLogs) "Clearing…" else if (armed != null) "Sure?" else "Clear logs", Ico.Trash, BODY, modifier.height(BUTTON),
+        color = if (armed != null) Err else Fg, enabled = !model.savingLogs, busy = model.clearingLogs, start = start,
+    ) {
+        if (confirm(c.pkg)) model.clearLogs(listOf(c))
     }
 }
 
@@ -143,14 +154,19 @@ internal fun ClientPreview(model: AppModel, client: Client, pageWidth: Dp, pageH
                 Spacer(Modifier.height(GAP))
                 Actions(model, c, BODY, BUTTON, BUTTON_GAP, columns)
                 Spacer(Modifier.height(BUTTON_GAP))
-                SaveLogs(model, c, start = false)
+                Row(horizontalArrangement = Arrangement.spacedBy(BUTTON_GAP)) {
+                    SaveLogs(model, c, start = false, Modifier.weight(1f))
+                    ClearLogs(model, c, start = false, Modifier.weight(1f))
+                }
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(GAP)) {
                     live()
                     Column(Modifier.width(BUTTONS)) {
                         Actions(model, c, BODY, BUTTON, BUTTON_GAP)
                         Spacer(Modifier.height(BUTTON_GAP))
-                        SaveLogs(model, c, start = true)
+                        SaveLogs(model, c, start = true, Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(BUTTON_GAP))
+                        ClearLogs(model, c, start = true, Modifier.fillMaxWidth())
                     }
                 }
             }
