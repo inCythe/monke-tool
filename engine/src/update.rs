@@ -144,12 +144,20 @@ pub fn install(code: u32, dir: &Path) -> Result<(), String> {
     PROGRESS.store(0, Ordering::Relaxed);
     let r = versions()?.into_iter().find(|r| r.code == code).ok_or("this version is no longer published")?;
     let apk: PathBuf = dir.join("update.apk");
+    let older = r.code < crate::engine::SEALS_SINCE;
     let out = download(RELEASES, &r, &apk).and_then(|()| {
         PROGRESS.store(100, Ordering::Relaxed);
+        if older {
+            crate::engine::save_for_older(true)?;
+        }
         crate::device::run_on_this_device_timeout(&install_script(&apk.to_string_lossy(), r.code), 300)
     });
     let _ = std::fs::remove_file(&apk);
-    install_result(&out?)
+    let done = out.and_then(|o| install_result(&o));
+    if older && done.is_err() {
+        let _ = crate::engine::save_for_older(false);
+    }
+    done
 }
 
 #[cfg(test)]

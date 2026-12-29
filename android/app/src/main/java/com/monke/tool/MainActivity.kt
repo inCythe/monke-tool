@@ -49,6 +49,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Native.load()
+        // The service keeps the process, so closing Monke does not end it: ask again for every new page.
+        if (savedInstanceState == null) Vault.lock()
         ClonerWork.load(this)
         OrientationOverlay.applyFromConfig(this)
         Thread { runCatching { Native.ensureDisplay() } }.apply { isDaemon = true }.start()
@@ -58,8 +60,8 @@ class MainActivity : ComponentActivity() {
         if (cfg != null) Style.load(cfg)
         Thread { compileOnce() }.apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start()
         // Not when Android only makes the page anew, or a stop would not last.
-        if (savedInstanceState == null && cfg?.optBoolean("start_on_open", false) == true) MonkeService.start(this)
-        setContent { MonkeTheme { App() } }
+        if (savedInstanceState == null && cfg?.optBoolean("start_on_open", false) == true && !MonkeService.allStopped()) MonkeService.start(this, everyone = false)
+        setContent { MonkeTheme { if (Vault.asks) LockPage() else App() } }
     }
 
     /**
@@ -95,6 +97,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         shown = false
         Screens.front(false)
+        Vault.left()
         super.onStop()
     }
 
@@ -175,16 +178,27 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
     val rootOk: Boolean get() = rootMsg.isEmpty() || rootMsg.startsWith("root via")
 
     fun toast(text: String, error: Boolean = false) {
-        notice = Notice(text, error)
+        notice = Notice(shownText(text), error)
     }
 
-    fun toggleMonitoring() {
+    /** Monitoring for one account. Runs off the main thread. */
+    fun watchAccount(user: String, on: Boolean): String {
+        if (transition != null) return "monitoring is just changing, try again in a moment"
+        return when (val out = Native.watchAccount(user, on)) {
+            "!start" -> { scope.launch(Dispatchers.Main) { monitor(true, everyone = false) }; "" }
+            "!stop" -> { scope.launch(Dispatchers.Main) { monitor(false) }; "" }
+            else -> out
+        }
+    }
+
+    fun toggleMonitoring() = monitor(!stat.running)
+
+    private fun monitor(target: Boolean, everyone: Boolean = true) {
         if (transition != null) return
-        val target = !stat.running
         transition = target
         transitionAt = SystemClock.elapsedRealtime()
         lastError = ""
-        if (!(if (target) MonkeService.start(ctx) else MonkeService.stop(ctx))) {
+        if (!(if (target) MonkeService.start(ctx, everyone) else MonkeService.stop(ctx))) {
             transition = null
             toast("Android did not let Monke ${if (target) "start" else "stop"} monitoring. Open Monke and try again.", error = true)
         }

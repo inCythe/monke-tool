@@ -23,6 +23,12 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.runtime.mutableFloatStateOf
+import android.os.SystemClock
+import kotlinx.coroutines.delay
+import kotlin.math.abs
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,7 +101,7 @@ internal fun AppModel.lookOf(c: Client, live: Boolean = false): Look {
     val forExec = timer?.kind == "exec"
     val word = when {
         timer != null && !forExec -> a.status
-        !c.open && a.status == "Idle" -> "Closed by you"
+        !c.open && a.status == "Idle" -> if (a.skipped) "Not monitored" else "Closed by you"
         !c.open && a.status == "Offline" && !running -> "Closed"
         else -> a.status
     }
@@ -106,7 +112,8 @@ internal fun AppModel.lookOf(c: Client, live: Boolean = false): Look {
         a.status == "Locked" -> "Roblox locked this account" to Err
         a.status == "Banned" -> "Banned from this game" to Err
         tone == Tone.Bad && running -> "Monke starts it again" to Err
-        execCheck && a.exec == "loaded" -> "Executor loaded" to Fg3
+        c.open && running && a.skipped -> "Not monitored" to Fg3
+        execCheck && a.exec == "loaded" && (live || Style.skin.executor) -> "Executor loaded" to Fg3
         else -> "" to Fg3
     }
     return Look(word, tone, more, color, timer.takeIf { !forExec }, timer.takeIf { forExec && execMissing && !c.outside }, explains = tone == Tone.Bad && !c.outside && !execMissing)
@@ -120,8 +127,8 @@ private class Action(
     val enabled: Boolean = true, val main: Boolean = false, val asks: String = "Sure?", val call: () -> String,
 )
 
-/** Every action of a client, always all of them and in the same places. */
-private fun actionsOf(c: Client): List<Action> {
+/** Every action of a client, always in the same places. [all]: with Rejoin, which cards have no room for. */
+private fun actionsOf(model: AppModel, c: Client, all: Boolean): List<Action> {
     val user = c.user ?: return listOf(
         Action("Open", Ico.Play, enabled = !c.isOpen, main = true) { Native.openClient(c.pkg) },
         Action("Restart", Ico.Rotate, enabled = c.isOpen) { Native.openClient(c.pkg) },
@@ -129,8 +136,12 @@ private fun actionsOf(c: Client): List<Action> {
         // Without an account to take off the list, it is the app that goes.
         Action("Delete", Ico.Trash, ask = true, danger = true, asks = "Uninstall?") { Native.uninstallClient(c.pkg) },
     )
-    return listOf(
-        Action(if (c.isOpen) c.joinLabel else "Join", Ico.Rotate, enabled = c.mode != ClientMode.Blocked, main = true) { Native.rejoinAccount(user) },
+    val watch = if (c.watched) Action("Stop", Ico.Stop, main = true) { model.watchAccount(user, false) }
+    else Action("Start", Ico.Start, enabled = c.mode != ClientMode.Blocked, main = true) { model.watchAccount(user, true) }
+    val join = Action(if (c.isOpen) c.joinLabel else "Join", Ico.Rotate, enabled = c.mode != ClientMode.Blocked) { Native.rejoinAccount(user) }
+    return listOfNotNull(
+        watch,
+        join.takeIf { all },
         if (c.isOpen) Action("Close", Ico.X) { Native.stopAccount(user) } else Action("Open", Ico.Play) { Native.openAccount(user) },
         Action("Kill", Ico.Skull, ask = true, danger = true, enabled = c.isOpen) { Native.killAccount(user) },
         Action("Recheck", Ico.Check) { Native.checkAccount(user) },
@@ -141,10 +152,13 @@ private fun actionsOf(c: Client): List<Action> {
 
 /** All buttons of a client, below each other or in a grid. */
 @Composable
-internal fun Actions(model: AppModel, c: Client, fontSize: TextUnit, height: Dp, gap: Dp, columns: Int = 1, face: Face = ButtonFace) {
+internal fun Actions(
+    model: AppModel, c: Client, fontSize: TextUnit, height: Dp, gap: Dp, columns: Int = 1, face: Face = ButtonFace,
+    all: Boolean = false, words: CardWords = CardWords.Both,
+) {
     val (armed, confirm) = rememberConfirm()
     val doing = model.pending[c.pkg]
-    val buttons = actionsOf(c).map<Action, @Composable (Modifier) -> Unit> { a ->
+    val buttons = actionsOf(model, c, all).map<Action, @Composable (Modifier) -> Unit> { a ->
         { m ->
             // The second tap counts only for the same client, with the same meaning.
             val key = c.pkg + a.label + a.asks
@@ -153,7 +167,9 @@ internal fun Actions(model: AppModel, c: Client, fontSize: TextUnit, height: Dp,
             GroupButton(
                 if (sure) a.asks else a.label, a.icon, fontSize, m.height(height),
                 if (a.danger || sure) Err else Fg, busy || doing == null && a.enabled, busy,
-                start = columns == 1, main = a.main, face = face,
+                start = columns == 1 && words == CardWords.Both, main = a.main, face = face,
+                // The question is always asked in words.
+                words = if (sure && !busy) CardWords.Words else words,
             ) { if (!a.ask || confirm(key)) model.act(c.pkg, c.name, a.label, a.call) }
         }
     }
@@ -165,6 +181,12 @@ internal fun Actions(model: AppModel, c: Client, fontSize: TextUnit, height: Dp,
 private val CARD_GAP = 9.dp
 /** Room for the words, a strip of the picture and two rows of buttons. */
 private val CARD_LEAST = 192.dp
+
+/** A row of buttons on a card with the gap above it. */
+private val ROW = 33.dp
+
+/** Icons alone need one row and not two. */
+private fun oneRow(s: Skin) = s.words == CardWords.Icons && s.buttons == CardButtons.Bottom
 
 @Composable
 internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
@@ -206,7 +228,10 @@ internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
                     !model.showPictures -> CARD_LEAST - 44.dp
                     compact || rows > 2 -> shape.coerceIn(CARD_LEAST, 260.dp)
                     else -> minOf((room - CARD_GAP * (rows - 1)) / rows, maxOf(shape, CARD_LEAST + 8.dp)).coerceAtLeast(CARD_LEAST)
-                }
+                }.times(Style.skin.tall / 100f).coerceAtLeast(
+                    // Never without room for the words and the buttons.
+                    (if (model.showPictures) CARD_LEAST else CARD_LEAST - 44.dp) - if (oneRow(Style.skin)) ROW else 0.dp,
+                )
                 val cards = clients.map<Client, @Composable (Modifier) -> Unit> { c ->
                     { m -> key(c.pkg) { ClientCard(model, c, m.height(height)) { open(c.pkg) } } }
                 }
@@ -219,8 +244,8 @@ internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
 
 /** How many are in the game, and what to do if there is nobody. */
 private fun AppModel.headline(): Pair<String, String> {
-    val total = accounts.size
-    if (total == 0) return "No accounts yet" to "Sign in to Roblox in a client and Monke adds it here."
+    if (accounts.isEmpty()) return "No accounts yet" to "Sign in to Roblox in a client and Monke adds it here."
+    val total = accounts.count { !it.skipped || !running }
     val inGame = accounts.count { toneOf(it.status, running) == Tone.Ok }
     return "$inGame of $total in game" to when {
         !running -> "Monitoring is off"
@@ -300,7 +325,7 @@ private fun allActions(model: AppModel): List<@Composable (Modifier) -> Unit> {
 private fun Problems(model: AppModel) {
     val ctx = LocalContext.current
     val below = Modifier.padding(bottom = CARD_GAP)
-    if (model.watch { lastError.isNotEmpty() && !running }) Banner(Err, "Monitoring did not start", model.lastError, modifier = below)
+    if (model.watch { lastError.isNotEmpty() && !running }) Banner(Err, "Monitoring did not start", shownText(model.lastError), modifier = below)
     if (!model.rootOk) Banner(
         Err, "Monke needs root access",
         "Without it Monke can’t open clients or see how they are doing. Switch root on for this phone, allow Monke Tool in the root app if it has one, then try again.\n${model.rootMsg}",
@@ -334,11 +359,11 @@ private fun Found(model: AppModel) {
             if (i > 0) Divider()
             Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).padding(end = 10.dp)) {
-                    FitText(f.user, Fg, BODY, fontWeight = FontWeight.SemiBold, lineHeight = 17.sp)
+                    FitText(Client(f.pkg, f.user, "", false).name, Fg, BODY, fontWeight = FontWeight.SemiBold, lineHeight = 17.sp)
                     FitText(f.pkg, Fg3, MICRO, lineHeight = 14.sp)
                 }
                 GhostButton("Add", Ico.Plus, busy = model.pending[f.pkg] == "Add") {
-                    model.act(f.pkg, f.user, "Add") { Native.addAccount(f.user, f.userId, f.pkg) }
+                    model.act(f.pkg, Client(f.pkg, f.user, "", false).name, "Add") { Native.addAccount(f.user, f.userId, f.pkg) }
                 }
             }
         }
@@ -395,15 +420,15 @@ private fun Modifier.still(pkg: String, fill: Boolean) = drawBehind {
 }
 
 /** Dark behind the words at the top and the buttons at the bottom, or at one side. */
-private fun Modifier.fades(dark: Color, buttons: CardButtons) = drawWithCache {
-    fun a(alpha: Float) = dark.copy(alpha = alpha)
+private fun Modifier.fades(dark: Color, buttons: CardButtons, strength: Float, less: Dp, sideW: Dp) = drawWithCache {
+    fun a(alpha: Float) = dark.copy(alpha = alpha * strength)
     val high = 64.dp.toPx()
     val top = Brush.verticalGradient(0f to a(0.72f), 0.55f to a(0.5f), 1f to a(0f), endY = high)
-    val low = if (buttons == CardButtons.Bottom) 104.dp.toPx() else 34.dp.toPx()
+    val low = if (buttons == CardButtons.Bottom) (104.dp - less).toPx() else 34.dp.toPx()
     val from = size.height - low
     val bottom = if (buttons == CardButtons.Bottom) Brush.verticalGradient(0f to a(0f), 0.26f to a(0.65f), 0.52f to a(0.9f), 1f to a(1f), startY = from, endY = size.height)
     else Brush.verticalGradient(0f to a(0f), 1f to a(0.8f), startY = from, endY = size.height)
-    val beside = 136.dp.toPx()
+    val beside = (sideW + 36.dp).toPx()
     val left = buttons == CardButtons.Left
     val side = Brush.horizontalGradient(0f to a(0.92f), 0.75f to a(0.8f), 1f to a(0f), startX = if (left) 0f else size.width, endX = if (left) beside else size.width - beside)
     onDrawBehind {
@@ -419,11 +444,25 @@ internal fun CountdownBar(model: AppModel, look: Look, modifier: Modifier) {
     val timer = look.timer ?: return
     if (!model.showBar) return
     val color = look.line
-    Box(modifier.fillMaxWidth().height(3.dp).drawBehind {
-        val left = if (timer.full > 0) (model.secondsLeft(timer) / timer.full.toFloat()).coerceIn(0f, 1f) else 1f
-        drawRect(color.copy(alpha = 0.27f))
-        drawRect(color, size = size.copy(width = size.width * left))
-    })
+    val smooth = Style.skin.motion
+    fun left(t: TimerBase, at: Long) = if (t.full > 0) ((t.secs - (at - t.at) / 1000f) / t.full).coerceIn(0f, 1f) else 1f
+    val shown = remember(timer.kind) { mutableFloatStateOf(left(timer, SystemClock.elapsedRealtime())) }
+    LaunchedEffect(timer, smooth) {
+        while (true) {
+            val to = left(timer, SystemClock.elapsedRealtime())
+            val off = to - shown.floatValue
+            // A corrected or new time is caught up with in a few steps instead of a jump.
+            shown.floatValue = if (!smooth || abs(off) < 0.01f) to else shown.floatValue + off * 0.2f
+            if (timer.full <= 0 || (to <= 0f && shown.floatValue <= 0f)) break
+            // Comes with the next frame, so nothing runs while Monke is not on screen.
+            withFrameNanos {}
+            delay(if (!smooth) 1000L else if (abs(off) < 0.01f) 50L else 16L)
+        }
+    }
+    // Two layers: the running part only slides, so nothing of the card is drawn again for it.
+    Box(modifier.fillMaxWidth().height(3.dp).clipToBounds().background(color.copy(alpha = 0.27f))) {
+        Box(Modifier.fillMaxSize().graphicsLayer { translationX = size.width * (shown.floatValue - 1f) }.background(color))
+    }
 }
 
 /** The client's picture fills the card; words are on its top, every button on its lower part. */
@@ -440,20 +479,21 @@ private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () 
     val has by remember(c.pkg) { derivedStateOf { Screens.pictures.containsKey(c.pkg) } }
     val pictured = shown && has
     val side = skin.buttons != CardButtons.Bottom
-    val buttonsW = 100.dp
+    val row = oneRow(skin)
+    val buttonsW = if (skin.words == CardWords.Icons) 44.dp else 100.dp
     Box(
         // Its own layer: a new picture or a turning spinner draws this card again, not the page.
         modifier.fillMaxWidth().graphicsLayer()
             .press(skin.ground.card, round, enabled = c.open && !c.outside, label = "Open client ${c.letter} large", onClick = open)
             .clip(RoundedCornerShape(round)).glow(look.tone.color.copy(alpha = if (back) 0.5f else 1f), round)
-            .then(if (pictured) Modifier.still(c.pkg, fill = true).fades(skin.ground.fade, skin.buttons) else Modifier),
+            .then(if (pictured) Modifier.still(c.pkg, fill = true).fades(skin.ground.fade, skin.buttons, skin.shade / 100f, if (row) ROW else 0.dp, buttonsW) else Modifier),
     ) {
         val aside = when (skin.buttons) {
             CardButtons.Bottom -> Modifier
             CardButtons.Left -> Modifier.padding(start = buttonsW + 8.dp)
             CardButtons.Right -> Modifier.padding(end = buttonsW + 8.dp)
         }
-        if (model.showPictures) Box(Modifier.fillMaxSize().then(aside).padding(top = 48.dp, bottom = if (side) 30.dp else 92.dp), contentAlignment = Alignment.Center) {
+        if (model.showPictures) Box(Modifier.fillMaxSize().then(aside).padding(top = 48.dp, bottom = if (side) 30.dp else if (row) 92.dp - ROW else 92.dp), contentAlignment = Alignment.Center) {
             Instead(model, c, doing, nothing = !pictured, 50.dp)
         }
         Row(Modifier.then(aside).padding(start = 10.dp, end = 10.dp, top = 10.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
@@ -481,11 +521,11 @@ private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () 
                 }
                 if (skin.appNames) FitText(appName(c.pkg), Fg, MICRO, fontWeight = FontWeight.SemiBold, lineHeight = 14.sp, shadow = SHADOW)
             }
-            if (!side) Actions(model, c, MICRO, height = 28.dp, gap = 5.dp, columns = 3, face = skin.ground.glass)
+            if (!side) Actions(model, c, MICRO, height = 28.dp, gap = 5.dp, columns = if (row) 6 else 3, face = GlassFace, words = skin.words)
         }
         if (side) Box(
             Modifier.align(if (skin.buttons == CardButtons.Left) Alignment.CenterStart else Alignment.CenterEnd).padding(horizontal = 10.dp).width(buttonsW - 2.dp),
-        ) { Actions(model, c, MICRO, height = if (model.showPictures) 26.dp else 20.dp, gap = if (model.showPictures) 4.dp else 2.dp, face = skin.ground.glass) }
+        ) { Actions(model, c, MICRO, height = if (model.showPictures) 26.dp else 20.dp, gap = if (model.showPictures) 4.dp else 2.dp, face = GlassFace, words = skin.words) }
         CountdownBar(model, look, Modifier.align(Alignment.BottomStart))
     }
 }
@@ -528,7 +568,10 @@ private fun Timed(model: AppModel, text: String, timer: TimerBase?, color: Color
 /** Time in game and what the game runs at. */
 @Composable
 internal fun TimeLine(model: AppModel, pkg: String, fontSize: TextUnit, color: Color = Fg3, shadow: Shadow? = null) {
-    val (time, fps) = model.watch(pkg) { accounts.find { it.pkg == pkg }?.let { shortTime(it.uptime) to if (it.open) it.fps else 0 } ?: ("" to 0) }
+    val skin = Style.skin
+    val (time, fps) = model.watch(pkg, skin) {
+        accounts.find { it.pkg == pkg }?.let { (if (skin.time) shortTime(it.uptime) else "") to if (it.open && skin.fps) it.fps else 0 } ?: ("" to 0)
+    }
     if (time.isEmpty() && fps <= 0) return
     val height = if (fontSize == MICRO) 14.sp else 15.sp
     Row {

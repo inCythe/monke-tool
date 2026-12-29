@@ -146,6 +146,29 @@ private fun onPhone(name: String) =
 /** Where a card has its buttons. */
 internal enum class CardButtons(val key: String, val label: String) { Bottom("bottom", "Bottom"), Left("left", "Left"), Right("right", "Right") }
 
+/** What the buttons of a card show. */
+internal enum class CardWords(val key: String, val label: String) { Both("both", "Icon and word"), Words("words", "Word"), Icons("icons", "Icon") }
+
+/** How buttons are drawn. */
+internal enum class ButtonLook(val key: String, val label: String) {
+    Glossy("glossy", "Glossy"), Flat("flat", "Flat"), Outline("outline", "Outline");
+
+    fun of(f: Face): Face = when (this) {
+        Glossy -> f
+        Flat -> f.copy(from = lerp(f.from, f.to, 0.5f), to = lerp(f.from, f.to, 0.5f), light = 0f)
+        Outline -> f.copy(from = f.to.copy(alpha = f.to.alpha * 0.45f), to = f.to.copy(alpha = f.to.alpha * 0.45f), light = 0.5f)
+    }
+}
+
+/** The colours that say how a client is. All are readable as words on every ground. */
+internal enum class StateColors(val key: String, val label: String, val ok: Color, val move: Color, val warn: Color, val bad: Color) {
+    Normal("normal", "Normal", Color(0xFF45D483), Color(0xFF7CC4FF), Color(0xFFFFB35C), Color(0xFFFF8D95)),
+    Vivid("vivid", "Vivid", Color(0xFF1FE87A), Color(0xFF4DB5FF), Color(0xFFFFA51F), Color(0xFFFF6B78)),
+    Soft("soft", "Soft", Color(0xFF9AD6B0), Color(0xFFADCBE8), Color(0xFFE6C79A), Color(0xFFEBABB0)),
+    /** No red against green. */
+    Safe("safe", "Colour-blind", Color(0xFF5CB8FF), Color(0xFFD2B4FF), Color(0xFFF7DC4A), Color(0xFFFF9447)),
+}
+
 /** Everything the person can choose about the look. The defaults are Monke's own look. */
 internal data class Skin(
     val accent: AccentColor = AccentColor.Mango,
@@ -169,17 +192,48 @@ internal data class Skin(
     val troubleFirst: Boolean = false,
     val buttons: CardButtons = CardButtons.Bottom,
     val appNames: Boolean = true,
+    /** "Account A" instead of the account's name, wherever Monke shows one. */
+    val hideNames: Boolean = false,
     val meters: Boolean = true,
     val tiles: Boolean = true,
+    val states: StateColors = StateColors.Normal,
+    /** The light of a client's state along its card, in percent. */
+    val glow: Int = 100,
+    /** How dark a card's picture gets behind words and buttons, in percent. */
+    val shade: Int = 100,
+    /** Height of the cards, in percent of what fits best. */
+    val tall: Int = 100,
+    val words: CardWords = CardWords.Both,
+    val look: ButtonLook = ButtonLook.Glossy,
+    val time: Boolean = true,
+    val fps: Boolean = true,
+    /** "Executor loaded" on cards; that it is missing always shows. */
+    val executor: Boolean = true,
+    /** The large logo in the top bar. */
+    val bigLogo: Boolean = true,
 ) {
     /** The part of the settings that has a key of its own in the engine is not in here. */
     fun toJson(): JSONObject = JSONObject()
         .put("ground", ground.key).put("round", round).put("panel", panel).put("dim", dim).put("picture", picture)
         .put("letters", letters.key).put("text", text).put("size", size).put("motion", motion).put("columns", columns)
         .put("trouble_first", troubleFirst).put("buttons", buttons.key)
-        .put("app_names", appNames).put("meters", meters).put("tiles", tiles)
+        .put("app_names", appNames).put("hide_names", hideNames).put("meters", meters).put("tiles", tiles)
+        .put("states", states.key).put("glow", glow).put("shade", shade).put("tall", tall).put("words", words.key)
+        .put("button_look", look.key).put("time", time).put("fps", fps).put("executor", executor).put("big_logo", bigLogo)
+
+    /** The whole look as text, to keep it or give it to someone. Without the own picture, which stays on this phone. */
+    fun toText(): String = JSONObject()
+        .put("accent", accent.key).put("background", (if (backdrop == Backdrop.Picture) Backdrop.Logo else backdrop).key)
+        .put("look", toJson().apply { remove("picture"); remove("hide_names") }).toString()
 
     companion object {
+        /** A look from [toText], or null if the text is none. The own picture and hidden names stay as they are [now]. */
+        fun ofText(text: String, now: Skin): Skin? = runCatching {
+            val o = JSONObject(text.trim())
+            if (!o.has("look")) return null
+            of(o).copy(picture = now.picture, hideNames = now.hideNames).let { if (it.backdrop == Backdrop.Picture) it.copy(backdrop = Backdrop.Logo) else it }
+        }.getOrNull()
+
         /** Whatever is missing or out of range in the settings gets its usual value. */
         fun of(cfg: JSONObject): Skin {
             val o = cfg.optJSONObject("look") ?: JSONObject()
@@ -201,8 +255,19 @@ internal data class Skin(
                 troubleFirst = o.optBoolean("trouble_first", d.troubleFirst),
                 buttons = CardButtons.entries.find { it.key == o.optString("buttons") } ?: if (o.optBoolean("buttons_left")) CardButtons.Left else d.buttons,
                 appNames = o.optBoolean("app_names", d.appNames),
+                hideNames = o.optBoolean("hide_names", d.hideNames),
                 meters = o.optBoolean("meters", d.meters),
                 tiles = o.optBoolean("tiles", d.tiles),
+                states = StateColors.entries.find { it.key == o.optString("states") } ?: d.states,
+                glow = n("glow", d.glow, 0..100),
+                shade = n("shade", d.shade, 30..100),
+                tall = n("tall", d.tall, 60..160),
+                words = CardWords.entries.find { it.key == o.optString("words") } ?: d.words,
+                look = ButtonLook.entries.find { it.key == o.optString("button_look") } ?: d.look,
+                time = o.optBoolean("time", d.time),
+                fps = o.optBoolean("fps", d.fps),
+                executor = o.optBoolean("executor", d.executor),
+                bigLogo = o.optBoolean("big_logo", d.bigLogo),
             )
         }
     }
@@ -233,18 +298,20 @@ internal val PanelFace: Face get() = Style.skin.run { Face(ground.panelTop.copy(
 internal val Raised: Color get() = Style.skin.ground.raised
 internal val Track: Color get() = Style.skin.ground.track
 /** An ordinary button. */
-internal val ButtonFace: Face get() = Style.skin.ground.button
+internal val ButtonFace: Face get() = Style.skin.run { look.of(ground.button) }
+/** A button on a picture. */
+internal val GlassFace: Face get() = Style.skin.run { look.of(ground.glass) }
 /** The one main button. */
-internal val MainFace: Face get() = Style.skin.accent.face
+internal val MainFace: Face get() = Style.skin.accent.face.let { if (Style.skin.look == ButtonLook.Glossy) it else ButtonLook.Flat.of(it) }
 internal val Fg = Color(0xFFFFFFFF)
 internal val Fg2: Color get() = Style.skin.ground.second
 internal val Fg3: Color get() = Style.skin.ground.third
 /** Hairline between two rows of one panel. */
 internal val Hair = Color(0x12FFFFFF)
-internal val Ok = Color(0xFF45D483)
-internal val Info = Color(0xFF7CC4FF)
-internal val Warn = Color(0xFFFFB35C)
-internal val Err = Color(0xFFFF8D95)
+internal val Ok: Color get() = Style.skin.states.ok
+internal val Info: Color get() = Style.skin.states.move
+internal val Warn: Color get() = Style.skin.states.warn
+internal val Err: Color get() = Style.skin.states.bad
 internal val ErrBack: Color get() = lerp(Color(0xFFC03048), Chrome, 0.7f)
 
 internal val Accent: Color get() = Style.skin.accent.main
@@ -317,11 +384,16 @@ internal fun MonkeTheme(content: @Composable () -> Unit) {
 }
 
 /** What an account's state means to the person watching it. */
-internal enum class Tone(val color: Color, val word: Color = color) {
-    Ok(com.monke.tool.Ok),
-    Move(Info),
-    Bad(Err),
-    Idle(Color(0xFF9A96A8), Color(0xFFC9C3D3)),
+internal enum class Tone {
+    Ok, Move, Bad, Idle;
+
+    val color: Color get() = when (this) {
+        Ok -> com.monke.tool.Ok
+        Move -> Info
+        Bad -> Err
+        Idle -> Color(0xFF9A96A8)
+    }
+    val word: Color get() = if (this == Idle) Color(0xFFC9C3D3) else color
 }
 
 /**

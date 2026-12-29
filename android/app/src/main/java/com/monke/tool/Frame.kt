@@ -75,6 +75,7 @@ internal fun TopBar(model: AppModel, tab: Tab, onSelect: (Tab) -> Unit) {
         return
     }
     val meters = LocalWidthClass.current == WidthClass.Expanded && Style.skin.meters
+    val big = Style.skin.bigLogo
     Layout({
         Spacer(Modifier.panel(RADIUS_BAR))
         Row(Modifier.horizontalScroll(rememberScrollState())) { Tab.entries.forEach { PageTab(it, it == tab) { onSelect(it) } } }
@@ -98,7 +99,7 @@ internal fun TopBar(model: AppModel, tab: Tab, onSelect: (Tab) -> Unit) {
         val startX = w - x - 6.dp.roundToPx() - start.width
         // Larger words need the middle for the tabs; then a small logo goes first.
         val wish = parts[1].maxIntrinsicWidth(high)
-        val middle = x + 8.dp.roundToPx() + wish <= (w - notch.width) / 2 && startX - gap >= (w + notch.width) / 2
+        val middle = big && x + 8.dp.roundToPx() + wish <= (w - notch.width) / 2 && startX - gap >= (w + notch.width) / 2
         val tabsX = if (middle) x + 8.dp.roundToPx() else x + 18.dp.roundToPx() + small.width + 6.dp.roundToPx()
         val tabs = parts[1].measure(Constraints.fixedHeight(high).copy(maxWidth = (startX - gap - tabsX).coerceAtLeast(0)))
         val loadX = startX - gap - (load?.width ?: 0)

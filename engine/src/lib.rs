@@ -32,6 +32,7 @@ pub mod state;
 pub mod theme;
 pub mod ui;
 pub mod update;
+pub mod vault;
 
 use eframe::egui;
 use model::{Config, Level, Status};
@@ -398,6 +399,7 @@ impl App {
                 server: String::new(),
                 // keep the phone the account was found on
                 pad_code: d.pad_code,
+                skip: false,
             })
             .collect();
 

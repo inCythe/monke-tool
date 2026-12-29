@@ -27,6 +27,10 @@ internal data class Acc(
     val outside: Boolean = false,
     /** See [Client.fps]. */
     val fps: Int = 0,
+    /** Monitoring looks after it right now. */
+    val watched: Boolean = false,
+    /** Stopped by its own button, so monitoring leaves it out. */
+    val skipped: Boolean = false,
 )
 
 internal data class LogLine(val at: String, val level: String, val msg: String)
@@ -52,7 +56,8 @@ internal fun readAccounts(): List<Acc> =
         .split(RS).filter { it.isNotBlank() }.mapNotNull { rec ->
             val f = rec.split(US)
             if (f.size >= 4) {
-                Acc(f[0], f[1], f[2], f[3], f.getOrNull(4)?.trim().orEmpty(), f.getOrNull(5)?.trim().orEmpty(), open = f.getOrNull(6)?.trim() == "1", outside = f.getOrNull(7)?.trim() == "1", fps = f.getOrNull(8)?.trim()?.toIntOrNull() ?: 0)
+                Acc(f[0], f[1], f[2], f[3], f.getOrNull(4)?.trim().orEmpty(), f.getOrNull(5)?.trim().orEmpty(), open = f.getOrNull(6)?.trim() == "1", outside = f.getOrNull(7)?.trim() == "1", fps = f.getOrNull(8)?.trim()?.toIntOrNull() ?: 0,
+                    watched = f.getOrNull(9)?.trim() == "1", skipped = f.getOrNull(10)?.trim() == "1")
             } else {
                 null
             }

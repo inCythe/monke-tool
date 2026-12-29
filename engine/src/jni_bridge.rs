@@ -82,6 +82,7 @@ fn apply_sync(
                 }
                 None => {
                     cfg.accounts.push(crate::model::Account {
+                        skip: false,
                         username: d.username.clone(),
                         user_id: d.user_id.clone(),
                         package: d.package.clone(),
@@ -199,7 +200,8 @@ pub(crate) fn sync_accounts(shared: &SharedRef) {
             }
         }
     } else {
-        snap
+        // Not `snap`: it is from before the shell work, and Start or Stop may have been tapped since.
+        Config::load()
     };
 
     let mut guard = crate::state::lock(shared);
@@ -326,7 +328,14 @@ pub extern "system" fn Java_com_monke_tool_Native_startEngine<'l>(
     // Sorted here and not while monitoring runs: the engine finds its rows by
     // position. The pause keeps out a scan that still has the old order.
     let pause = crate::engine::LogoutPause::begin();
-    let cfg = Config::update(Config::sort_accounts).map_or_else(|_| Config::load(), |(c, ())| c);
+    let sorted = Config::update(|c| {
+        // Every account was stopped one by one: a start means all of them again.
+        if c.watches_nobody() {
+            c.watch_all();
+        }
+        c.sort_accounts();
+    });
+    let cfg = sorted.map_or_else(|_| Config::load(), |(c, ())| c);
     if cfg.accounts.is_empty() {
         crate::journal::note("not started, no accounts configured");
         return jstring_out(&mut env, "no accounts configured");
@@ -753,6 +762,9 @@ pub extern "system" fn Java_com_monke_tool_Native_accounts<'l>(
         if let Some(fps) = a.fps.filter(|_| online_like) {
             out.push_str(&fps.to_string());
         }
+        // Whether monitoring looks after it now, and whether it was told not to.
+        let watched = s.running && !a.account.skip && a.status != crate::model::Status::Idle;
+        out.push_str(&format!("\u{1f}{}\u{1f}{}", u8::from(watched), u8::from(a.account.skip)));
     }
     drop(s);
     jstring_out(&mut env, &out)
@@ -937,6 +949,7 @@ pub extern "system" fn Java_com_monke_tool_Native_addAccount<'l>(
             cfg.pad_code.trim().to_string()
         };
         cfg.accounts.push(crate::model::Account {
+            skip: false,
             username: user.trim().to_string(),
             user_id: uid.trim().to_string(),
             package: pkg.trim().to_string(),
@@ -1034,7 +1047,8 @@ fn find_account(shared: &SharedRef, name: &str) -> Option<crate::model::Account>
 fn set_row(shared: &SharedRef, name: &str, status: crate::model::Status, detail: &str) {
     let mut s = crate::state::lock(shared);
     if let Some(rt) = s.accounts.iter_mut().find(|r| r.account.username.eq_ignore_ascii_case(name)) {
-        rt.status = status;
+        // A stopped account is not looked after, so nothing may wait for monitoring.
+        rt.status = if rt.account.skip && status == crate::model::Status::Offline { crate::model::Status::Idle } else { status };
         rt.detail = detail.into();
         rt.restarting = false;
         rt.disconnect_since = None;
@@ -1044,6 +1058,107 @@ fn set_row(shared: &SharedRef, name: &str, status: crate::model::Status, detail:
         rt.exec = None;
         rt.timer.clear();
     }
+}
+
+/// Saved, and known to monitoring if it runs.
+fn set_watched(shared: &SharedRef, name: &str, on: bool) -> Result<Config, String> {
+    let (cfg, ()) = Config::update(|c| c.watch(name, on))?;
+    let mut s = crate::state::lock(shared);
+    s.config = cfg.clone();
+    for rt in s.accounts.iter_mut().filter(|rt| rt.account.username.eq_ignore_ascii_case(name)) {
+        rt.account.skip = !on;
+    }
+    Ok(cfg)
+}
+
+/// Start or stop monitoring for one account. "" or an error; `!start` and
+/// `!stop` ask the app to start or stop monitoring itself: nobody else is
+/// monitored then.
+fn watch_account(name: &str, on: bool) -> String {
+    if STARTING.load(Ordering::SeqCst) {
+        return "monitoring is just starting, try again in a moment".into();
+    }
+    let shared = shared_ref();
+    let Some(account) = find_account(&shared, name) else {
+        return "unknown account".into();
+    };
+    if on {
+        if Config::load().effective_server(&account).is_empty() {
+            return "set a place ID in Settings first".into();
+        }
+        if !engine_running() {
+            return match Config::update(|c| c.watch_only(name)) {
+                Ok((cfg, ())) => {
+                    crate::state::lock(&shared).config = cfg;
+                    "!start".into()
+                }
+                Err(e) => e,
+            };
+        }
+        return rejoin_account(name);
+    }
+    if !engine_running() {
+        return String::new();
+    }
+    if let Err(e) = set_watched(&shared, name, false) {
+        return e;
+    }
+    let err = stop_account(name);
+    if !err.is_empty() {
+        // Its client is still open, so monitoring goes on.
+        let _ = set_watched(&shared, name, true);
+        set_row(&shared, name, crate::model::Status::Offline, "could not be closed");
+        return err;
+    }
+    crate::state::log(&shared, crate::model::Level::Info, format!("{name} is no longer monitored"));
+    // Read again: another account may have been started while this one closed.
+    if Config::load().watches_nobody() { "!stop".into() } else { String::new() }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_watchAccount<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    user: jni::objects::JString<'l>,
+    on: jboolean,
+) -> jstring {
+    init_logging();
+    let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
+    let out = watch_account(&name, on != 0);
+    jstring_out(&mut env, &out)
+}
+
+/// The key for saved cookies and the webhook URL, 32 bytes.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_unlock<'l>(env: JNIEnv<'l>, _class: JClass<'l>, key: jni::objects::JByteArray<'l>) -> jboolean {
+    init_logging();
+    let key: Option<crate::vault::Key> = env.convert_byte_array(&key).ok().and_then(|k| k.try_into().ok());
+    let Some(key) = key else {
+        return 0;
+    };
+    crate::vault::set_key(Some(key));
+    crate::engine::seal_saved(&shared_ref());
+    1
+}
+
+/// Forgets the key and everything that was encrypted with it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_dropSealed<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
+    init_logging();
+    crate::vault::set_key(None);
+    let out = crate::engine::drop_sealed().err().unwrap_or_default();
+    if out.is_empty() {
+        crate::state::lock(&shared_ref()).config = Config::load();
+    }
+    jstring_out(&mut env, &out)
+}
+
+/// The next start takes every account again. Nothing while monitoring runs.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_watchAll<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
+    init_logging();
+    let out = if engine_running() { String::new() } else { Config::update(Config::watch_all).err().unwrap_or_default() };
+    jstring_out(&mut env, &out)
 }
 
 fn open_account(name: &str) -> String {
@@ -1086,6 +1201,9 @@ fn open_account(name: &str) -> String {
 fn launch_account(name: &str) -> String {
     crate::state::set_opened(name, false);
     let shared = shared_ref();
+    if engine_running() {
+        let _ = set_watched(&shared, name, true);
+    }
     let cfg = Config::load();
     let account = find_account(&shared, &name);
     let Some(account) = account else {
@@ -1173,32 +1291,40 @@ pub extern "system" fn Java_com_monke_tool_Native_rejoinAccount<'l>(
 ) -> jstring {
     init_logging();
     let name: String = env.get_string(&user).map(|v| v.into()).unwrap_or_default();
-    crate::state::set_opened(&name, false);
+    let out = rejoin_account(&name);
+    jstring_out(&mut env, &out)
+}
+
+fn rejoin_account(name: &str) -> String {
+    crate::state::set_opened(name, false);
     let shared = shared_ref();
+    // Whoever is joined while monitoring runs is monitored.
+    if engine_running() {
+        if let Err(e) = set_watched(&shared, name, true) {
+            return e;
+        }
+    }
     let cfg = Config::load();
     // Engine running: use the real rejoin flow (bookkeeping, webhook, wait).
     let idx = {
         let s = crate::state::lock(&shared);
         s.accounts
             .iter()
-            .position(|a| a.account.username.eq_ignore_ascii_case(&name))
+            .position(|a| a.account.username.eq_ignore_ascii_case(name))
     };
     if let Some(idx) = idx {
         crate::engine::rejoin_now(cfg, shared.clone(), idx);
-        return jstring_out(&mut env, "");
+        return String::new();
     }
     // No engine: plain stop + launch.
-    let account = find_account(&shared, &name);
+    let account = find_account(&shared, name);
     let Some(account) = account else {
-        return jstring_out(&mut env, "unknown account");
+        return "unknown account".into();
     };
     let pkg = account.package_or_default().to_string();
     let cmd = crate::device::launch_sequence(&pkg, &cfg.effective_server(&account));
     crate::state::log(&shared, crate::model::Level::Action, format!("manual rejoin {name}"));
-    match crate::device::run_client_action(&cmd) {
-        Ok(_) => jstring_out(&mut env, ""),
-        Err(e) => jstring_out(&mut env, &e),
-    }
+    crate::device::run_client_action(&cmd).err().unwrap_or_default()
 }
 
 /// Force-stop the client now. While the engine runs the account stays
@@ -1234,7 +1360,7 @@ pub extern "system" fn Java_com_monke_tool_Native_killAccount<'l>(
             .iter_mut()
             .find(|r| !taken && r.account.username.eq_ignore_ascii_case(&name))
         {
-            r.status = crate::model::Status::Offline;
+            r.status = if r.account.skip { crate::model::Status::Idle } else { crate::model::Status::Offline };
             r.detail = "killed manually".into();
             r.restarting = false;
             r.disconnect_since = None;

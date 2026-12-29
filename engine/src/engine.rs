@@ -108,16 +108,21 @@ pub fn wait_launches_done(limit: Duration) -> bool {
 }
 
 fn still_configured(shared: &SharedRef, account: &Account) -> Option<usize> {
-    lock(shared).accounts.iter().position(|rt| {
+    row_of(&lock(shared).accounts, account)
+}
+
+/// Rows move up when an account before them goes, so a position is only good under one lock.
+fn row_of(rows: &[crate::model::AccountRuntime], account: &Account) -> Option<usize> {
+    rows.iter().position(|rt| {
         rt.account.username.eq_ignore_ascii_case(&account.username)
             && rt.account.package_or_default() == account.package_or_default()
     })
 }
 
-/// The account's row, unless it was removed or closed by hand meanwhile.
+/// The account's row, unless it was removed, closed by hand or stopped meanwhile.
 fn wanted_row(shared: &SharedRef, account: &Account) -> Option<usize> {
     let row = still_configured(shared, account)?;
-    lock(shared).accounts.get(row).filter(|rt| rt.status != Status::Idle).map(|_| row)
+    lock(shared).accounts.get(row).filter(|rt| rt.status != Status::Idle && !rt.account.skip).map(|_| row)
 }
 
 /// Clients the resume pass adopted, `(pad, package, probed state)`, waiting to
@@ -722,6 +727,7 @@ fn start_ready(archive: &AccountArchive, with_cookies: bool, waited: Duration) -
 fn load_archive() -> AccountArchive {
     std::fs::read_to_string(crate::model::Config::archive_path())
         .ok()
+        .and_then(|text| crate::vault::open("accounts", &text))
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
@@ -743,15 +749,100 @@ fn recent_cookie(archive: &AccountArchive, user: &str, now: i64) -> Option<Strin
         .map(|e| e.cookie.clone())
 }
 
-fn save_archive(archive: &AccountArchive) {
+/// `round`: the key that was there when `archive` was loaded.
+fn save_archive(archive: &AccountArchive, round: u32) {
     let path = crate::model::Config::archive_path();
     let Ok(text) = serde_json::to_string_pretty(archive) else {
+        return;
+    };
+    // One that can't be read now is not replaced: its key may still come.
+    if std::fs::read_to_string(&path).is_ok_and(|old| crate::vault::open("accounts", &old).is_none()) {
+        return;
+    }
+    // A key that came since then can open the file, but `archive` lacks what is in it.
+    if round != crate::vault::round() {
+        return;
+    }
+    let Ok(text) = crate::vault::seal("accounts", &text) else {
         return;
     };
     let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, text).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
+}
+
+/// After a new key: what was saved readable is saved encrypted, and a running
+/// monitor gets the webhook URL it could not read before.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn seal_saved(shared: &SharedRef) {
+    let raw = std::fs::read_to_string(Config::config_path()).unwrap_or_default();
+    if !raw.is_empty() {
+        let mut cfg = Config::load();
+        if !cfg.webhook_url.is_empty() && raw.contains(&cfg.webhook_url) {
+            if let Ok((new, ())) = Config::update(|_| ()) {
+                cfg = new;
+            }
+        }
+        let mut s = lock(shared);
+        if s.config.webhook_url.is_empty() {
+            s.config.webhook_url = cfg.webhook_url;
+            s.config.sealed_webhook = cfg.sealed_webhook;
+        }
+    }
+    clean_backup();
+    // Monitoring writes its own copy, encrypted from now on, at least once a minute.
+    let plain = std::fs::read_to_string(Config::archive_path()).is_ok_and(|t| !crate::vault::is_sealed(&t));
+    if plain && !lock(shared).running {
+        let round = crate::vault::round();
+        save_archive(&load_archive(), round);
+    }
+}
+
+/// Copies of a broken config made by older versions still hold the webhook URL.
+fn clean_backup() {
+    let path = Config::config_path().with_file_name("monke-config.invalid.json");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let clean = crate::model::without_webhook(&text);
+        if clean.len() < text.trim_end().len() {
+            let _ = std::fs::write(&path, clean);
+        }
+    }
+}
+
+/// The first version that can read encrypted data.
+pub const SEALS_SINCE: u32 = 88;
+
+/// Before an older Monke is installed (`plain`): it would take encrypted logins
+/// for none and overwrite them, so they are saved readable. And back, if it failed.
+pub fn save_for_older(plain: bool) -> Result<(), String> {
+    crate::vault::set_plain(plain);
+    Config::update(|_| ())?;
+    let path = Config::archive_path();
+    if path.exists() {
+        let round = crate::vault::round();
+        save_archive(&load_archive(), round);
+        let sealed = std::fs::read_to_string(&path).is_ok_and(|t| crate::vault::is_sealed(&t));
+        if plain && sealed {
+            return Err("the saved logins can't be opened, so an older version would lose them. Unlock Monke first".into());
+        }
+    }
+    Ok(())
+}
+
+/// Throws away what the lost key had encrypted.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn drop_sealed() -> Result<(), String> {
+    clean_backup();
+    let path = Config::archive_path();
+    if std::fs::read_to_string(&path).is_ok_and(|t| crate::vault::is_sealed(&t)) {
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    }
+    Config::update(|c| {
+        c.sealed_webhook.clear();
+        c.webhook_url.clear();
+    })
+    .map(|_| ())
 }
 
 fn account_status_label(rt: &crate::model::AccountRuntime) -> String {
@@ -814,6 +905,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
     let (hook_tx, hook_rx) = std::sync::mpsc::channel::<Option<String>>();
     let mut webhook_msg: Option<String> = None;
     let mut next_status = Instant::now() + Duration::from_secs(3);
+    let mut key_round = crate::vault::round();
     let mut archive = load_archive();
     let mut cookie_cache: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
@@ -1321,7 +1413,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                         launch_extra,
                     ) = {
                         let mut g = lock(&shared);
-                        let Some(rt) = g.accounts.get_mut(idx) else { continue };
+                        let Some(row) = row_of(&g.accounts, &account) else { continue };
+                        let rt = &mut g.accounts[row];
                         if in_game_probe {
                             rt.in_game_at = Some(read_from);
                         }
@@ -1480,7 +1573,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     {
                         let mut g = lock(&shared);
                         // Opened or closed by hand since this round read it: that stands.
-                        if let Some(rt) = g.accounts.get_mut(idx).filter(|rt| inp.idle || rt.status != Status::Idle) {
+                        let row = row_of(&g.accounts, &account);
+                        if let Some(rt) = row.and_then(|r| g.accounts.get_mut(r)).filter(|rt| inp.idle || rt.status != Status::Idle) {
                             if rt.status != view.status {
                                 rt.online_since = if view.status == Status::Online {
                                     Some(now)
@@ -1565,9 +1659,10 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     if view.trigger_rejoin || exec_timed_out {
                         let can = {
                             let mut g = lock(&shared);
-                            match g.accounts.get_mut(idx) {
+                            match row_of(&g.accounts, &account).and_then(|r| g.accounts.get_mut(r)) {
                                 Some(rt) => {
                                     let ok = !rt.restarting
+                                        && !rt.account.skip
                                         && !rt.banned
                                         && rt.status != Status::Idle
                                         && rt.status != Status::Launching;
@@ -1616,8 +1711,8 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                                 if view.trigger_rejoin && !exec_timed_out {
                                     let attempt = {
                                         let mut g = lock(&shared);
-                                        g.accounts
-                                            .get_mut(idx)
+                                        row_of(&g.accounts, &account)
+                                            .and_then(|r| g.accounts.get_mut(r))
                                             .map(|rt| {
                                                 rt.failures = rt.failures.saturating_add(1);
                                                 rt.failures
@@ -1664,7 +1759,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                                 // Cooldown: drop ownership so the UI never sits
                                 // on Restarting while nothing is spawning.
                                 let mut g = lock(&shared);
-                                if let Some(rt) = g.accounts.get_mut(idx) {
+                                if let Some(rt) = row_of(&g.accounts, &account).and_then(|r| g.accounts.get_mut(r)) {
                                     rt.restarting = false;
                                     rt.status = Status::Offline;
                                     rt.detail = "offline".into();
@@ -1682,6 +1777,12 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
         {
             let mut s = lock(&shared);
             state::record_sample(&mut s);
+        }
+
+        // The key came after monitoring had begun: now the saved archive can be read.
+        if key_round != crate::vault::round() {
+            key_round = crate::vault::round();
+            archive = load_archive();
         }
 
         // Cookie cache (full .ROBLOSECURITY per package) + persistent account
@@ -1785,7 +1886,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
             if dirty || last_archive_write.elapsed() >= Duration::from_secs(60) {
                 last_archive_write = Instant::now();
                 archive.updated = now_s;
-                save_archive(&archive);
+                save_archive(&archive, key_round);
             }
         }
         start_file &= cfg.webhook_accounts_file;
@@ -2350,7 +2451,7 @@ fn add_current(archive: &mut AccountArchive, cfg: &Config, cookies: &std::collec
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn tell_started(cfg: &Config, shared: &SharedRef) {
     if cfg.webhook_started {
-        let n = cfg.accounts.len();
+        let n = cfg.accounts.iter().filter(|a| !a.skip).count();
         let text = format!("{n} {} will be opened one after the other.", if n == 1 { "account" } else { "accounts" });
         send_notice(cfg, shared, "Monitoring started", &text, apis::Tone::Good);
     }
@@ -2364,11 +2465,12 @@ pub fn tell_stopped(cfg: &Config, shared: &SharedRef) {
     }
     let text = {
         let s = lock(shared);
+        let watched = s.accounts.iter().filter(|rt| !rt.account.skip).count();
         let playing = s.accounts.iter().filter(|rt| tone_for(&rt.detail, rt.status) == apis::Tone::Good).count();
         format!(
             "It ran for {}. {playing} of {} accounts were in game. All clients are being closed.",
             apis::duration_text(s.started.elapsed().as_secs() as i64),
-            s.accounts.len()
+            watched
         )
     };
     send_notice(cfg, shared, "Monitoring stopped", &text, apis::Tone::Muted);
@@ -2467,6 +2569,10 @@ fn launch_all(cfg: &Config, shared: &SharedRef, stop: &Arc<AtomicBool>, resume: 
             set_status(shared, idx, Status::Idle, "no place id configured");
             continue;
         }
+        if acc.skip {
+            set_status(shared, idx, Status::Idle, "not monitored");
+            continue;
+        }
         if !everyone && wanted_row(shared, &acc).is_none() {
             continue;
         }
@@ -2511,6 +2617,9 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
         // Validate first so a bad account does not consume a launch slot.
         let mut queue: Vec<(usize, Account, String)> = Vec::new();
         for (idx, acc) in &list {
+            if wanted_row(shared, acc).is_none() {
+                continue;
+            }
             let is_banned = {
                 let g = lock(shared);
                 g.accounts.get(*idx).map(|rt| rt.banned).unwrap_or(false)
@@ -3102,6 +3211,36 @@ mod tests {
             crate::state::sync_accounts(&mut s, &accounts);
         }
         shared
+    }
+
+    #[test]
+    fn an_account_that_is_not_monitored_is_not_launched() {
+        let shared = rows(3);
+        super::lock(&shared).accounts[1].account.skip = true;
+        let cfg = crate::model::Config { default_server: "8349889591".into(), ..Default::default() };
+        // Stopped at once: only what is marked for launching matters here.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        for everyone in [true, false] {
+            super::launch_all(&cfg, &shared, &stop, false, everyone);
+            let s = super::lock(&shared);
+            let states: Vec<_> = s.accounts.iter().map(|rt| rt.status).collect();
+            assert_eq!(states, [super::Status::Launching, super::Status::Idle, super::Status::Launching]);
+            assert_eq!(s.accounts[1].detail, "not monitored");
+        }
+    }
+
+    #[test]
+    fn a_stopped_or_removed_account_has_no_row_for_monitoring() {
+        let shared = rows(3);
+        let accounts: Vec<_> = super::lock(&shared).accounts.iter().map(|rt| rt.account.clone()).collect();
+        for rt in &mut super::lock(&shared).accounts {
+            rt.status = super::Status::Offline;
+        }
+        super::lock(&shared).accounts[1].account.skip = true;
+        assert_eq!(super::wanted_row(&shared, &accounts[1]), None);
+        super::lock(&shared).accounts.remove(0);
+        assert_eq!(super::wanted_row(&shared, &accounts[0]), None);
+        assert_eq!(super::wanted_row(&shared, &accounts[2]), Some(1), "found again where it moved to");
     }
 
     #[test]

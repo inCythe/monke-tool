@@ -1,6 +1,6 @@
 [package]
 name = "monke-app"
-version = "0.14.2"
+version = "0.15.0"
 edition = "2024"
 
 # `cdylib` is required for Android (cargo-apk loads it as a native lib);
@@ -9,6 +9,9 @@ edition = "2024"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
+# Both are already here for the web requests.
+aws-lc-rs = { version = "1", default-features = false }
+base64 = "0.23"
 eframe = { version = "0.38.0", default-features = false, features = [
   "glow",
   "default_fonts",

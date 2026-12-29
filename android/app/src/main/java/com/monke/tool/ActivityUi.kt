@@ -55,7 +55,8 @@ internal fun ActivityPage(model: AppModel) {
     var filter by rememberSaveable { mutableStateOf(LogFilter.All) }
     var words by rememberSaveable { mutableStateOf("") }
     val (armed, confirm) = rememberConfirm()
-    val all = model.logs
+    val hide = Style.skin.hideNames
+    val all = remember(model.logs, hide, model.clients) { if (hide) model.logs.map { it.copy(msg = shownText(it.msg)) } else model.logs }
     val shown = remember(all, filter, words) { newestFirst(all.filter { filter.match(it.level) && it.msg.contains(words.trim(), ignoreCase = true) }) }
     val choices = remember(all) { LogFilter.entries.map { f -> f to "${f.label} ${all.count { f.match(it.level) }}" } }
 

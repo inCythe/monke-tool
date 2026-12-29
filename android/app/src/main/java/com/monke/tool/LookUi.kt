@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -49,6 +51,7 @@ private enum class Preset(val label: String, val skin: Skin) {
     fun on(s: Skin) = s.copy(accent = skin.accent, backdrop = skin.backdrop, ground = skin.ground, round = skin.round, panel = skin.panel)
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 /** The Look page. [cards]: the switches about cards that the engine keeps by themselves. */
 @Composable
 internal fun LookSettings(model: AppModel, skin: Skin, pick: (Skin) -> Unit, cards: @Composable () -> Unit) {
@@ -73,6 +76,14 @@ internal fun LookSettings(model: AppModel, skin: Skin, pick: (Skin) -> Unit, car
         SettingRow("Your own colour", "Slide to any accent colour", stack) {
             Slide(skin.accent.hue ?: 0, 0..359, "Accent colour", track = RAINBOW) { pick(skin.copy(accent = AccentColor.ofHue(it))) }
         }
+        Divider()
+        SettingRow("State colours", "In game, starting, needs a look, problem", stack) {
+            Tiles(StateColors.entries, { it == skin.states }, { it.label }, { pick(skin.copy(states = it)) }, tight = true) { s ->
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    listOf(s.ok, s.move, s.warn, s.bad).forEach { Box(Modifier.size(8.dp).background(it, CircleShape)) }
+                }
+            }
+        }
     }
 
     if (now < 3) return
@@ -96,6 +107,8 @@ internal fun LookSettings(model: AppModel, skin: Skin, pick: (Skin) -> Unit, car
     ListCard {
         SlideRow("Round corners", "0 makes everything square", skin.round, 0..200, 10, "%") { pick(skin.copy(round = it)) }
         Divider()
+        ChoiceRow("Button style", "", ButtonLook.entries.map { it to it.label }, skin.look) { pick(skin.copy(look = it)) }
+        Divider()
         ChoiceRow("Size of everything", "Smaller shows more at once", listOf(80, 90, 100, 110, 125).map { it to "$it%" }, skin.size) { pick(skin.copy(size = it)) }
         Divider()
         ChoiceRow("Text size", "On top of the size of everything", listOf(85, 100, 115, 130).map { it to "$it%" }, skin.text) { pick(skin.copy(text = it)) }
@@ -114,19 +127,52 @@ internal fun LookSettings(model: AppModel, skin: Skin, pick: (Skin) -> Unit, car
         Divider()
         ChoiceRow("Buttons on cards", "", CardButtons.entries.map { it to it.label }, skin.buttons) { pick(skin.copy(buttons = it)) }
         Divider()
+        ChoiceRow("Buttons show", "Icons alone leave more room for the picture", CardWords.entries.map { it to it.label }, skin.words) { pick(skin.copy(words = it)) }
+        Divider()
+        SlideRow("Card height", "Cards never get too low for their buttons", skin.tall, 60..160, 10, "%") { pick(skin.copy(tall = it)) }
+        Divider()
+        SlideRow("Coloured edge", "The light around a card that shows its state", skin.glow, 0..100, 10, "%") { pick(skin.copy(glow = it)) }
+        Divider()
+        SlideRow("Shade on pictures", "The dark behind words and buttons", skin.shade, 30..100, 10, "%") { pick(skin.copy(shade = it)) }
+        Divider()
+        SwitchRow("Time in game", "", skin.time) { pick(skin.copy(time = it)) }
+        Divider()
+        SwitchRow("FPS", "", skin.fps) { pick(skin.copy(fps = it)) }
+        Divider()
+        SwitchRow("“Executor loaded”", "When it is missing, cards always say so", skin.executor) { pick(skin.copy(executor = it)) }
+        Divider()
         cards()
+        Divider()
+        SwitchRow(
+            "Hide account names", "Monke shows “Account A” instead, also in Activity. Discord, saved logs and the game itself still show the names.",
+            skin.hideNames,
+        ) { pick(skin.copy(hideNames = it)) }
         Divider()
         SwitchRow("App names", "On cards and in the opened client", skin.appNames) { pick(skin.copy(appNames = it)) }
         Divider()
         SwitchRow("RAM, CPU and disk", "The meters at the top", skin.meters) { pick(skin.copy(meters = it)) }
         Divider()
+        SwitchRow("Large logo", "In the middle of the top bar on wide screens", skin.bigLogo) { pick(skin.copy(bigLogo = it)) }
+        Divider()
         SwitchRow("Client letters", "The tiles that open a client from every page", skin.tiles) { pick(skin.copy(tiles = it)) }
     }
     Spacer(Modifier.height(12.dp))
     val sure = armed == "look"
-    GhostButton(if (sure) "Reset the look?" else "Reset look", Ico.Rotate, color = if (sure) Err else Fg) {
-        // The chosen picture stays on the phone, so it can be chosen again.
-        if (confirm("look")) pick(Skin(picture = skin.picture))
+    val clip = LocalContext.current.getSystemService(ClipboardManager::class.java)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        GhostButton("Copy look", Ico.Copy) {
+            val done = runCatching { clip.setPrimaryClip(ClipData.newPlainText("Monke look", skin.toText())) }.isSuccess
+            if (done) model.toast("Look copied. Paste it here or in another Monke.") else model.toast("The phone did not let Monke copy", error = true)
+        }
+        GhostButton("Paste look", Ico.Check) {
+            val text = runCatching { clip.primaryClip?.getItemAt(0)?.text?.toString() }.getOrNull().orEmpty()
+            val new = Skin.ofText(text, skin)
+            if (new != null) pick(new) else model.toast("No look copied. Tap Copy look first, also on another phone.", error = true)
+        }
+        GhostButton(if (sure) "Reset the look?" else "Reset look", Ico.Rotate, color = if (sure) Err else Fg) {
+            // The chosen picture stays on the phone, so it can be chosen again.
+            if (confirm("look")) pick(Skin(picture = skin.picture, hideNames = skin.hideNames))
+        }
     }
     Spacer(Modifier.height(4.dp))
 }

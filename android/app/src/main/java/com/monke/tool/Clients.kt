@@ -13,8 +13,11 @@ internal data class Client(
     val outside: Boolean = false,
     /** What the game really runs at, measured by the executor's script; 0 = not known. */
     val fps: Int = 0,
+    /** Monitoring looks after it right now. */
+    val watched: Boolean = false,
 ) {
-    val name: String get() = user ?: "No account"
+    /** What the screen calls it. */
+    val name: String get() = if (user == null) "No account" else if (Style.skin.hideNames) "Account $letter" else user
 
     /** A, B, … for the clones `free.nokaA`, `free.nokaB`, …; else the first letter of the last part. */
     val letter: String
@@ -44,7 +47,29 @@ internal data class Client(
 
 /** Everything on the phone, in the order of their letters. */
 internal fun clientsOf(accounts: List<Acc>, others: List<Client>): List<Client> =
-    (accounts.map { Client(it.pkg, it.user, it.status, it.open, it.outside, it.fps) } + others).sortedBy { it.pkg }
+    (accounts.map { Client(it.pkg, it.user, it.status, it.open, it.outside, it.fps, it.watched) } + others).sortedBy { it.pkg }
+        .also { all -> all.forEach { c -> c.user?.let { HiddenNames.know(it, c.letter) } } }
+
+/** Takes account names out of texts from the engine, also those of accounts that are gone since. */
+internal object HiddenNames {
+    private var letters = emptyMap<String, String>()
+    private var pattern: Regex? = null
+
+    @Synchronized
+    fun know(user: String, letter: String) {
+        if (user.isBlank() || letters[user.lowercase()] == letter) return
+        letters = letters + (user.lowercase() to letter)
+        // Not inside a longer name; "_" may be next to it, as in file names.
+        val any = letters.keys.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
+        pattern = Regex("(?<![A-Za-z0-9])(?:$any)(?![A-Za-z0-9])", RegexOption.IGNORE_CASE)
+    }
+
+    @Synchronized
+    fun hide(text: String): String = pattern?.replace(text) { "Account ${letters[it.value.lowercase()]}" } ?: text
+}
+
+/** A text as the screen may show it. */
+internal fun shownText(text: String): String = if (Style.skin.hideNames) HiddenNames.hide(text) else text
 
 internal fun toneOf(c: Client, running: Boolean): Tone = when (c.mode) {
     ClientMode.SignedOut, ClientMode.SignedOutClosed -> Tone.Idle

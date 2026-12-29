@@ -172,6 +172,9 @@ pub struct Account {
     pub server: String,
     /// Optional per-account device override (empty = use `pad_code`).
     pub pad_code: String,
+    /// Monitoring leaves this account alone until the person starts it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip: bool,
 }
 
 impl Account {
@@ -202,6 +205,9 @@ pub struct Config {
     pub launch_timeout: u64,
     pub max_failures: u32,
     pub webhook_url: String,
+    /// The webhook URL as it is in the file while its key is missing: kept, not lost, by a save.
+    #[serde(skip)]
+    pub sealed_webhook: String,
     pub device_mode: DeviceMode,
     /// Path to `vs.exe`. Empty = auto-detect from LOCALAPPDATA.
     pub vs_exe: String,
@@ -320,6 +326,7 @@ impl Default for Config {
             launch_timeout: d_launch_timeout(),
             max_failures: d_max_failures(),
             webhook_url: String::new(),
+            sealed_webhook: String::new(),
             device_mode: DeviceMode::default(),
             vs_exe: String::new(),
             pad_code: String::new(),
@@ -445,6 +452,13 @@ impl Config {
             }
         }
         cfg.defaults_rev = DEFAULTS_REV;
+        if crate::vault::is_sealed(&cfg.webhook_url) {
+            let sealed = std::mem::take(&mut cfg.webhook_url);
+            match crate::vault::open("webhook", &sealed) {
+                Some(url) => cfg.webhook_url = url,
+                None => cfg.sealed_webhook = sealed,
+            }
+        }
         Ok(cfg)
     }
 
@@ -472,7 +486,7 @@ impl Config {
                     // Keep the broken file instead of letting the next save
                     // silently replace it with defaults.
                     let backup = path.with_file_name("monke-config.invalid.json");
-                    let _ = std::fs::write(&backup, &text);
+                    let _ = std::fs::write(&backup, without_webhook(&text));
                     Self::default()
                 }
             },
@@ -490,6 +504,31 @@ impl Config {
         let out = f(&mut cfg);
         cfg.save()?;
         Ok((cfg, out))
+    }
+
+    /// Whether monitoring looks after this account.
+    pub fn watch(&mut self, user: &str, on: bool) {
+        for a in self.accounts.iter_mut().filter(|a| a.username.eq_ignore_ascii_case(user)) {
+            a.skip = !on;
+        }
+    }
+
+    /// Only this account, all others not.
+    pub fn watch_only(&mut self, user: &str) {
+        for a in &mut self.accounts {
+            a.skip = !a.username.eq_ignore_ascii_case(user);
+        }
+    }
+
+    pub fn watch_all(&mut self) {
+        for a in &mut self.accounts {
+            a.skip = false;
+        }
+    }
+
+    /// No account is left that monitoring would look after.
+    pub fn watches_nobody(&self) -> bool {
+        self.accounts.iter().all(|a| a.skip)
     }
 
     /// Accounts in the order of their clients, which is also the launch order.
@@ -518,13 +557,32 @@ impl Config {
                 }
             }
         }
-        *self = serde_json::from_value(base).map_err(|e| format!("invalid settings: {e}"))?;
+        let sealed = std::mem::take(&mut self.sealed_webhook);
+        match serde_json::from_value(base) {
+            Ok(new) => *self = new,
+            Err(e) => {
+                self.sealed_webhook = sealed;
+                return Err(format!("invalid settings: {e}"));
+            }
+        }
+        self.sealed_webhook = sealed;
         Ok(())
+    }
+
+    /// What goes into the file.
+    fn file_text(&self) -> Result<String, String> {
+        let mut out = self.clone();
+        out.webhook_url = if !self.webhook_url.is_empty() {
+            crate::vault::seal("webhook", &self.webhook_url)?
+        } else {
+            self.sealed_webhook.clone()
+        };
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
     }
 
     pub fn save(&self) -> Result<(), String> {
         let path = Self::config_path();
-        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let text = self.file_text()?;
         // Atomic replace: a process kill mid-save must never leave a truncated
         // config (which would load as zero accounts until the next scan).
         let tmp = path.with_extension("json.tmp");
@@ -682,9 +740,65 @@ pub fn fmt_duration(secs: u64) -> String {
     }
 }
 
+/// A broken config for looking at later, without the line that holds a secret.
+pub fn without_webhook(text: &str) -> String {
+    text.lines().filter(|l| !l.contains("webhook_url") && !l.contains("/api/webhooks/")).collect::<Vec<_>>().join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The only test that sets the process's key; others must not depend on it.
+    #[test]
+    fn the_webhook_is_encrypted_and_survives_a_missing_key() {
+        let mut cfg = Config { webhook_url: "https://example.invalid/hook".into(), ..Default::default() };
+        assert!(cfg.file_text().unwrap().contains("example.invalid"), "no key, as before");
+        crate::vault::set_key(Some([3; 32]));
+        let file = cfg.file_text().unwrap();
+        assert!(!file.contains("example.invalid"), "{file}");
+        assert_eq!(Config::parse(&file).unwrap().webhook_url, "https://example.invalid/hook");
+        // For an older version it is readable again.
+        crate::vault::set_plain(true);
+        assert!(Config::parse(&file).unwrap().file_text().unwrap().contains("example.invalid/hook"));
+        crate::vault::set_plain(false);
+        // Another key: nothing is shown, and saving other settings keeps it.
+        crate::vault::set_key(Some([4; 32]));
+        cfg = Config::parse(&file).unwrap();
+        assert_eq!(cfg.webhook_url, "");
+        cfg.merge_settings(serde_json::json!({"poll_secs": 9}).as_object().unwrap()).unwrap();
+        assert!(cfg.merge_settings(serde_json::json!({"poll_secs": "x"}).as_object().unwrap()).is_err());
+        let again = cfg.file_text().unwrap();
+        crate::vault::set_key(Some([3; 32]));
+        let back = Config::parse(&again).unwrap();
+        crate::vault::set_key(None);
+        assert_eq!((back.webhook_url.as_str(), back.poll_secs), ("https://example.invalid/hook", 9));
+    }
+
+    #[test]
+    fn a_broken_config_is_kept_without_the_webhook() {
+        let kept = super::without_webhook("{\n  \"poll_secs\": 3,\n  \"webhook_url\": \"https://discord.com/api/webhooks/1/x\",\n  \"oops");
+        assert_eq!(kept, "{\n  \"poll_secs\": 3,\n  \"oops");
+    }
+
+    #[test]
+    fn one_account_can_be_left_out_of_monitoring() {
+        let mut cfg = Config::default();
+        for user in ["A", "B", "C"] {
+            cfg.accounts.push(Account { username: user.into(), ..Default::default() });
+        }
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("skip"), "older files stay as they are");
+        let left_out = |c: &Config| c.accounts.iter().filter(|a| a.skip).map(|a| a.username.clone()).collect::<String>();
+        cfg.watch("b", false);
+        let mut cfg = Config::parse(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(left_out(&cfg), "B");
+        cfg.watch_only("b");
+        assert_eq!(left_out(&cfg), "AC");
+        cfg.watch("B", false);
+        assert!(cfg.watches_nobody());
+        cfg.watch_all();
+        assert_eq!(left_out(&cfg), "");
+    }
 
     #[test]
     fn accounts_sort_by_client() {

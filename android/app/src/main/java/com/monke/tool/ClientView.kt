@@ -71,7 +71,7 @@ private val BUTTONS = 150.dp
 private val PAD = 12.dp
 private val GAP = 11.dp
 /** Every action of a signed-in client, both for its avatar and both for its logs. */
-private const val ALL_BUTTONS = 10
+private const val ALL_BUTTONS = 11
 private val APP = 34.dp
 
 @Composable
@@ -164,13 +164,13 @@ private fun Wide(model: AppModel, c: Client, look: Look, width: Dp, height: Dp, 
     Spacer(Modifier.height(GAP))
     // As high as fits below each other, and never too low to hit.
     val app = Style.skin.appNames
-    val gap = if (high < 340.dp) 4.dp else 7.dp
+    val gap = if (high < 340.dp) 4.dp else if (high < 410.dp) 5.dp else 7.dp
     val button = ((high - (if (app) APP else 0.dp) - gap * ALL_BUTTONS) / ALL_BUTTONS).coerceIn(25.dp, 36.dp)
     Row(horizontalArrangement = Arrangement.spacedBy(GAP)) {
         Live(model, c, look, picture)
         Column(Modifier.weight(1f).height(high)) {
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), Arrangement.spacedBy(gap)) {
-                Actions(model, c, BODY, button, gap)
+                Actions(model, c, BODY, button, gap, all = true)
                 if (c.user != null) {
                     AvatarButton(model, c, back = false, start = true, Modifier.fillMaxWidth().height(button))
                     AvatarButton(model, c, back = true, start = true, Modifier.fillMaxWidth().height(button))
@@ -201,7 +201,7 @@ private fun Tall(model: AppModel, c: Client, look: Look, width: Dp, show: (Strin
         if (model.clients.size > 1 && !Style.skin.tiles) Switcher(model, c.pkg, Modifier.fillMaxWidth(), show)
         Live(model, c, look, width)
         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            Actions(model, c, BODY, 36.dp, 7.dp, if (LocalWidthClass.current == WidthClass.Compact) 2 else 3)
+            Actions(model, c, BODY, 36.dp, 7.dp, if (LocalWidthClass.current == WidthClass.Compact) 2 else 3, all = true)
             if (c.user != null) Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 AvatarButton(model, c, back = false, start = false, Modifier.weight(1f).height(36.dp))
                 AvatarButton(model, c, back = true, start = false, Modifier.weight(1f).height(36.dp))

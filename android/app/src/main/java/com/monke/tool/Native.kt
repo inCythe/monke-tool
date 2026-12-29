@@ -12,11 +12,20 @@ object Native {
     @Volatile
     private var loaded = false
 
+    @Synchronized
     fun load(): Boolean {
         if (loaded) return true
-        loaded = runCatching { System.loadLibrary("monke_app") }.isSuccess
-        return loaded
+        val now = runCatching { System.loadLibrary("monke_app") }.isSuccess
+        // Before anything reads or writes the settings.
+        if (now) Vault.open()
+        loaded = now
+        return now
     }
+
+    /** The key for saved logins and the webhook URL, see [Vault]. */
+    external fun unlock(key: ByteArray): Boolean
+    /** Throws away what the lost key had encrypted; "" on success. */
+    external fun dropSealed(): String
 
     external fun version(): String
 
@@ -137,6 +146,10 @@ object Native {
     external fun openAccount(user: String): String
     external fun stopAccount(user: String): String
     external fun rejoinAccount(user: String): String
+    /** Monitoring for one account. Besides "" and errors: "!start" / "!stop" when monitoring itself has to start or stop. */
+    external fun watchAccount(user: String, on: Boolean): String
+    /** The next start of monitoring takes every account. */
+    external fun watchAll(): String
     external fun killAccount(user: String): String
     external fun logoutAccount(user: String): String
     /** Saved login cookie, "" when there is none. Encrypt it before it leaves the app. */

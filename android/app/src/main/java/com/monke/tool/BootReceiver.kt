@@ -19,7 +19,7 @@ class BootReceiver : BroadcastReceiver() {
             }
             // A clean start: running clients are closed and launched again.
             // Before opening Monke, whose activity asks to resume.
-            MonkeService.start(context)
+            if (!MonkeService.allStopped()) MonkeService.start(context, everyone = false)
             runCatching { Native.openMonke() }
             pending.finish()
         }.apply { isDaemon = true }.start()

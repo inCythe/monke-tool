@@ -33,7 +33,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LocalTextStyle
@@ -118,10 +122,12 @@ internal fun Modifier.panel(radius: Dp = RADIUS): Modifier = clip(RoundedCornerS
 internal fun Modifier.glow(color: Color, radius: Dp): Modifier = drawWithCache {
     val line = 1.5.dp.toPx()
     val r = radius.toPx().coerceAtMost(size.minDimension / 2)
-    val edge = Brush.verticalGradient(0f to color, 0.45f to color.copy(alpha = 0.45f), 1f to color.copy(alpha = 0.22f))
+    val strength = Style.skin.glow / 100f
+    val color = color.copy(alpha = color.alpha * strength)
+    val edge = Brush.verticalGradient(0f to color, 0.45f to color.copy(alpha = 0.45f * strength), 1f to color.copy(alpha = 0.22f * strength))
     val wide = (size.width * 0.9f).coerceAtLeast(1f)
     val top = Offset(size.width / 2, 0f)
-    val tint = Brush.radialGradient(listOf(color.copy(alpha = 0.22f), color.copy(alpha = 0f)), top, wide)
+    val tint = Brush.radialGradient(listOf(color.copy(alpha = 0.22f * strength), color.copy(alpha = 0f)), top, wide)
     val flat = 46.dp.toPx() / wide
     onDrawWithContent {
         drawContent()
@@ -340,19 +346,21 @@ internal fun GhostButton(
 internal fun GroupButton(
     text: String, icon: Ico, fontSize: TextUnit, modifier: Modifier,
     color: Color = Fg, enabled: Boolean = true, busy: Boolean = false,
-    start: Boolean = false, main: Boolean = false, face: Face = ButtonFace, onClick: () -> Unit,
+    start: Boolean = false, main: Boolean = false, face: Face = ButtonFace, words: CardWords = CardWords.Both, onClick: () -> Unit,
 ) {
     val fg = if (main) OnAccent else color
     val small = fontSize == MICRO
     Row(
         modifier.alpha(if (enabled) 1f else 0.38f)
-            .press(if (main) MainFace else face, enabled = enabled && !busy, onClick = onClick)
-            .padding(horizontal = if (start) (if (small) 10.dp else 14.dp) else 5.dp),
+            .press(if (main) MainFace else face, enabled = enabled && !busy, label = text.takeIf { words == CardWords.Icons }, onClick = onClick)
+            .padding(horizontal = if (words == CardWords.Icons) 2.dp else if (start) (if (small) 10.dp else 14.dp) else 5.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = if (start) Arrangement.Start else Arrangement.Center,
     ) {
         val size = if (small) 13.dp else 15.dp
-        if (busy) Spinner(fg, size) else Icon(icon, fg, size)
-        Spacer(Modifier.width(if (start) 8.dp else if (small) 5.dp else 7.dp))
+        val pictured = busy || words != CardWords.Words
+        if (busy) Spinner(fg, size) else if (pictured) Icon(icon, fg, size)
+        if (words == CardWords.Icons) return@Row
+        if (pictured) Spacer(Modifier.width(if (start) 8.dp else if (small) 5.dp else 7.dp))
         FitText(text, fg, fontSize, fontWeight = FontWeight.SemiBold)
     }
 }
@@ -635,6 +643,8 @@ internal fun InlineField(
     number: Boolean = true,
     suffix: String = "",
     modifier: Modifier = Modifier.width(110.dp),
+    secret: Boolean = false,
+    onDone: (() -> Unit)? = null,
     onChange: (String) -> Unit,
 ) {
     Row(
@@ -650,7 +660,12 @@ internal fun InlineField(
             singleLine = true,
             textStyle = LocalTextStyle.current.merge(TextStyle(color = Fg, fontSize = BODY)),
             cursorBrush = SolidColor(AccentSoft),
-            keyboardOptions = KeyboardOptions(keyboardType = if (number) KeyboardType.Number else KeyboardType.Text),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = if (secret) KeyboardType.Password else if (number) KeyboardType.Number else KeyboardType.Text,
+                imeAction = if (onDone != null) ImeAction.Done else ImeAction.Default,
+            ),
+            keyboardActions = KeyboardActions(onDone = onDone?.let { { it() } }),
+            visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
             modifier = Modifier.weight(1f),
             decorationBox = { inner ->
                 if (value.isEmpty()) FitText(hint, Fg3, BODY)

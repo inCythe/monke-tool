@@ -221,6 +221,7 @@ private enum class Group(val title: String, val icon: Ico) {
     Discord("Discord", Ico.Bell),
     Display("Display", Ico.Phone),
     Look("Look", Ico.Picture),
+    Security("Security", Ico.Lock),
     Update("Update", Ico.Download),
 }
 
@@ -446,6 +447,7 @@ internal fun SettingsPage(model: AppModel) {
                     }
                 },
             )
+            Group.Security -> SecuritySettings(model)
             Group.Display -> Rows(
                 {
                     ChoiceRow(
@@ -540,7 +542,7 @@ internal fun SettingsPage(model: AppModel) {
             if (!compact) {
                 Spacer(Modifier.height(4.dp))
                 defaults()
-            } else if (group != Group.Look && group != Group.Update) defaults()
+            } else if (group != Group.Look && group != Group.Update && group != Group.Security) defaults()
         }, shown = group, framed = group != Group.Look && group != Group.Update) { groupRows() }
     }
 }
@@ -562,7 +564,7 @@ private fun VersionList(model: AppModel) {
     }
     if (model.versions.isEmpty()) return
     Spacer(Modifier.height(16.dp))
-    Section("All versions", "Your accounts and settings stay")
+    Section("All versions", "Your accounts and settings stay. Before 0.15.0 they are not encrypted and no password is asked.")
     Spacer(Modifier.height(8.dp))
     ListCard {
         val now = partsSoFar(model.versions.size)

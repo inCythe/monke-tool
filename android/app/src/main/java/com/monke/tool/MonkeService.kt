@@ -49,7 +49,7 @@ class MonkeService : Service() {
             ACTION_START -> {
                 // An old refusal would read as this start's.
                 prefs.edit().putBoolean(KEY_WANT_RUNNING, true).remove(KEY_LAST_ERROR).apply()
-                startEngine(resume = false)
+                startEngine(resume = false, everyone = !intent.getBooleanExtra(EXTRA_CHOSEN, false))
             }
             ACTION_COMMAND -> {
                 // The process may have been restarted just for this command:
@@ -75,9 +75,10 @@ class MonkeService : Service() {
 
     /** Native.startEngine() runs root-shell probes and an account scan, so it
      *  must never block the main thread. */
-    private fun startEngine(resume: Boolean) {
+    private fun startEngine(resume: Boolean, everyone: Boolean = false) {
         engineQueue.execute {
             Native.load()
+            if (everyone) runCatching { Native.watchAll() }
             // After an update Android may restart this service before the
             // receiver asks for a clean start; that must not adopt clients.
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -215,6 +216,8 @@ class MonkeService : Service() {
         const val KEY_LAST_ERROR = "last_error"
         /** Install time of the build that last started monitoring. */
         private const val KEY_STARTED_BUILD = "started_build"
+        /** Only the accounts that were not stopped by their own button. */
+        private const val EXTRA_CHOSEN = "chosen"
         const val ACTION_START = "com.monke.tool.START"
         const val ACTION_STOP = "com.monke.tool.STOP"
         const val ACTION_RESUME = "com.monke.tool.RESUME"
@@ -261,8 +264,14 @@ class MonkeService : Service() {
         fun lastError(ctx: Context): String =
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LAST_ERROR, "") ?: ""
 
-        /** Clean start (Start button, boot, update): closes every client first. */
-        fun start(ctx: Context) = send(ctx, ACTION_START)
+        /** Clean start (Start button, boot, update): closes the clients first. [everyone]: also accounts stopped one by one. */
+        fun start(ctx: Context, everyone: Boolean) = send(ctx, ACTION_START) { putExtra(EXTRA_CHOSEN, !everyone) }
+
+        /** Every account was stopped one by one: nothing that starts by itself may start them again. */
+        fun allStopped(): Boolean = runCatching {
+            val all = org.json.JSONObject(Native.configJson()).getJSONArray("accounts")
+            all.length() > 0 && (0 until all.length()).all { all.getJSONObject(it).optBoolean("skip") }
+        }.getOrDefault(false)
 
         fun stop(ctx: Context) = send(ctx, ACTION_STOP)
 
@@ -273,7 +282,7 @@ class MonkeService : Service() {
         }
 
         /** False when Android refused, as it can for an app in the background. */
-        private fun send(ctx: Context, action: String): Boolean =
-            runCatching { ctx.startService(Intent(ctx, MonkeService::class.java).setAction(action)) }.isSuccess
+        private fun send(ctx: Context, action: String, more: Intent.() -> Unit = {}): Boolean =
+            runCatching { ctx.startService(Intent(ctx, MonkeService::class.java).setAction(action).apply(more)) }.isSuccess
     }
 }

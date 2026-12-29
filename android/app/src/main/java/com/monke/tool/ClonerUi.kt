@@ -305,7 +305,7 @@ private fun CloneHead(n: Int, checked: Checked, there: Map<String, Taken>?) {
         }
         if (old != null && refused.isEmpty()) {
             val user = accounts.find { it.pkg == job.pkg }?.user
-            add("Installing replaces ${old.name} and closes it. ${if (user == null) "Its login stays." else "$user stays signed in."}" to Warn)
+            add("Installing replaces ${old.name} and closes it. ${if (user == null) "Its login stays." else "${shownText(user)} stays signed in."}" to Warn)
         }
         if (job?.lite == true && done == null) {
             work.check?.liteGone?.takeIf { it > 0 }?.let { add("Lite: $it of its files are not in this version" to Warn) }
