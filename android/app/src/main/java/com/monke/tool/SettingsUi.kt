@@ -100,8 +100,6 @@ private class SettingsForm {
     var scrW by mutableStateOf("1600")
     var scrH by mutableStateOf("900")
     var scrDpi by mutableStateOf("540")
-    var lite by mutableStateOf(false)
-    var hide3d by mutableStateOf(false)
     var skin by mutableStateOf(Skin())
 
     fun load(o: JSONObject) {
@@ -151,8 +149,6 @@ private class SettingsForm {
         scrW = o.optInt("screen_width", 1600).toString()
         scrH = o.optInt("screen_height", 900).toString()
         scrDpi = o.optInt("screen_dpi", 540).toString()
-        lite = o.optBoolean("lite", false)
-        hide3d = o.optBoolean("hide_3d", false)
         skin = Skin.of(o)
     }
 
@@ -207,8 +203,6 @@ private class SettingsForm {
             .put("screen_width", i(scrW, 0))
             .put("screen_height", i(scrH, 0))
             .put("screen_dpi", i(scrDpi, 0))
-            .put("lite", lite)
-            .put("hide_3d", hide3d)
             .put("accent", skin.accent.key)
             .put("background", skin.backdrop.key)
             .put("look", skin.toJson())
@@ -356,24 +350,10 @@ internal fun SettingsPage(model: AppModel) {
             )
             Group.Performance -> {
                 Rows(
-                    {
-                        SwitchRow(
-                            "Lite mode",
-                            "Clients use less of the phone: lowest graphics, grey sky, no shadows or effects, small screens, and $LITE_FPS FPS unless you set a cap. Used from the next start of monitoring.",
-                            f.lite,
-                        ) { v -> edit { f.lite = v } }
-                    },
-                    {
-                        SwitchRow(
-                            "Don’t draw the game world",
-                            "Only the game’s buttons and menus stay visible. For clients that play by themselves. Needs the executor. Used from the next start of monitoring.",
-                            f.hide3d,
-                        ) { v -> edit { f.hide3d = v } }
-                    },
                     { NumberRow("Client FPS cap", "For every client, at least 5. 0 is no cap of your own. Needs the executor. Used from the next start of monitoring.", f.fpsCap, "0", "FPS") { v -> edit { f.fpsCap = v } } },
                     {
                         ChoiceRow(
-                            "Client screen size", if (f.lite) "Lite mode uses 640 × 360, whatever is chosen here" else "Of each client’s own screen. Smaller is lighter for the phone. Used from the next start of monitoring.",
+                            "Client screen size", "Of each client’s own screen. Smaller is lighter for the phone. Used from the next start of monitoring.",
                             listOf(720 to "1280 × 720", 540 to "960 × 540", 360 to "640 × 360"), f.clientHeight,
                         ) { v -> edit { f.clientHeight = v } }
                     },

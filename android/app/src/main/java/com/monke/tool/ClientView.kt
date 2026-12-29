@@ -70,8 +70,8 @@ private val HEADER_TALL = 46.dp
 private val BUTTONS = 150.dp
 private val PAD = 12.dp
 private val GAP = 11.dp
-/** Every action of a signed-in client, and both for its logs. */
-private const val ALL_BUTTONS = 8
+/** Every action of a signed-in client, both for its avatar and both for its logs. */
+private const val ALL_BUTTONS = 10
 private val APP = 34.dp
 
 @Composable
@@ -92,6 +92,19 @@ private fun ClearLogs(model: AppModel, c: Client, start: Boolean, modifier: Modi
         color = if (armed != null) Err else Fg, enabled = !model.savingLogs, busy = model.clearingLogs, start = start,
     ) {
         if (confirm(c.pkg)) model.clearLogs(listOf(c))
+    }
+}
+
+/** [back]: the avatar from before the first random one. */
+@Composable
+private fun AvatarButton(model: AppModel, c: Client, back: Boolean, start: Boolean, modifier: Modifier) {
+    val label = if (back) "Old avatar" else "Random avatar"
+    val doing = model.pending[c.pkg]
+    GroupButton(
+        label, if (back) Ico.Undo else Ico.Shirt, BODY, modifier,
+        enabled = doing == null || doing == label, busy = doing == label, start = start,
+    ) {
+        model.avatar(c, label, back)
     }
 }
 
@@ -158,6 +171,10 @@ private fun Wide(model: AppModel, c: Client, look: Look, width: Dp, height: Dp, 
         Column(Modifier.weight(1f).height(high)) {
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), Arrangement.spacedBy(gap)) {
                 Actions(model, c, BODY, button, gap)
+                if (c.user != null) {
+                    AvatarButton(model, c, back = false, start = true, Modifier.fillMaxWidth().height(button))
+                    AvatarButton(model, c, back = true, start = true, Modifier.fillMaxWidth().height(button))
+                }
                 SaveLogs(model, c, start = true, Modifier.fillMaxWidth().height(button))
                 ClearLogs(model, c, start = true, Modifier.fillMaxWidth().height(button))
             }
@@ -185,6 +202,10 @@ private fun Tall(model: AppModel, c: Client, look: Look, width: Dp, show: (Strin
         Live(model, c, look, width)
         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
             Actions(model, c, BODY, 36.dp, 7.dp, if (LocalWidthClass.current == WidthClass.Compact) 2 else 3)
+            if (c.user != null) Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                AvatarButton(model, c, back = false, start = false, Modifier.weight(1f).height(36.dp))
+                AvatarButton(model, c, back = true, start = false, Modifier.weight(1f).height(36.dp))
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 SaveLogs(model, c, start = false, Modifier.weight(1f).height(36.dp))
                 ClearLogs(model, c, start = false, Modifier.weight(1f).height(36.dp))

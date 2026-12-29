@@ -10,6 +10,7 @@
 //! - this lib       -> `cdylib` for Android (`cargo apk build`), entered via
 //!   `android_main` below.
 
+pub mod avatar;
 pub mod clients;
 pub mod cloner;
 pub mod dash;

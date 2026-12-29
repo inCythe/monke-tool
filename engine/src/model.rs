@@ -274,11 +274,6 @@ pub struct Config {
     pub card_live: bool,
     /// FPS cap of every client; 0 leaves it alone.
     pub client_fps_cap: u32,
-    /// Lite mode: Roblox draws as little as it can, see [`Config::fps_cap`],
-    /// [`Config::screen_px`], `device::LITE_FLAGS` and the script in the game.
-    pub lite: bool,
-    /// The game's 3D world is not drawn at all, only its buttons and menus.
-    pub hide_3d: bool,
     /// Start monitoring by itself when the app is opened.
     pub start_on_open: bool,
     /// Width the card pictures are scaled to (240 / 360 / 480).
@@ -313,10 +308,6 @@ pub struct Config {
     pub screen_height: u32,
     pub screen_dpi: u32,
 }
-
-/// What Lite mode uses where nothing lower is set. `Theme.kt`'s page says so too.
-pub const LITE_FPS: u32 = 30;
-pub const LITE_HEIGHT: u32 = 360;
 
 /// Accent and background of a new Monke.
 const NEW_LOOK: (&str, &str) = ("mango", "logo");
@@ -361,8 +352,6 @@ impl Default for Config {
             card_refresh_ms: 1000,
             card_live: false,
             client_fps_cap: 0,
-            lite: false,
-            hide_3d: false,
             start_on_open: false,
             card_picture_px: 360,
             show_card_pictures: true,
@@ -547,16 +536,6 @@ impl Config {
                 std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
             }
         }
-    }
-
-    /// The FPS cap that counts: the person's own, else Lite mode's, else 0.
-    pub fn fps_cap(&self) -> u32 {
-        if self.client_fps_cap == 0 && self.lite { LITE_FPS } else { self.client_fps_cap }
-    }
-
-    /// Height of each client's screen; Lite mode keeps it small.
-    pub fn screen_px(&self) -> u32 {
-        if self.lite { self.client_height.min(LITE_HEIGHT) } else { self.client_height }
     }
 
     /// Resolve `vs.exe`, falling back to the per-user install location.
@@ -749,18 +728,6 @@ mod tests {
     }
 
     #[test]
-    fn lite_mode_lowers_only_what_is_higher() {
-        let mut cfg = Config::default();
-        assert_eq!((cfg.fps_cap(), cfg.screen_px()), (0, 720));
-        cfg.lite = true;
-        assert_eq!((cfg.fps_cap(), cfg.screen_px()), (30, 360));
-        (cfg.client_fps_cap, cfg.client_height) = (10, 240);
-        assert_eq!((cfg.fps_cap(), cfg.screen_px()), (10, 240));
-        cfg.client_fps_cap = 60;
-        assert_eq!(cfg.fps_cap(), 60, "the person's own cap wins");
-    }
-
-    #[test]
     fn the_new_look_replaces_only_the_old_usual_one() {
         let look = |json: &str| {
             let c = Config::parse(json).unwrap();
@@ -779,7 +746,7 @@ mod tests {
     #[test]
     fn the_look_is_kept_as_it_is_and_old_files_have_none() {
         let mut cfg = Config::parse(r#"{"accent":"blue"}"#).unwrap();
-        assert!(cfg.look.is_empty() && !cfg.lite && !cfg.hide_3d);
+        assert!(cfg.look.is_empty());
         cfg.merge_settings(serde_json::json!({"look": {"theme": "ocean", "round": 160}}).as_object().unwrap()).unwrap();
         let again = Config::parse(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!((again.look["theme"].as_str(), again.look["round"].as_i64()), (Some("ocean"), Some(160)));

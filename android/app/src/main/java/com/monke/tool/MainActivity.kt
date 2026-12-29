@@ -337,6 +337,12 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
         if (err.isNotBlank()) toast("$action, $name: $err", error = true)
     }
 
+    /** A random avatar or the old one, for one client or for all. */
+    fun avatar(c: Client?, action: String, back: Boolean) = run(c?.pkg ?: ALL, action, { Native.changeAvatar(c?.user.orEmpty(), back) }) { err ->
+        val whose = c?.let { ", ${it.name}" }.orEmpty()
+        if (err.isNotBlank()) toast("$action$whose: $err", error = true) else toast("$action$whose: done, it shows after the next join")
+    }
+
     fun actAll(action: String, call: () -> String) = run(ALL, action, call) { err ->
         if (err.isNotBlank()) toast("$action: $err", error = true)
     }
@@ -374,8 +380,7 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
             cardRefreshMs = cfg?.optLong("card_refresh_ms", 1000L)?.coerceIn(0L, 60_000L) ?: 1000L
             cardLive = cfg?.optBoolean("card_live", false) ?: false
             cardPicturePx = cfg?.optInt("card_picture_px", 360)?.coerceIn(160, 640) ?: 360
-            // Lite mode has a cap of its own, `Config::fps_cap` in the engine.
-            fpsCap = (cfg?.optInt("client_fps_cap", 0) ?: 0).let { if (it == 0 && cfg?.optBoolean("lite") == true) LITE_FPS else it }
+            fpsCap = cfg?.optInt("client_fps_cap", 0) ?: 0
             showPictures = cfg?.optBoolean("show_card_pictures", true) ?: true
             showBar = cfg?.optBoolean("show_countdown_bar", true) ?: true
             dimClosed = cfg?.optBoolean("dim_closed_cards", true) ?: true

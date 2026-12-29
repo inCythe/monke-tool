@@ -197,6 +197,8 @@ internal fun buildClone(
                 replace.putAll(images)
                 if (stop()) throw CancellationException()
                 job.folder?.let { replace.putAll(folderReplacements(z.names, z::read, it)) }
+                if (stop()) throw CancellationException()
+                if (job.lite) replace.putAll(liteReplacements(z.names) { replace[it] ?: z.read(it) })
             }
             if (stop()) throw CancellationException()
             dst.absoluteFile.parentFile?.mkdirs()

@@ -1798,7 +1798,7 @@ pub extern "system" fn Java_com_monke_tool_Native_setScreens<'l>(mut env: JNIEnv
 /// "width|height|density" of a client's screen.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_monke_tool_Native_screenSize<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
-    let (w, h, dpi) = crate::screens::size(Config::load().screen_px());
+    let (w, h, dpi) = crate::screens::size(Config::load().client_height);
     jstring_out(&mut env, &format!("{w}|{h}|{dpi}"))
 }
 
@@ -1969,6 +1969,21 @@ pub extern "system" fn Java_com_monke_tool_Native_checkAccount<'l>(
     init_logging();
     let name: String = env.get_string(&user).map(Into::into).unwrap_or_default();
     let out = crate::locks::recheck(&shared_ref(), &name);
+    jstring_out(&mut env, &out)
+}
+
+/// A random avatar, or the old one `back`, for one account or, with an empty
+/// name, for all. "" when all went well.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_changeAvatar<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    user: jni::objects::JString<'l>,
+    back: jni::sys::jboolean,
+) -> jstring {
+    init_logging();
+    let name: String = env.get_string(&user).map(Into::into).unwrap_or_default();
+    let out = crate::avatar::change(&shared_ref(), &name, back != 0);
     jstring_out(&mut env, &out)
 }
 

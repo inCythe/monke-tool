@@ -431,7 +431,7 @@ internal object ClonerWork {
                     job, if (install) "Installed" else "Saved as ${job.file}.apk", Tone.Ok,
                     listOfNotNull(
                         "The icon stays the same, this version keeps it somewhere else".takeIf { sameIcon && !job.keepIcon },
-                        "$gone files that Smaller files leaves out are not in this version".takeIf { job.lite && gone > 0 },
+                        "$gone files that Lite leaves out are not in this version".takeIf { job.lite && gone > 0 },
                     ),
                 )
             } catch (e: CancellationException) {

@@ -868,8 +868,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
 
     // Roblox reads it when it starts, so before the first launch.
     match crate::device::write_flags(&cfg, &cfg.pad_code) {
-        Err(e) => log(&shared, Level::Warn, format!("could not write the FPS cap and Lite mode for Roblox: {e}")),
-        Ok(()) if cfg.lite => log(&shared, Level::Info, "Lite mode is on: lowest graphics, small screens"),
+        Err(e) => log(&shared, Level::Warn, format!("could not write the FPS cap for Roblox: {e}")),
         Ok(()) => {}
     }
 
@@ -1094,13 +1093,13 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                 Default::default()
             };
             let now_secs = now_epoch();
-            if cfg.fps_cap() > 0 {
+            if cfg.client_fps_cap > 0 {
                 for (user, beat) in &beats {
                     let Some((fps, held)) = beat.fps else { continue };
                     if now_secs - beat.t > EXEC_STALE_SECS || cap_told.insert(user.clone(), held) == Some(held) {
                         continue;
                     }
-                    let cap = cfg.fps_cap();
+                    let cap = cfg.client_fps_cap;
                     let (level, text) = if held {
                         (Level::Ok, format!("{user} runs at {fps} FPS (cap {cap})"))
                     } else {

@@ -234,10 +234,10 @@ private fun Head(model: AppModel) {
     val wc = LocalWidthClass.current
     val buttons = allActions(model)
     if (wc == WidthClass.Expanded) {
-        Row(Modifier.fillMaxWidth().height(34.dp), Arrangement.spacedBy(7.dp), Alignment.CenterVertically) {
-            Headline(model, Modifier.weight(1f).padding(end = 5.dp))
+        Row(Modifier.fillMaxWidth().height(34.dp), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
+            Headline(model, Modifier.weight(1f).padding(end = 4.dp), tight = true)
             // Fixed widths: "Sure?" must not move the buttons under the finger.
-            buttons.zip(listOf(98.dp, 98.dp, 116.dp, 112.dp)).forEach { (button, width) -> button(Modifier.width(width)) }
+            buttons.zip(listOf(94.dp, 92.dp, 112.dp, 108.dp, 140.dp, 112.dp)).forEach { (button, width) -> button(Modifier.width(width)) }
         }
         return
     }
@@ -251,20 +251,25 @@ private fun Head(model: AppModel) {
                 if (Style.skin.meters) Meters(model)
             }
         }
-        Grid(if (wc == WidthClass.Compact) 2 else 4, buttons, 7.dp)
+        Grid(if (wc == WidthClass.Compact) 2 else 3, buttons, 7.dp)
     }
 }
 
 /** Its own function, so the running time redraws only this. */
 @Composable
-private fun Headline(model: AppModel, modifier: Modifier) {
+private fun Headline(model: AppModel, modifier: Modifier, tight: Boolean = false) {
     val (title, sub) = model.watch { headline() }
-    TitleLine(title, sub, modifier)
+    if (tight) Column(modifier) {
+        // Beside the buttons there is only room for them below each other.
+        FitText(title, Fg, 17.sp, fontWeight = FontWeight.Bold, lineHeight = 20.sp)
+        FitText(sub, Fg3, MICRO, lineHeight = 13.sp)
+    } else TitleLine(title, sub, modifier)
 }
 
 /** The buttons for all clients, for the caller to arrange. */
 @Composable
 private fun allActions(model: AppModel): List<@Composable (Modifier) -> Unit> {
+    val signedIn = model.watch { accounts.isNotEmpty() }
     val doing = model.pending[AppModel.ALL]
     val (armed, confirm) = rememberConfirm()
     fun button(label: String, icon: Ico, on: Boolean, color: Color = Fg, ask: Boolean = false, call: () -> String): @Composable (Modifier) -> Unit = { m ->
@@ -273,12 +278,21 @@ private fun allActions(model: AppModel): List<@Composable (Modifier) -> Unit> {
             if (!ask || confirm(label)) model.actAll(label, call)
         }
     }
+    @Composable
+    fun avatars(label: String, icon: Ico, back: Boolean): @Composable (Modifier) -> Unit = { m ->
+        val busy = doing == label
+        GroupButton(if (armed == label) "Sure?" else label, icon, BODY, m.height(34.dp), if (armed == label) Err else Fg, busy || doing == null && signedIn, busy) {
+            if (confirm(label)) model.avatar(null, label, back)
+        }
+    }
     return listOf(
         // "Open all" leaves locked accounts out.
         button("Open all", Ico.Play, model.watch { clients.any { !it.isOpen && it.mode != ClientMode.Blocked } }) { Native.openAllClients(false) },
         button("Close all", Ico.X, model.watch { clients.any { it.isOpen } }, ask = true) { Native.closeAllClients() },
         { m -> GroupButton("Scan phone", Ico.Scan, BODY, m.height(34.dp), busy = model.scanning) { model.scan() } },
-        button("Log out all", Ico.LogOut, model.watch { accounts.isNotEmpty() }, Err, ask = true) { Native.logoutAllAccounts() },
+        button("Log out all", Ico.LogOut, signedIn, Err, ask = true) { Native.logoutAllAccounts() },
+        avatars("Random avatars", Ico.Shirt, back = false),
+        avatars("Old avatars", Ico.Undo, back = true),
     )
 }
 

@@ -99,6 +99,8 @@ object Native {
     external fun saveCloneSet(file: String): String
     /** Asks Roblox whether the account can play; "" when it answered. */
     external fun checkAccount(user: String): String
+    /** A random avatar, or the one from before [back]; for all accounts when [user] is "". "" when all went well. */
+    external fun changeAvatar(user: String, back: Boolean): String
 
     /** Fast live metrics: "ramUsedMb|ramTotalMb|ramPct10|cpuPct". */
     external fun liveTelemetry(): String

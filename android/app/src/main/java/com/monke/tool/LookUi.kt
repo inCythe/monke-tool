@@ -34,9 +34,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** The FPS and screen height of Lite mode, see `LITE_FPS` in the engine's model.rs. */
-internal const val LITE_FPS = 30
-
 /** Whole looks to start from. They change colours, background and corners, never sizes or what is shown. */
 private enum class Preset(val label: String, val skin: Skin) {
     Monke("Monke", Skin()),

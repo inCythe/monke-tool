@@ -1190,33 +1190,6 @@ local env = getgenv and getgenv() or _G
 if env.monke_heartbeat == game then return end
 env.monke_heartbeat = game
 local cap, fps, capped = MONKE_FPS_CAP, nil, true
-local lite, hide3d = MONKE_LITE, MONKE_HIDE_3D
-
--- Lite mode: the lowest graphics Roblox has, no shadows, no effects. Each step on its own,
--- because not every executor may do all of them.
-local function lighten()
-  if hide3d then pcall(function() game:GetService("RunService"):Set3dRenderingEnabled(false) end) end
-  if not lite then return end
-  pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
-  local lighting = game:GetService("Lighting")
-  pcall(function() lighting.GlobalShadows = false end)
-  pcall(function()
-    local water = workspace.Terrain
-    water.WaterWaveSize, water.WaterWaveSpeed, water.WaterReflectance = 0, 0, 0
-  end)
-  pcall(function() sethiddenproperty(workspace.Terrain, "Decoration", false) end)
-  local effects = { ParticleEmitter = true, Trail = true, Beam = true, Smoke = true, Fire = true, Sparkles = true }
-  local function off(v)
-    if effects[v.ClassName] or v:IsA("PostEffect") then pcall(function() v.Enabled = false end) end
-  end
-  for _, root in ipairs({ workspace, lighting }) do
-    root.DescendantAdded:Connect(off)
-    for i, v in ipairs(root:GetDescendants()) do
-      off(v)
-      if i % 2000 == 0 then task.wait() end
-    end
-  end
-end
 
 -- Measures the FPS the game really runs at and keeps it at `cap`, if there is one. A way that
 -- does not slow it down is followed by the next one.
@@ -1286,7 +1259,6 @@ local function beat()
   if not limiting then
     limiting = true
     task.spawn(limit, Players.LocalPlayer.Name)
-    task.spawn(lighten)
   end
   local counter = 0
   while true do
@@ -1328,12 +1300,9 @@ while true do
 end
 "#;
 
-/// [`HEARTBEAT_LUA`] with the FPS cap (0 leaves the FPS alone) and Lite mode from the settings.
-fn heartbeat_lua(cap: u32, lite: bool, hide_3d: bool) -> String {
-    HEARTBEAT_LUA
-        .replace("MONKE_FPS_CAP", &cap.to_string())
-        .replace("MONKE_LITE", &lite.to_string())
-        .replace("MONKE_HIDE_3D", &hide_3d.to_string())
+/// [`HEARTBEAT_LUA`] with the FPS cap (0 leaves the FPS alone) from the settings.
+fn heartbeat_lua(cap: u32) -> String {
+    HEARTBEAT_LUA.replace("MONKE_FPS_CAP", &cap.to_string())
 }
 
 fn b64(input: &str) -> String {
@@ -1465,7 +1434,7 @@ pub fn install_heartbeat_script(cfg: &Config, pad_code: &str) -> Result<usize, S
     let dirs = parse_autoexec(&run_script(cfg, pad_code, &find_autoexec(&client_dirs(cfg)))?)?;
     *EXECUTORS.lock().unwrap_or_else(|e| e.into_inner()) = homes_of(&dirs);
     let file = Config::data_dir().join("monke_heartbeat.lua");
-    std::fs::write(&file, heartbeat_lua(cfg.fps_cap(), cfg.lite, cfg.hide_3d))
+    std::fs::write(&file, heartbeat_lua(cfg.client_fps_cap))
         .map_err(|e| format!("Monke could not save the script: {e}"))?;
     let mut failed = String::new();
     let mut installed = 0;
@@ -1879,9 +1848,9 @@ pub fn launcher_step(pkg: &str) -> String {
 const FLAGS_FILE: &str = "/data/local/tmp/ClientAppSettings.json";
 const FPS_FLAG: &str = "DFIntTaskSchedulerTargetFps";
 
-/// Lite mode. All of them are on Roblox's list of flags a phone may set itself
-/// (devforum 3966569, read 2026-12-29); others are ignored.
-const LITE_FLAGS: [(&str, &str); 12] = [
+/// What Lite mode (0.12.0 to 0.14.1, removed) put into the file. Only taken out again,
+/// or a phone that had it on would keep the lowest graphics.
+const OLD_LITE_FLAGS: [(&str, &str); 12] = [
     ("DFIntDebugFRMQualityLevelOverride", "1"),
     ("DFFlagTextureQualityOverrideEnabled", "True"),
     ("DFIntTextureQualityOverride", "0"),
@@ -1896,9 +1865,9 @@ const LITE_FLAGS: [(&str, &str); 12] = [
     ("DFIntCSGLevelOfDetailSwitchingDistanceL34", "0"),
 ];
 
-/// The flags file with the FPS cap (0: without) and Lite mode's flags in it.
+/// The flags file with the FPS cap (0: without) in it.
 /// Flags someone else put there stay. `None`: nothing to change.
-fn flags_with(old: &str, cap: u32, lite: bool) -> Option<String> {
+fn flags_with(old: &str, cap: u32) -> Option<String> {
     let mut flags: serde_json::Map<String, Value> = if old.trim().is_empty() {
         Default::default()
     } else {
@@ -1911,21 +1880,19 @@ fn flags_with(old: &str, cap: u32, lite: bool) -> Option<String> {
     } else {
         flags.insert(FPS_FLAG.into(), cap.to_string().into());
     }
-    for (name, value) in LITE_FLAGS {
-        if lite {
-            flags.entry(name).or_insert_with(|| value.into());
-        } else if flags.get(name).and_then(Value::as_str) == Some(value) {
+    for (name, value) in OLD_LITE_FLAGS {
+        if flags.get(name).and_then(Value::as_str) == Some(value) {
             flags.remove(name);
         }
     }
     (flags != before).then(|| Value::Object(flags).to_string())
 }
 
-/// Puts the FPS cap and Lite mode where Roblox reads them at its next start. The script in the
+/// Puts the FPS cap where Roblox reads it at its next start. The script in the
 /// game ([`heartbeat_lua`]) sets it as well and measures the result.
 pub fn write_flags(cfg: &Config, pad_code: &str) -> Result<(), String> {
     let old = run_script(cfg, pad_code, &format!("cat {FLAGS_FILE} 2>/dev/null; true"))?;
-    let Some(new) = flags_with(&old, cfg.fps_cap(), cfg.lite) else { return Ok(()) };
+    let Some(new) = flags_with(&old, cfg.client_fps_cap) else { return Ok(()) };
     let script = if new == "{}" {
         format!("rm -f {FLAGS_FILE}; echo ok")
     } else {
@@ -2349,7 +2316,7 @@ mod tests {
 
     #[test]
     fn fps_flag_leaves_other_flags_alone() {
-        let f = |old: &str, cap| super::flags_with(old, cap, false);
+        let f = |old: &str, cap| super::flags_with(old, cap);
         assert_eq!(f("", 15).unwrap(), r#"{"DFIntTaskSchedulerTargetFps":"15"}"#);
         assert_eq!(f("", 0), None);
         assert_eq!(f(r#"{"DFIntTaskSchedulerTargetFps":"15"}"#, 15), None);
@@ -2359,18 +2326,15 @@ mod tests {
     }
 
     #[test]
-    fn lite_flags_come_and_go_without_touching_others() {
-        use super::flags_with as f;
-        let on = f(r#"{"FFlagX":"True","FIntDebugForceMSAASamples":"4"}"#, 30, true).unwrap();
-        let map: serde_json::Map<String, super::Value> = serde_json::from_str(&on).unwrap();
-        assert_eq!(map.len(), super::LITE_FLAGS.len() + 2);
-        assert_eq!(map["DFIntDebugFRMQualityLevelOverride"], "1");
-        assert_eq!(map["FIntDebugForceMSAASamples"], "4", "someone's own value stays");
-        assert_eq!(f(&on, 30, true), None, "nothing to change the second time");
-        let off: serde_json::Map<String, super::Value> = serde_json::from_str(&f(&on, 0, false).unwrap()).unwrap();
-        assert_eq!(off.len(), 2, "{off:?}");
-        // As a root command it stays far below the limit.
-        assert!(super::b64(&on).len() < 2000, "{}", super::b64(&on).len());
+    fn flags_of_the_old_lite_mode_are_taken_out() {
+        let mut map: serde_json::Map<String, super::Value> = super::OLD_LITE_FLAGS.iter().map(|(n, v)| (n.to_string(), (*v).into())).collect();
+        assert_eq!(super::flags_with(&super::Value::Object(map.clone()).to_string(), 0).unwrap(), "{}");
+        map.insert("FFlagX".into(), "True".into());
+        map.insert("FIntDebugForceMSAASamples".into(), "4".into());
+        let left: serde_json::Map<String, super::Value> =
+            serde_json::from_str(&super::flags_with(&super::Value::Object(map).to_string(), 0).unwrap()).unwrap();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert_eq!(left["FIntDebugForceMSAASamples"], "4", "someone's own value stays");
     }
 
     #[test]
@@ -2463,7 +2427,7 @@ mod tests {
         std::fs::write(dir.join("st/It's/Workspace/monke_exec_A.json"), "{}").unwrap();
         let near = run(&super::find_in(&super::homes_of(&dirs), super::NEAR, "-type f -name 'monke_exec_*.json'"));
         assert!(near.trim().ends_with("It's/Workspace/monke_exec_A.json") && near.lines().count() == 1, "{near}");
-        let text = super::heartbeat_lua(15, true, true);
+        let text = super::heartbeat_lua(15);
         let file = format!("{root}/own.lua");
         std::fs::write(&file, &text).unwrap();
         for d in &dirs {
@@ -2545,7 +2509,7 @@ mod tests {
     /// Printed for a run in a real Lua: `cargo test lua_scripts -- --nocapture`.
     #[test]
     fn lua_scripts_have_their_cap_and_are_not_queued() {
-        for lua in [super::heartbeat_lua(15, false, false), super::heartbeat_lua(0, true, true)] {
+        for lua in [super::heartbeat_lua(15), super::heartbeat_lua(0)] {
             assert!(!lua.contains("MONKE_") && !lua.contains("teleport"));
             println!("\u{1}monke_heartbeat\u{2}{lua}\u{3}");
         }
