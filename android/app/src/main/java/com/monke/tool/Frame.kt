@@ -6,8 +6,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -26,72 +25,106 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
-// The frame around every page: pages on top, clients at the left.
+// The frame around every page: a bar with the pages on top, one with the clients at the left.
+// Both float over the background.
 
-private val RAIL = 54.dp
+private val BAR = 50.dp
+private val SIDE = 54.dp
+/** From the edge of the screen to the bars and pages. */
+internal val EDGE = 14.dp
+
+private val NOTCH_W = 96.dp
+private val NOTCH_H = 70.dp
 
 @Composable
 internal fun TopBar(model: AppModel, tab: Tab, onSelect: (Tab) -> Unit) {
-    val wc = LocalWidthClass.current
-    Row(Modifier.fillMaxWidth().height(46.dp).padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.width(RAIL), contentAlignment = Alignment.Center) { Mark(40.dp) }
-        if (wc == WidthClass.Compact) {
-            Text("Monke", Modifier.weight(1f), color = Fg, fontSize = SUBTITLE, fontWeight = FontWeight.Bold, maxLines = 1)
-        } else {
-            WithMeters(Modifier.weight(1f), if (wc == WidthClass.Expanded && Style.skin.meters) model else null) {
-                Row(Modifier.horizontalScroll(rememberScrollState())) { Tab.entries.forEach { PageTab(it, it == tab) { onSelect(it) } } }
-            }
+    if (LocalWidthClass.current == WidthClass.Compact) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 9.dp).height(BAR).panel(RADIUS_BAR).padding(start = 16.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Logo(38.dp)
+            Text("Monke", Modifier.weight(1f).padding(start = 11.dp), color = Fg, fontSize = SUBTITLE, fontWeight = FontWeight.Bold, maxLines = 1)
+            StartStop(model)
         }
-        Spacer(Modifier.width(7.dp))
-        Session(model)
-        Spacer(Modifier.width(7.dp))
-        val running = model.running
-        PrimaryButton(
-            text = when (model.transition) {
-                true -> "Starting…"
-                false -> "Stopping…"
-                null -> if (running) "Stop" else "Start"
-            },
-            icon = if (running) Ico.Stop else Ico.Start, danger = running, busy = model.transition != null,
-            modifier = Modifier.semantics { contentDescription = if (running) "Stop monitoring" else "Start monitoring" },
-        ) { model.toggleMonitoring() }
+        return
+    }
+    val meters = LocalWidthClass.current == WidthClass.Expanded && Style.skin.meters
+    Layout({
+        Spacer(Modifier.panel(RADIUS_BAR))
+        Row(Modifier.horizontalScroll(rememberScrollState())) { Tab.entries.forEach { PageTab(it, it == tab) { onSelect(it) } } }
+        StartStop(model)
+        // The logo in the middle, in a notch of the page's colour.
+        Box(Modifier.size(NOTCH_W, NOTCH_H).background(Night, RoundedCornerShape(NOTCH_H / 2)), contentAlignment = Alignment.Center) { Logo(76.dp) }
+        Logo(42.dp)
+        if (meters) Meters(model)
+    }, Modifier.fillMaxWidth()) { parts, room ->
+        val any = Constraints(maxHeight = room.maxHeight)
+        val x = EDGE.roundToPx()
+        val y = 12.dp.roundToPx()
+        val high = BAR.roundToPx()
+        val gap = 12.dp.roundToPx()
+        val w = room.maxWidth
+        val bar = parts[0].measure(Constraints.fixed((w - 2 * x).coerceAtLeast(0), high))
+        val start = parts[2].measure(any)
+        val notch = parts[3].measure(any)
+        val small = parts[4].measure(any)
+        val load = parts.getOrNull(5)?.measure(any)
+        val startX = w - x - 6.dp.roundToPx() - start.width
+        // Larger words need the middle for the tabs; then a small logo goes first.
+        val wish = parts[1].maxIntrinsicWidth(high)
+        val middle = x + 8.dp.roundToPx() + wish <= (w - notch.width) / 2 && startX - gap >= (w + notch.width) / 2
+        val tabsX = if (middle) x + 8.dp.roundToPx() else x + 18.dp.roundToPx() + small.width + 6.dp.roundToPx()
+        val tabs = parts[1].measure(Constraints.fixedHeight(high).copy(maxWidth = (startX - gap - tabsX).coerceAtLeast(0)))
+        val loadX = startX - gap - (load?.width ?: 0)
+        layout(w, 74.dp.roundToPx()) {
+            fun mid(p: Placeable) = y + (high - p.height) / 2
+            bar.place(x, y)
+            if (middle) notch.place((w - notch.width) / 2, 3.dp.roundToPx()) else small.place(x + 18.dp.roundToPx(), mid(small))
+            tabs.place(tabsX, y)
+            if (load != null && loadX >= if (middle) (w + notch.width) / 2 else tabsX + tabs.width + gap) load.place(loadX, mid(load))
+            start.place(startX, mid(start))
+        }
     }
 }
 
-/** The tabs, and the meters at the end if there is room for all of them. Start and Stop always keep theirs. */
 @Composable
-private fun WithMeters(modifier: Modifier, model: AppModel?, tabs: @Composable () -> Unit) {
-    Layout({
-        tabs()
-        if (model != null) Meters(model)
-    }, modifier) { parts, room ->
-        val left = parts[0].measure(room.copy(minWidth = 0))
-        val right = parts.getOrNull(1)?.measure(Constraints(maxHeight = room.maxHeight))
-        layout(room.maxWidth, room.maxHeight) {
-            left.place(0, (room.maxHeight - left.height) / 2)
-            if (right != null && left.width + 7.dp.roundToPx() + right.width <= room.maxWidth) {
-                right.place(room.maxWidth - right.width, (room.maxHeight - right.height) / 2)
-            }
-        }
-    }
+private fun StartStop(model: AppModel) {
+    val running = model.running
+    PrimaryButton(
+        text = when (model.transition) {
+            true -> "Starting…"
+            false -> "Stopping…"
+            null -> if (running) "Stop" else "Start"
+        },
+        icon = if (running) Ico.Stop else Ico.Start, danger = running, busy = model.transition != null,
+        modifier = Modifier.heightIn(min = 38.dp).semantics { contentDescription = if (running) "Stop monitoring" else "Start monitoring" },
+    ) { model.toggleMonitoring() }
 }
 
 @Composable
@@ -99,26 +132,12 @@ private fun PageTab(t: Tab, on: Boolean, onClick: () -> Unit) {
     val line = animateFloatAsState(if (on) 1f else 0f, moving(120), label = "line")
     Box(
         Modifier.fillMaxHeight().semantics { selected = on }.press(Color.Transparent, role = Role.Tab, onClick = onClick).drawBehind {
-            val side = 11.dp.toPx()
+            val side = 10.dp.toPx()
             val w = (size.width - 2 * side) * line.value
-            if (w > 0f) drawRoundRect(
-                Brush.horizontalGradient(listOf(AccentSoft, Accent), side, size.width - side),
-                Offset((size.width - w) / 2, size.height - 6.dp.toPx()), Size(w, 2.dp.toPx()), CornerRadius(1.dp.toPx()),
-            )
-        }.padding(horizontal = 11.dp),
+            if (w > 0f) drawRoundRect(AccentSoft, Offset((size.width - w) / 2, size.height / 2 + 10.dp.toPx()), Size(w, 3.dp.toPx()), CornerRadius(1.5.dp.toPx()))
+        }.padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center,
-    ) { FitText(t.label, if (on) Fg else Fg2, TAB, fontWeight = FontWeight.SemiBold) }
-}
-
-/** How long Monke has looked after the clients. Its own function, so a tick redraws only this. */
-@Composable
-private fun Session(model: AppModel) {
-    if (!model.running) return
-    Row(Modifier.height(28.dp).background(Pill, RoundedCornerShape(RADIUS_XS)).padding(horizontal = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(Ico.Clock, Fg3, 13.dp)
-        Spacer(Modifier.width(6.dp))
-        Text(fmtSession(model.stat.uptimeSecs), color = Fg, fontSize = META, fontWeight = FontWeight.SemiBold, maxLines = 1)
-    }
+    ) { FitText(t.label, if (on) Fg else Fg3, TAB, fontWeight = FontWeight.Bold) }
 }
 
 private fun loadColor(pct: Int): Color = when {
@@ -127,79 +146,97 @@ private fun loadColor(pct: Int): Color = when {
     else -> Ok
 }
 
-/** The phone's RAM, CPU and disk in one pill. */
+/** The phone's RAM, CPU and disk. */
 @Composable
 internal fun Meters(model: AppModel, modifier: Modifier = Modifier) {
     val live = model.live
-    Row(
-        modifier.height(28.dp).background(Pill, RoundedCornerShape(RADIUS_XS)).padding(horizontal = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
-    ) {
-        listOf("RAM" to (live.ramPct10 + 5) / 10, "CPU" to live.cpuPct, "Disk" to live.diskPct).forEach { (name, pct) ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(name, color = Fg3, fontSize = MICRO, maxLines = 1)
-                Spacer(Modifier.width(5.dp))
-                Box(
-                    Modifier.width(24.dp).height(4.dp).drawBehind {
-                        val r = CornerRadius(size.height / 2)
-                        drawRoundRect(Raised, cornerRadius = r)
-                        drawRoundRect(loadColor(pct), size = size.copy(width = size.width * (pct / 100f).coerceIn(0f, 1f)), cornerRadius = r)
-                    },
-                )
-                Spacer(Modifier.width(5.dp))
-                // Room for three digits, so nothing beside it moves.
-                Text("$pct%", Modifier.widthIn(min = 27.dp), color = Fg, fontSize = MICRO, fontWeight = FontWeight.SemiBold, maxLines = 1)
-            }
-        }
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Meter("RAM", (live.ramPct10 + 5) / 10)
+        Meter("CPU", live.cpuPct)
+        Meter("Disk", live.diskPct)
     }
 }
 
-/** A client's letter with the colour of its state. */
+@Composable
+private fun Meter(name: String, pct: Int) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(name, color = Fg3, fontSize = MICRO, maxLines = 1)
+        Spacer(Modifier.width(6.dp))
+        Box(
+            Modifier.width(26.dp).height(5.dp).drawBehind {
+                val r = CornerRadius(size.height / 2)
+                drawRoundRect(Track, cornerRadius = r)
+                drawRoundRect(loadColor(pct), size = size.copy(width = size.width * (pct / 100f).coerceIn(0f, 1f)), cornerRadius = r)
+            },
+        )
+        Spacer(Modifier.width(6.dp))
+        // Room for three digits, so nothing beside it moves.
+        Text("$pct%", Modifier.widthIn(min = 27.dp), color = Fg, fontSize = MICRO, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
+}
+
+/** A client's letter on the colour of its state, like a small glossy tile. [on]: with a white ring. */
+@Composable
+internal fun Badge(letter: String, tone: Tone, size: Dp, modifier: Modifier = Modifier, on: Boolean = false) {
+    val back = Night
+    Box(
+        modifier.size(size).drawWithCache {
+            val r = CornerRadius(this.size.width * 0.32f)
+            val fill = Brush.linearGradient(
+                listOf(lerp(back, tone.color, 0.95f), lerp(back, tone.color, 0.38f)),
+                Offset(this.size.width * 0.15f, 0f), Offset(this.size.width * 0.85f, this.size.height),
+            )
+            val ring = 2.dp.toPx()
+            onDrawBehind {
+                drawRoundRect(fill, cornerRadius = r)
+                if (on) drawRoundRect(
+                    Color.White, Offset(-ring / 2, -ring / 2), Size(this.size.width + ring, this.size.height + ring), CornerRadius(r.x + ring / 2), style = Stroke(ring),
+                )
+            }
+        },
+        contentAlignment = Alignment.Center,
+    ) { FitText(letter, Fg, (size.value * 0.44f).sp, fontWeight = FontWeight.Bold, shadow = SHADOW) }
+}
+
 @Composable
 internal fun ClientTile(model: AppModel, c: Client, on: Boolean, size: Dp, choose: (String) -> Unit) {
-    val tone = toneOf(c, model.running)
-    Box(
-        Modifier.size(size).semantics { selected = on }
-            .press(if (on) ChosenHigh else Tile, role = Role.Tab, label = "Client ${c.letter}, ${c.name}, ${c.status}") { choose(c.pkg) }
-            .drawBehind {
-                val r = 3.5.dp.toPx()
-                val edge = size.toPx() / 8
-                drawCircle(tone.color, r, Offset(this.size.width - r - edge, r + edge))
-            },
-        contentAlignment = Alignment.Center,
-    ) { Text(c.letter, color = if (c.isOpen || on) Fg else Fg3, fontSize = SUBTITLE, fontWeight = FontWeight.Bold) }
+    Badge(
+        c.letter, toneOf(c, model.running), size,
+        Modifier.semantics { selected = on }.press(Color.Transparent, size * 0.32f, role = Role.Tab, label = "Client ${c.letter}, ${c.name}, ${c.status}") { choose(c.pkg) },
+        on,
+    )
 }
 
 /** Every client, one tap away from any page: down the left side, or in a row on a narrow screen. */
 @Composable
 internal fun ClientTiles(model: AppModel, opened: String?, rail: Boolean, choose: (String) -> Unit) {
     val tiles: @Composable () -> Unit = {
-        model.clients.forEach { c -> ClientTile(model, c, c.pkg == opened, if (rail) 40.dp else 38.dp, choose) }
+        model.clients.forEach { c -> key(c.pkg) { ClientTile(model, c, c.pkg == opened, 36.dp, choose) } }
     }
     if (rail) {
-        Column(Modifier.width(RAIL).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(Modifier.padding(start = EDGE, bottom = 12.dp).width(SIDE).fillMaxHeight().panel(RADIUS_BAR), horizontalAlignment = Alignment.CenterHorizontally) {
             Column(
-                Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
-                Arrangement.spacedBy(7.dp), Alignment.CenterHorizontally,
+                Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 13.dp),
+                Arrangement.spacedBy(12.dp), Alignment.CenterHorizontally,
             ) { tiles() }
-            FitText("v${model.versionName}", Fg3, MICRO, Modifier.padding(start = 4.dp, end = 4.dp, bottom = 9.dp))
+            FitText("v${model.versionName}", Fg3, 10.sp, Modifier.padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 11.dp))
         }
     } else if (model.clients.isNotEmpty()) {
         Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
-            Arrangement.spacedBy(7.dp),
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 14.dp, end = 14.dp, top = 2.dp, bottom = 9.dp),
+            Arrangement.spacedBy(10.dp),
         ) { tiles() }
     }
 }
 
 @Composable
 internal fun BottomNav(tab: Tab, onSelect: (Tab) -> Unit) {
-    Row(Modifier.fillMaxWidth().height(54.dp).background(Chrome).padding(horizontal = 6.dp, vertical = 5.dp)) {
+    Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 10.dp).height(56.dp).panel(RADIUS_BAR).padding(5.dp)) {
         Tab.entries.forEach { t ->
             val on = t == tab
             Column(
                 Modifier.weight(1f).fillMaxHeight().semantics { selected = on }
-                    .press(if (on) Chosen else Color.Transparent, role = Role.Tab) { onSelect(t) }.padding(horizontal = 4.dp),
+                    .press(if (on) Chosen else Color.Transparent, RADIUS_BAR, role = Role.Tab) { onSelect(t) }.padding(horizontal = 6.dp),
                 Arrangement.Center, Alignment.CenterHorizontally,
             ) {
                 Icon(t.icon, if (on) AccentSoft else Fg3, 19.dp)
@@ -223,8 +260,8 @@ internal fun NoticeHost(model: AppModel, modifier: Modifier) {
     AnimatedVisibility(n != null, modifier, fadeIn(moving(120)), fadeOut(moving(120))) {
         val shown = n ?: return@AnimatedVisibility
         Row(
-            Modifier.padding(horizontal = 12.dp).widthIn(max = 560.dp).clip(RoundedCornerShape(RADIUS_SM))
-                .press(Raised, label = null) { model.notice = null }.padding(horizontal = 14.dp, vertical = 10.dp),
+            Modifier.padding(horizontal = 12.dp).widthIn(max = 560.dp)
+                .press(ButtonFace, label = null) { model.notice = null }.padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(if (shown.error) Ico.Alert else Ico.Check, if (shown.error) Err else Ok, 16.dp)

@@ -1,6 +1,5 @@
 package com.monke.tool
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,11 +11,9 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -32,15 +29,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -69,6 +75,8 @@ internal data class Look(
     val wordTimer: TimerBase? = null,
     /** The countdown that belongs to [more]. */
     val moreTimer: TimerBase? = null,
+    /** [more] explains [word] and belongs beside it; else it is about something else. */
+    val explains: Boolean = false,
 ) {
     val timer: TimerBase? get() = wordTimer ?: moreTimer
     val line: Color get() = if (tone != Tone.Bad && moreColor == Warn) Warn else tone.color
@@ -78,9 +86,9 @@ internal data class Look(
 internal fun AppModel.lookOf(c: Client, live: Boolean = false): Look {
     val tone = toneOf(c, running)
     val a = accounts.find { it.pkg == c.pkg } ?: return when {
-        !c.open -> Look("Closed", tone, "Nobody is signed in")
-        live || showPictures -> Look("Not signed in", tone, "Tap the picture to sign in")
-        else -> Look("Not signed in", tone, "Tap ${c.letter} to sign in")
+        !c.open -> Look("Closed", tone, "Nobody is signed in", explains = true)
+        live -> Look("Not signed in", tone, "Sign in on the picture", explains = true)
+        else -> Look("Not signed in", tone, "Tap to sign in", explains = true)
     }
     val timer = timerBases[a.user]
     val execMissing = execCheck && a.exec.isNotEmpty() && a.exec != "loaded"
@@ -101,7 +109,7 @@ internal fun AppModel.lookOf(c: Client, live: Boolean = false): Look {
         execCheck && a.exec == "loaded" -> "Executor loaded" to Fg3
         else -> "" to Fg3
     }
-    return Look(word, tone, more, color, timer.takeIf { !forExec }, timer.takeIf { forExec && execMissing && !c.outside })
+    return Look(word, tone, more, color, timer.takeIf { !forExec }, timer.takeIf { forExec && execMissing && !c.outside }, explains = tone == Tone.Bad && !c.outside && !execMissing)
 }
 
 // ---- actions ---------------------------------------------------------------
@@ -133,7 +141,7 @@ private fun actionsOf(c: Client): List<Action> {
 
 /** All buttons of a client, below each other or in a grid. */
 @Composable
-internal fun Actions(model: AppModel, c: Client, fontSize: TextUnit, height: Dp, gap: Dp, columns: Int = 1) {
+internal fun Actions(model: AppModel, c: Client, fontSize: TextUnit, height: Dp, gap: Dp, columns: Int = 1, face: Face = ButtonFace) {
     val (armed, confirm) = rememberConfirm()
     val doing = model.pending[c.pkg]
     val buttons = actionsOf(c).map<Action, @Composable (Modifier) -> Unit> { a ->
@@ -145,7 +153,7 @@ internal fun Actions(model: AppModel, c: Client, fontSize: TextUnit, height: Dp,
             GroupButton(
                 if (sure) a.asks else a.label, a.icon, fontSize, m.height(height),
                 if (a.danger || sure) Err else Fg, busy || doing == null && a.enabled, busy,
-                start = columns == 1, main = a.main,
+                start = columns == 1, main = a.main, face = face,
             ) { if (!a.ask || confirm(key)) model.act(c.pkg, c.name, a.label, a.call) }
         }
     }
@@ -155,59 +163,69 @@ internal fun Actions(model: AppModel, c: Client, fontSize: TextUnit, height: Dp,
 // ---- the page --------------------------------------------------------------
 
 private val CARD_GAP = 9.dp
+/** Room for the words, a strip of the picture and two rows of buttons. */
+private val CARD_LEAST = 192.dp
 
 @Composable
 internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
-    // The fps change all the time; TimeLine reads them itself.
     val first = Style.skin.troubleFirst
+    // The fps change all the time; TimeLine reads them itself.
     val clients = model.watch(first) {
         val all = clients.map { it.copy(fps = 0) }
         if (first) all.sortedBy { if (toneOf(it, running) == Tone.Bad) 0 else 1 } else all
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        Head(model)
-        Spacer(Modifier.height(9.dp))
-        Problems(model)
-        Found(model)
-        if (clients.isEmpty()) {
-            Card(Modifier.fillMaxWidth()) {
-                Text("No Roblox client found on this phone. Install Roblox or a clone of it, then scan the phone.", color = Fg2, fontSize = BODY, lineHeight = 18.sp)
-                Spacer(Modifier.height(12.dp))
-                PrimaryButton(if (model.scanning) "Scanning…" else "Scan phone", Ico.Scan, danger = false, busy = model.scanning) { model.scan() }
-            }
-        } else {
-            val compact = LocalWidthClass.current == WidthClass.Compact
-            BoxWithConstraints(Modifier.fillMaxWidth()) {
+    val wc = LocalWidthClass.current
+    val compact = wc == WidthClass.Compact
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val room = maxHeight - (if (wc == WidthClass.Expanded) 42.dp else 82.dp) - 12.dp
+        val wide = maxWidth
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+            Head(model)
+            Spacer(Modifier.height(8.dp))
+            Problems(model)
+            Found(model)
+            if (clients.isEmpty()) {
+                Card(Modifier.fillMaxWidth()) {
+                    Text("No Roblox client found on this phone. Install Roblox or a clone of it, then scan the phone.", color = Fg2, fontSize = BODY, lineHeight = 18.sp)
+                    Spacer(Modifier.height(12.dp))
+                    PrimaryButton(if (model.scanning) "Scanning…" else "Scan phone", Ico.Scan, danger = false, busy = model.scanning) { model.scan() }
+                }
+            } else {
                 val wanted = Style.skin.columns
                 val columns = when {
-                    // Never so many that a card has no room for its picture.
-                    wanted > 0 -> minOf(wanted, ((maxWidth + CARD_GAP) / (200.dp + CARD_GAP)).toInt().coerceAtLeast(1))
+                    // Never so many that the buttons have no room for their words.
+                    wanted > 0 -> minOf(wanted, ((wide + CARD_GAP) / (200.dp + CARD_GAP)).toInt().coerceAtLeast(1))
                     compact -> 1
-                    clients.size >= 5 && maxWidth >= 280.dp * 3 + CARD_GAP * 2 -> 3
+                    clients.size >= 5 && wide >= 270.dp * 3 + CARD_GAP * 2 -> 3
                     else -> 2
                 }
-                // Two rows of two fit on a landscape phone only with a smaller picture.
-                val picture = if (wanted == 0 && columns == 2 && clients.size > 2) 176.dp else Dp.Infinity
-                val beside = columns == 1 && !compact
+                // Up to two rows share the page's height, but a card is never higher than its picture.
+                val rows = (clients.size + columns - 1) / columns
+                val shape = (wide - CARD_GAP * (columns - 1)) / columns * (9f / 16f)
+                val height = when {
+                    !model.showPictures -> CARD_LEAST - 44.dp
+                    compact || rows > 2 -> shape.coerceIn(CARD_LEAST, 260.dp)
+                    else -> minOf((room - CARD_GAP * (rows - 1)) / rows, maxOf(shape, CARD_LEAST + 8.dp)).coerceAtLeast(CARD_LEAST)
+                }
                 val cards = clients.map<Client, @Composable (Modifier) -> Unit> { c ->
-                    { m -> key(c.pkg) { ClientCard(model, c, picture, beside, m) { open(c.pkg) } } }
+                    { m -> key(c.pkg) { ClientCard(model, c, m.height(height)) { open(c.pkg) } } }
                 }
                 Grid(columns, cards, CARD_GAP)
             }
+            Spacer(Modifier.height(12.dp))
         }
-        Spacer(Modifier.height(8.dp))
     }
 }
 
-/** How many are in the game, and what to know or do about it. */
+/** How many are in the game, and what to do if there is nobody. */
 private fun AppModel.headline(): Pair<String, String> {
     val total = accounts.size
     if (total == 0) return "No accounts yet" to "Sign in to Roblox in a client and Monke adds it here."
     val inGame = accounts.count { toneOf(it.status, running) == Tone.Ok }
     return "$inGame of $total in game" to when {
         !running -> "Monitoring is off"
-        stat.rejoins == 0 -> "No rejoins yet"
-        else -> "${stat.rejoins} ${if (stat.rejoins == 1) "rejoin" else "rejoins"} since the start"
+        !stat.running -> "Starting…"
+        else -> "${fmtSession(stat.uptimeSecs)}, ${if (stat.rejoins == 0) "no" else stat.rejoins} ${if (stat.rejoins == 1) "rejoin" else "rejoins"}"
     }
 }
 
@@ -216,10 +234,10 @@ private fun Head(model: AppModel) {
     val wc = LocalWidthClass.current
     val buttons = allActions(model)
     if (wc == WidthClass.Expanded) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Headline(model, Modifier.weight(1f).padding(end = 12.dp))
-            // A fixed width: "Sure?" must not move the buttons under the finger.
-            Box(Modifier.width(469.dp)) { Grid(4, buttons, 7.dp) }
+        Row(Modifier.fillMaxWidth().height(34.dp), Arrangement.spacedBy(7.dp), Alignment.CenterVertically) {
+            Headline(model, Modifier.weight(1f).padding(end = 5.dp))
+            // Fixed widths: "Sure?" must not move the buttons under the finger.
+            buttons.zip(listOf(98.dp, 98.dp, 116.dp, 112.dp)).forEach { (button, width) -> button(Modifier.width(width)) }
         }
         return
     }
@@ -237,13 +255,11 @@ private fun Head(model: AppModel) {
     }
 }
 
+/** Its own function, so the running time redraws only this. */
 @Composable
 private fun Headline(model: AppModel, modifier: Modifier) {
     val (title, sub) = model.watch { headline() }
-    Column(modifier) {
-        FitText(title, Fg, PAGE, fontWeight = FontWeight.Bold, lineHeight = 26.sp)
-        Text(sub, color = Fg3, fontSize = META, lineHeight = 15.sp)
-    }
+    TitleLine(title, sub, modifier)
 }
 
 /** The buttons for all clients, for the caller to arrange. */
@@ -317,32 +333,69 @@ private fun Found(model: AppModel) {
 
 // ---- a card ----------------------------------------------------------------
 
-/** What the client shows, or why there is nothing to see. [live] can be used, too. */
+/** The opened client's screen, or why there is nothing to see. */
 @Composable
-internal fun Picture(model: AppModel, c: Client, modifier: Modifier, live: Boolean = false) {
+internal fun Picture(model: AppModel, c: Client, modifier: Modifier) {
     val screen = Screens.all[c.pkg]
-    val doing = model.pending[c.pkg]
-    val still = Screens.pictures[c.pkg]
     // A client that runs shows its screen; a closed one gets the dark placeholder.
     val inside = c.open && !c.outside
-    Box(modifier.aspectRatio(16f / 9f).clipToBounds().background(Night), contentAlignment = Alignment.Center) {
-        if (inside && still != null) Image(still, null, Modifier.fillMaxSize(), contentScale = if (wide(still.width, still.height)) ContentScale.FillBounds else ContentScale.Fit)
-        if (inside && live && screen != null) LiveView(c.pkg, screen, Modifier.fillMaxSize())
-        if (doing == null && (!inside || still == null && !live)) when {
-            c.outside -> Text("On the phone’s own screen", color = Fg3, fontSize = META, lineHeight = 15.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 12.dp))
-            c.isOpen -> Spinner(Fg3, 22.dp)
-            else -> Icon(Ico.Picture, Raised, 28.dp)
+    Box(modifier.aspectRatio(16f / 9f).clipToBounds().background(Style.skin.ground.fade), contentAlignment = Alignment.Center) {
+        if (inside) Box(Modifier.fillMaxSize().still(c.pkg, fill = false))
+        if (inside && screen != null) LiveView(c.pkg, screen, Modifier.fillMaxSize())
+        Instead(model, c, model.pending[c.pkg], nothing = !inside, 72.dp)
+    }
+}
+
+/** What there is when a client shows nothing, and what is being done to it. */
+@Composable
+private fun Instead(model: AppModel, c: Client, doing: String?, nothing: Boolean, logo: Dp) {
+    if (doing != null) {
+        Row(Modifier.face(ButtonFace, RADIUS_SM).padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Spinner(Fg2)
+            Spacer(Modifier.width(8.dp))
+            FitText(doing, Fg, META)
         }
-        if (doing != null) {
-            Row(
-                Modifier.background(Chrome, RoundedCornerShape(RADIUS_SM)).padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Spinner(Fg2)
-                Spacer(Modifier.width(8.dp))
-                FitText(doing, Fg, META)
-            }
-        }
+    } else if (nothing) when {
+        c.outside -> Text("On the phone’s own screen", color = Fg2, fontSize = META, lineHeight = 15.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 12.dp))
+        c.isOpen -> Spinner(toneOf(c, model.running).color, 22.dp)
+        else -> Logo(logo, ghost = Color.White.copy(alpha = 0.1f))
+    }
+}
+
+/**
+ * The last small picture of a client. A new one only draws this again, nothing is made or measured
+ * anew. [fill]: all of the space, what sticks out is cut off; else pictures of another shape than
+ * 16:9 are shown whole.
+ */
+private fun Modifier.still(pkg: String, fill: Boolean) = drawBehind {
+    val p = Screens.pictures[pkg] ?: return@drawBehind
+    val x = size.width / p.width
+    val y = size.height / p.height
+    val even = if (fill) maxOf(x, y) else minOf(x, y)
+    val squeeze = !fill && wide(p.width, p.height)
+    val w = (p.width * if (squeeze) x else even).roundToInt()
+    val h = (p.height * if (squeeze) y else even).roundToInt()
+    clipRect {
+        drawImage(p, dstOffset = IntOffset((size.width.roundToInt() - w) / 2, (size.height.roundToInt() - h) / 2), dstSize = IntSize(w, h), filterQuality = FilterQuality.Low)
+    }
+}
+
+/** Dark behind the words at the top and the buttons at the bottom, or at one side. */
+private fun Modifier.fades(dark: Color, buttons: CardButtons) = drawWithCache {
+    fun a(alpha: Float) = dark.copy(alpha = alpha)
+    val high = 64.dp.toPx()
+    val top = Brush.verticalGradient(0f to a(0.72f), 0.55f to a(0.5f), 1f to a(0f), endY = high)
+    val low = if (buttons == CardButtons.Bottom) 104.dp.toPx() else 34.dp.toPx()
+    val from = size.height - low
+    val bottom = if (buttons == CardButtons.Bottom) Brush.verticalGradient(0f to a(0f), 0.26f to a(0.65f), 0.52f to a(0.9f), 1f to a(1f), startY = from, endY = size.height)
+    else Brush.verticalGradient(0f to a(0f), 1f to a(0.8f), startY = from, endY = size.height)
+    val beside = 136.dp.toPx()
+    val left = buttons == CardButtons.Left
+    val side = Brush.horizontalGradient(0f to a(0.92f), 0.75f to a(0.8f), 1f to a(0f), startX = if (left) 0f else size.width, endX = if (left) beside else size.width - beside)
+    onDrawBehind {
+        drawRect(top, size = size.copy(height = high))
+        drawRect(bottom, Offset(0f, from), size.copy(height = low))
+        if (buttons != CardButtons.Bottom) drawRect(side, Offset(if (left) 0f else size.width - beside, 0f), size.copy(width = beside))
     }
 }
 
@@ -359,124 +412,117 @@ internal fun CountdownBar(model: AppModel, look: Look, modifier: Modifier) {
     })
 }
 
-/** Picture and words on one side, every button on the other. */
+/** The client's picture fills the card; words are on its top, every button on its lower part. */
 @Composable
-private fun ClientCard(model: AppModel, c: Client, pictureMax: Dp, beside: Boolean, modifier: Modifier, open: () -> Unit) {
+private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () -> Unit) {
     val look = model.watch(c) { lookOf(c) }
-    // Only what is closed on purpose sits back. The panel gets darker and not the words, so they stay readable.
+    // What is closed on purpose sits back. Its light gets weaker and not the words, so they stay readable.
     val back = model.dimClosed && !c.isOpen && look.tone == Tone.Idle
-    val canOpen = c.open && !c.outside
-    val label = "Open client ${c.letter} large"
-    Row(
-        // As high as six buttons, so all cards of a row are equal.
-        modifier.clip(RoundedCornerShape(RADIUS)).background(if (back) Panel.copy(alpha = Panel.alpha * 0.63f) else Panel).padding(9.dp).heightIn(min = 176.dp),
+    val skin = Style.skin
+    val doing = model.pending[c.pkg]
+    val round = RADIUS_CARD
+    val shown = model.showPictures && c.open && !c.outside
+    // Not the picture itself, only whether there is one.
+    val has by remember(c.pkg) { derivedStateOf { Screens.pictures.containsKey(c.pkg) } }
+    val pictured = shown && has
+    val side = skin.buttons != CardButtons.Bottom
+    val buttonsW = 100.dp
+    Box(
+        // Its own layer: a new picture or a turning spinner draws this card again, not the page.
+        modifier.fillMaxWidth().graphicsLayer()
+            .press(skin.ground.card, round, enabled = c.open && !c.outside, label = "Open client ${c.letter} large", onClick = open)
+            .clip(RoundedCornerShape(round)).glow(look.tone.color.copy(alpha = if (back) 0.5f else 1f), round)
+            .then(if (pictured) Modifier.still(c.pkg, fill = true).fades(skin.ground.fade, skin.buttons) else Modifier),
     ) {
-        val left = Style.skin.buttonsLeft
-        val buttons = @Composable { Box(Modifier.width(98.dp)) { Actions(model, c, MICRO, height = 26.dp, gap = 4.dp) } }
-        if (left) {
-            buttons()
-            Spacer(Modifier.width(8.dp))
+        val aside = when (skin.buttons) {
+            CardButtons.Bottom -> Modifier
+            CardButtons.Left -> Modifier.padding(start = buttonsW + 8.dp)
+            CardButtons.Right -> Modifier.padding(end = buttonsW + 8.dp)
         }
-        val picture = @Composable { size: Modifier ->
-            if (model.showPictures) {
-                Box(
-                    size
-                        .press(Night, radius = RADIUS_XS, enabled = canOpen, label = label, onClick = open).clip(RoundedCornerShape(RADIUS_XS)),
-                ) {
-                    Picture(model, c, Modifier.fillMaxWidth())
-                    Box(
-                        Modifier.padding(5.dp).size(19.dp).background(Night.copy(alpha = 0.8f), RoundedCornerShape(6.dp)),
-                        contentAlignment = Alignment.Center,
-                    ) { Text(c.letter, color = Fg, fontSize = META, lineHeight = 14.sp, fontWeight = FontWeight.Bold) }
-                    CountdownBar(model, look, Modifier.align(Alignment.BottomStart))
-                }
-            } else {
-                Box(Modifier.size(34.dp).press(Raised, enabled = canOpen, label = label, onClick = open), contentAlignment = Alignment.Center) {
-                    Text(c.letter, color = if (canOpen) Fg else Fg3, fontSize = SUBTITLE, fontWeight = FontWeight.Bold)
-                }
-            }
+        if (model.showPictures) Box(Modifier.fillMaxSize().then(aside).padding(top = 48.dp, bottom = if (side) 30.dp else 92.dp), contentAlignment = Alignment.Center) {
+            Instead(model, c, doing, nothing = !pictured, 50.dp)
         }
-        val words = @Composable {
-            FitText(c.name, if (back || c.user == null) Fg2 else Fg, BODY, fontWeight = FontWeight.Bold, lineHeight = 16.sp)
-            State(model, look)
-            TimeLine(model, c.pkg, MICRO)
-            More(model, look, MICRO)
-            if (Style.skin.appNames) {
-                Spacer(Modifier.height(2.dp))
-                AppName(c.pkg)
-            }
-        }
-        if (beside) {
-            picture(Modifier.weight(1f))
-            Column(Modifier.weight(1f).padding(horizontal = 14.dp)) { words() }
-        } else {
+        Row(Modifier.then(aside).padding(start = 10.dp, end = 10.dp, top = 10.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
+            Badge(c.letter, look.tone, 34.dp)
             Column(Modifier.weight(1f)) {
-                picture(Modifier.widthIn(max = pictureMax).fillMaxWidth())
-                Spacer(Modifier.height(4.dp))
-                words()
+                FitText(c.name, Fg, BODY, fontWeight = FontWeight.Bold, lineHeight = 17.sp, shadow = SHADOW)
+                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Timed(model, look.word, look.wordTimer, look.tone.word, META, FontWeight.SemiBold, SHADOW)
+                    if (!side) {
+                        TimeLine(model, c.pkg, MICRO, Fg, SHADOW)
+                        if (look.explains) More(model, look, MICRO, Fg, SHADOW)
+                    }
+                }
+                // Beside the buttons there is no room for all of it in one line.
+                if (side) {
+                    TimeLine(model, c.pkg, MICRO, Fg, SHADOW)
+                    if (look.explains) More(model, look, MICRO, Fg, SHADOW)
+                }
             }
         }
-        if (!left) {
-            Spacer(Modifier.width(8.dp))
-            buttons()
+        Column(Modifier.align(Alignment.BottomStart).then(aside).padding(start = 10.dp, end = 10.dp, bottom = 11.dp)) {
+            Row(Modifier.fillMaxWidth().padding(start = 2.dp, end = 3.dp, bottom = if (side) 0.dp else 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f).padding(end = 8.dp)) {
+                    if (!look.explains) More(model, look, MICRO, if (look.moreColor == Fg3) Fg else look.moreColor, SHADOW)
+                }
+                if (skin.appNames) FitText(appName(c.pkg), Fg, MICRO, fontWeight = FontWeight.SemiBold, lineHeight = 14.sp, shadow = SHADOW)
+            }
+            if (!side) Actions(model, c, MICRO, height = 28.dp, gap = 5.dp, columns = 3, face = skin.ground.glass)
         }
+        if (side) Box(
+            Modifier.align(if (skin.buttons == CardButtons.Left) Alignment.CenterStart else Alignment.CenterEnd).padding(horizontal = 10.dp).width(buttonsW - 2.dp),
+        ) { Actions(model, c, MICRO, height = if (model.showPictures) 26.dp else 20.dp, gap = if (model.showPictures) 4.dp else 2.dp, face = skin.ground.glass) }
+        CountdownBar(model, look, Modifier.align(Alignment.BottomStart))
     }
 }
 
-/** Which app the client is: its name on the phone, like "Astral [A]", and its package. */
+/** package -> name, for as long as Monke runs. Main thread. */
+private val appNames = HashMap<String, String>()
+
+/** The client's app as the phone calls it, like "Astral [A]"; its package if it has no name. */
 @Composable
-private fun AppName(pkg: String) {
+internal fun appName(pkg: String): String {
     val apps = LocalContext.current.packageManager
-    // Reads the app's own file, so not on the screen's thread.
-    val name by produceState("", pkg) {
-        value = withContext(Dispatchers.IO) {
+    // Reads the app's own file, so not on the screen's thread, and only once.
+    return produceState(appNames[pkg].orEmpty(), pkg) {
+        if (value.isEmpty()) value = withContext(Dispatchers.IO) {
             runCatching { apps.getApplicationInfo(pkg, 0).loadLabel(apps).toString().trim() }.getOrDefault("")
-        }
-    }
-    if (name.isNotEmpty() && name != pkg) FitText(name, Fg2, MICRO, fontWeight = FontWeight.SemiBold, lineHeight = 13.sp)
-    FitText(pkg, Fg3, MICRO, lineHeight = 13.sp)
+        }.ifEmpty { pkg }.also { appNames[pkg] = it }
+    }.value
 }
 
 // ---- words about a client, each redrawn on its own --------------------------
 
-/** The state's dot and word in its colour. */
+/** The state's word in its colour. */
 @Composable
-internal fun State(model: AppModel, look: Look) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Dot(look.tone.color)
-        Spacer(Modifier.width(6.dp))
-        Timed(model, look.word, look.wordTimer, look.tone.color, META, FontWeight.SemiBold)
-    }
-}
+internal fun State(model: AppModel, look: Look) = Timed(model, look.word, look.wordTimer, look.tone.word, META, FontWeight.SemiBold)
 
 /** What else there is to say, if anything. */
 @Composable
-internal fun More(model: AppModel, look: Look, fontSize: TextUnit) {
-    if (look.more.isNotEmpty()) Timed(model, look.more, look.moreTimer, look.moreColor, fontSize)
+internal fun More(model: AppModel, look: Look, fontSize: TextUnit, color: Color = look.moreColor, shadow: Shadow? = null) {
+    if (look.more.isNotEmpty()) Timed(model, look.more, look.moreTimer, color, fontSize, if (shadow != null) FontWeight.SemiBold else null, shadow)
 }
 
 @Composable
-private fun Timed(model: AppModel, text: String, timer: TimerBase?, color: Color, fontSize: TextUnit, weight: FontWeight? = null) {
+private fun Timed(model: AppModel, text: String, timer: TimerBase?, color: Color, fontSize: TextUnit, weight: FontWeight? = null, shadow: Shadow? = null) {
     FitText(
         if (timer == null) text else "$text, ${model.secondsLeft(timer)}s left",
-        color, fontSize, fontWeight = weight, lineHeight = if (fontSize == MICRO) 13.sp else 14.sp,
+        color, fontSize, fontWeight = weight, lineHeight = if (fontSize == MICRO) 14.sp else 15.sp, shadow = shadow,
     )
 }
 
 /** Time in game and what the game runs at. */
 @Composable
-internal fun TimeLine(model: AppModel, pkg: String, fontSize: TextUnit) {
-    val a = model.accounts.find { it.pkg == pkg } ?: return
-    val time = shortTime(a.uptime)
-    val fps = if (a.open) a.fps else 0
+internal fun TimeLine(model: AppModel, pkg: String, fontSize: TextUnit, color: Color = Fg3, shadow: Shadow? = null) {
+    val (time, fps) = model.watch(pkg) { accounts.find { it.pkg == pkg }?.let { shortTime(it.uptime) to if (it.open) it.fps else 0 } ?: ("" to 0) }
     if (time.isEmpty() && fps <= 0) return
-    val height = if (fontSize == MICRO) 13.sp else 14.sp
+    val height = if (fontSize == MICRO) 14.sp else 15.sp
     Row {
-        if (time.isNotEmpty()) FitText(if (fps > 0) "$time, " else time, Fg3, fontSize, lineHeight = height)
+        if (time.isNotEmpty()) FitText(if (fps > 0) "$time, " else time, color, fontSize, lineHeight = height, shadow = shadow)
         if (fps > 0) {
             // A capped client is fine when it reaches its cap.
             val good = if (model.fpsCap > 0) minOf(24, model.fpsCap * 4 / 5) else 24
-            FitText("$fps fps", if (fps >= good) Ok else if (fps >= good / 2) Warn else Err, fontSize, fontWeight = FontWeight.Medium, lineHeight = height)
+            FitText("$fps fps", if (fps >= good) Ok else if (fps >= good / 2) Warn else Err, fontSize, fontWeight = FontWeight.SemiBold, lineHeight = height, shadow = shadow)
         }
     }
 }

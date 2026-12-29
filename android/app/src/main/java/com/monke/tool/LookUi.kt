@@ -39,11 +39,12 @@ internal const val LITE_FPS = 30
 
 /** Whole looks to start from. They change colours, background and corners, never sizes or what is shown. */
 private enum class Preset(val label: String, val skin: Skin) {
-    Night("Night", Skin()),
-    Ocean("Ocean", Skin(AccentColor.Blue, Backdrop.Waves, Ground.Ocean, round = 130)),
+    Monke("Monke", Skin()),
+    Night("Night", Skin(AccentColor.Violet, Backdrop.Leaves, Ground.Night)),
+    Ocean("Ocean", Skin(AccentColor.Blue, Backdrop.Waves, Ground.Ocean)),
     Jungle("Jungle", Skin(AccentColor.Green, Backdrop.Leaves, Ground.Jungle)),
     Ember("Ember", Skin(AccentColor.Orange, Backdrop.Hills, Ground.Ember)),
-    Berry("Berry", Skin(AccentColor.Pink, Backdrop.Bubbles, Ground.Berry, round = 170)),
+    Berry("Berry", Skin(AccentColor.Pink, Backdrop.Bubbles, Ground.Berry, round = 120)),
     Space("Space", Skin(AccentColor.Violet, Backdrop.Stars, Ground.Black, panel = 85)),
     Banana("Banana", Skin(AccentColor.Banana, Backdrop.Squares, Ground.Graphite, round = 50)),
     Black("Black", Skin(AccentColor.Teal, Backdrop.Plain, Ground.Black, round = 60, panel = 100));
@@ -57,9 +58,11 @@ internal fun LookSettings(model: AppModel, skin: Skin, pick: (Skin) -> Unit, car
     val (armed, confirm) = rememberConfirm()
     val stack = narrow()
 
+    val now = partsSoFar(5, first = 1, step = 1)
     Title("Themes", "A look to start from. Change anything below.")
     ListCard { Tiles(Preset.entries, { it.on(skin) == skin }, { it.label }, { pick(it.on(skin)) }) { p -> Sample(p.skin) } }
 
+    if (now < 2) return
     Title("Colours")
     ListCard {
         SettingRow("Ground", "Panels, buttons and the page behind them", stack) {
@@ -75,6 +78,7 @@ internal fun LookSettings(model: AppModel, skin: Skin, pick: (Skin) -> Unit, car
         }
     }
 
+    if (now < 3) return
     Title("Background")
     ListCard {
         Tiles(Backdrop.entries.filter { it != Backdrop.Picture }, { it == skin.backdrop }, { it.label }, { pick(skin.copy(backdrop = it)) }) { b ->
@@ -90,6 +94,7 @@ internal fun LookSettings(model: AppModel, skin: Skin, pick: (Skin) -> Unit, car
         SlideRow("Solid panels", "Lower lets the background shine through", skin.panel, 60..100, 5, "%") { pick(skin.copy(panel = it)) }
     }
 
+    if (now < 4) return
     Title("Shape and text")
     ListCard {
         SlideRow("Round corners", "0 makes everything square", skin.round, 0..200, 10, "%") { pick(skin.copy(round = it)) }
@@ -103,17 +108,18 @@ internal fun LookSettings(model: AppModel, skin: Skin, pick: (Skin) -> Unit, car
         SwitchRow("Animations", "Off is a little lighter for the phone", skin.motion) { pick(skin.copy(motion = it)) }
     }
 
+    if (now < 5) return
     Title("Clients page")
     ListCard {
         ChoiceRow("Cards in a row", "Fewer if they would get too narrow", listOf(0 to "Auto", 1 to "1", 2 to "2", 3 to "3", 4 to "4"), skin.columns) { pick(skin.copy(columns = it)) }
         Divider()
         ChoiceRow("Order of cards", "", listOf(false to "By client", true to "Problems first"), skin.troubleFirst) { pick(skin.copy(troubleFirst = it)) }
         Divider()
-        ChoiceRow("Buttons on cards", "", listOf(true to "Left", false to "Right"), skin.buttonsLeft) { pick(skin.copy(buttonsLeft = it)) }
+        ChoiceRow("Buttons on cards", "", CardButtons.entries.map { it to it.label }, skin.buttons) { pick(skin.copy(buttons = it)) }
         Divider()
         cards()
         Divider()
-        SwitchRow("App names on cards", "The name and package of each client’s app", skin.appNames) { pick(skin.copy(appNames = it)) }
+        SwitchRow("App names", "On cards and in the opened client", skin.appNames) { pick(skin.copy(appNames = it)) }
         Divider()
         SwitchRow("RAM, CPU and disk", "The meters at the top", skin.meters) { pick(skin.copy(meters = it)) }
         Divider()
@@ -154,7 +160,7 @@ private fun <T> Tiles(all: List<T>, on: (T) -> Boolean, name: (T) -> String, onP
             val chosen = on(t)
             Column(
                 Modifier.width(if (tight) 50.dp else 88.dp).semantics { selected = chosen }
-                    .press(if (chosen) ChosenHigh else Color.Transparent, role = Role.RadioButton) { onPick(t) }
+                    .press(if (chosen) Track else Color.Transparent, RADIUS_XS, role = Role.RadioButton) { onPick(t) }
                     .padding(horizontal = 2.dp, vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {

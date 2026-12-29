@@ -525,6 +525,19 @@ pub extern "system" fn Java_com_monke_tool_Native_ensureDisplay<'l>(
     jstring_out(&mut env, "")
 }
 
+/// Android runs a newly installed app interpreted for days. This has it compiled at once.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_compileApp<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
+    init_logging();
+    let out = crate::device::run_on_this_device_timeout("cmd package compile -m speed com.monke.tool 2>&1", 600);
+    let said = match out {
+        Ok(o) if o.contains("Success") => String::new(),
+        Ok(o) => o.trim().chars().take(160).collect(),
+        Err(e) => e,
+    };
+    jstring_out(&mut env, &said)
+}
+
 /// Clear display overrides back to the panel defaults.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_monke_tool_Native_resetDisplay<'l>(

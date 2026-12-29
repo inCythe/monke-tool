@@ -18,16 +18,16 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
 private enum class LogFilter(val label: String, val match: (String) -> Boolean) {
@@ -59,7 +59,7 @@ internal fun ActivityPage(model: AppModel) {
     val shown = remember(all, filter, words) { newestFirst(all.filter { filter.match(it.level) && it.msg.contains(words.trim(), ignoreCase = true) }) }
     val choices = remember(all) { LogFilter.entries.map { f -> f to "${f.label} ${all.count { f.match(it.level) }}" } }
 
-    Column(Modifier.fillMaxSize().padding(bottom = 10.dp)) {
+    Column(Modifier.fillMaxSize().padding(bottom = 12.dp)) {
         PageHeader("Activity", "Newest first. Times count from when Monke started.") {
             InlineField(words, "Search", number = false, modifier = Modifier.width(130.dp)) { words = it }
             Segments(choices, filter) { filter = it }

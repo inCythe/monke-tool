@@ -12,8 +12,8 @@ android {
         applicationId = "com.monke.tool"
         minSdk = 26
         targetSdk = 34
-        versionCode = 84
-        versionName = "0.13.1"
+        versionCode = 85
+        versionName = "0.14.0"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 

@@ -192,7 +192,7 @@ fn d_max_failures() -> u32 {
 }
 
 /// 1: ban check and memory limit off (2026-12-27).
-const DEFAULTS_REV: u32 = 1;
+const DEFAULTS_REV: u32 = 2;
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
@@ -270,6 +270,8 @@ pub struct Config {
     pub launch_in_game_delay_s: u64,
     /// Milliseconds between card picture updates; 0 stops them.
     pub card_refresh_ms: u64,
+    /// New card pictures as soon as there are any, instead of `card_refresh_ms`.
+    pub card_live: bool,
     /// FPS cap of every client; 0 leaves it alone.
     pub client_fps_cap: u32,
     /// Lite mode: Roblox draws as little as it can, see [`Config::fps_cap`],
@@ -316,6 +318,9 @@ pub struct Config {
 pub const LITE_FPS: u32 = 30;
 pub const LITE_HEIGHT: u32 = 360;
 
+/// Accent and background of a new Monke.
+const NEW_LOOK: (&str, &str) = ("mango", "logo");
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -354,6 +359,7 @@ impl Default for Config {
             defaults_rev: DEFAULTS_REV,
             launch_in_game_delay_s: 10,
             card_refresh_ms: 1000,
+            card_live: false,
             client_fps_cap: 0,
             lite: false,
             hide_3d: false,
@@ -362,8 +368,8 @@ impl Default for Config {
             show_card_pictures: true,
             show_countdown_bar: true,
             dim_closed_cards: true,
-            accent: "violet".to_string(),
-            background: "leaves".to_string(),
+            accent: NEW_LOOK.0.to_string(),
+            background: NEW_LOOK.1.to_string(),
             look: Default::default(),
             launch_order: "listed".to_string(),
             start_delay_s: 0,
@@ -437,6 +443,17 @@ impl Config {
         if cfg.defaults_rev < 1 {
             cfg.check_ban = false;
             cfg.low_mem_pct = 0;
+        }
+        // The look of 0.14 for whoever never chose colours of their own.
+        let own = |key: &str, usual: serde_json::Value| cfg.look.get(key).is_some_and(|v| *v != usual);
+        if cfg.defaults_rev < 2
+            && (cfg.accent == "violet" && cfg.background == "leaves")
+            && !(own("ground", "night".into()) || own("round", 100.into()) || own("panel", 95.into()))
+        {
+            (cfg.accent, cfg.background) = (NEW_LOOK.0.into(), NEW_LOOK.1.into());
+            for key in ["ground", "round", "panel"] {
+                cfg.look.remove(key);
+            }
         }
         cfg.defaults_rev = DEFAULTS_REV;
         Ok(cfg)
@@ -741,6 +758,22 @@ mod tests {
         assert_eq!((cfg.fps_cap(), cfg.screen_px()), (10, 240));
         cfg.client_fps_cap = 60;
         assert_eq!(cfg.fps_cap(), 60, "the person's own cap wins");
+    }
+
+    #[test]
+    fn the_new_look_replaces_only_the_old_usual_one() {
+        let look = |json: &str| {
+            let c = Config::parse(json).unwrap();
+            (c.accent.clone(), c.background.clone(), c.look.get("ground").is_some(), c.look.get("size").is_some())
+        };
+        let new = |size| ("mango".to_string(), "logo".to_string(), false, size);
+        assert_eq!(look(r#"{"accent":"violet","background":"leaves","defaults_rev":1}"#), new(false));
+        // What is not about colours stays.
+        assert_eq!(look(r#"{"accent":"violet","background":"leaves","look":{"ground":"night","round":100,"panel":95,"size":110},"defaults_rev":1}"#), new(true));
+        // Chosen by the person, or chosen again since then.
+        assert_eq!(look(r#"{"accent":"blue","background":"leaves","defaults_rev":1}"#).0, "blue");
+        assert_eq!(look(r#"{"accent":"violet","background":"leaves","look":{"ground":"ocean"},"defaults_rev":1}"#).0, "violet");
+        assert_eq!(look(r#"{"accent":"violet","background":"leaves","look":{"ground":"night"},"defaults_rev":2}"#).0, "violet");
     }
 
     #[test]

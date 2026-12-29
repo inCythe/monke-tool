@@ -32,6 +32,8 @@
   "exec_wait_s": 180,
   "low_mem_pct": 0,
   "client_height": 720,
+  "card_refresh_ms": 1000,
+  "card_live": false,
   "check_ban": false,
   "webhook_url": "",
   "webhook_interval_s": 300,

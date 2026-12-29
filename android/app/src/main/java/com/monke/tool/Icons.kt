@@ -3,10 +3,13 @@ package com.monke.tool
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -21,7 +24,7 @@ import androidx.compose.ui.unit.dp
  * path data so one parser handles everything; no icon font or extra
  * dependency is needed.
  */
-internal enum class Ico(vararg val paths: String) {
+internal enum class Ico(private vararg val paths: String) {
     Home(
         "M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8",
         "M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
@@ -83,17 +86,41 @@ internal enum class Ico(vararg val paths: String) {
         "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
         "M7 9a2 2 0 1 0 4 0a2 2 0 1 0-4 0", "m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21",
     ),
-    Gamepad("M6 11h4", "M8 9v4", "M15 12h.01", "M18 10h.01", "M17.32 5H6.68a4 4 0 0 0-3.978 3.59l-.6 6A3 3 0 0 0 5.09 18c.83 0 1.6-.4 2.08-1.08L8 16h8l.83.92A2.6 2.6 0 0 0 18.91 18a3 3 0 0 0 2.99-3.41l-.6-6A4 4 0 0 0 17.32 5z"),
+    Gamepad("M6 11h4", "M8 9v4", "M15 12h.01", "M18 10h.01", "M17.32 5H6.68a4 4 0 0 0-3.978 3.59l-.6 6A3 3 0 0 0 5.09 18c.83 0 1.6-.4 2.08-1.08L8 16h8l.83.92A2.6 2.6 0 0 0 18.91 18a3 3 0 0 0 2.99-3.41l-.6-6A4 4 0 0 0 17.32 5z");
+
+    /** Read once, however many buttons have this icon. Main thread. */
+    val shape: Path by lazy(LazyThreadSafetyMode.NONE) { Path().apply { paths.forEach { addPath(PathParser().parsePathString(it).toPath()) } } }
+}
+
+private val PEN = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+/** The logo's strokes: an M that is a monkey's face. In a field of 108 x 108. */
+internal const val LOGO_M = "M42.5,77.2C36.5,73.8 34,69 34,62V46.5A10,10 0 0,1 54,46.5V61M54,46.5A10,10 0 0,1 74,46.5V62C74,69 71.5,73.8 65.5,77.2"
+private const val LOGO_EARS = "M31,48.5A6.7,6.7 0 1,0 31,61.5M77,48.5A6.7,6.7 0 1,1 77,61.5"
+private val logoM by lazy(LazyThreadSafetyMode.NONE) { PathParser().parsePathString(LOGO_M).toPath() }
+private val logoEars by lazy(LazyThreadSafetyMode.NONE) { PathParser().parsePathString(LOGO_EARS).toPath() }
+private val GOLD = Brush.linearGradient(0f to Color(0xFFFFEB8A), 0.45f to Color(0xFFFFC83A), 1f to Color(0xFFFF7D33), start = Offset(28f, 28f), end = Offset(80f, 82f))
+
+/** The logo without its box, [width] wide and 0.75 of that high. [ghost]: only a hint of it, in this colour. */
+@Composable
+internal fun Logo(width: Dp, ghost: Color? = null) {
+    Canvas(Modifier.size(width, width * 0.75f)) {
+        val k = size.width / 72f
+        withTransform({ scale(k, k, Offset.Zero); translate(-18f, -30f) }) {
+            val color = ghost?.let(::SolidColor) ?: GOLD
+            drawPath(logoEars, color, style = Stroke(6.5f, cap = StrokeCap.Round))
+            drawPath(logoM, color, style = Stroke(9f, cap = StrokeCap.Round))
+            if (ghost == null) for (x in floatArrayOf(44f, 64f)) drawCircle(Color.White, 3.7f, Offset(x, 53f))
+        }
+    }
 }
 
 @Composable
 internal fun Icon(icon: Ico, tint: Color, size: Dp = 18.dp, modifier: Modifier = Modifier) {
-    val paths = remember(icon) { icon.paths.map { PathParser().parsePathString(it).toPath() } }
     Canvas(modifier.size(size)) {
         val k = this.size.minDimension / 24f
         withTransform({ scale(k, k, pivot = Offset.Zero) }) {
-            val stroke = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-            paths.forEach { drawPath(it, tint, style = stroke) }
+            drawPath(icon.shape, tint, style = PEN)
         }
     }
 }

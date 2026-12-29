@@ -36,10 +36,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 // What else [ClonerWork.selected] can be, besides 0 for all clones and the number of one.
 private const val ORIGINAL = -1
@@ -80,7 +80,7 @@ internal fun ClonerPage() {
         if (work.running) RunningHead() else ReadyHead(checked, there)
         Spacer(Modifier.height(10.dp))
         Box(Modifier.weight(1f)) {
-            TwoPanes(236.dp, { CloneList(checked, there) }) {
+            TwoPanes(232.dp, { CloneList(checked, there) }, shown = work.selected) {
                 when (val n = work.selected) {
                     ORIGINAL -> Original()
                     QUICK_SET -> QuickSet()
@@ -151,14 +151,14 @@ private fun RunningHead() {
         PrimaryButton(if (work.stopping) "Cancelling…" else "Cancel", Ico.X, danger = true, busy = work.stopping) { work.cancel() }
     }
     Spacer(Modifier.height(8.dp))
-    Column(Modifier.fillMaxWidth().panel().padding(horizontal = 14.dp, vertical = 9.dp)) {
+    Column(Modifier.fillMaxWidth().panel().padding(horizontal = 16.dp, vertical = 9.dp)) {
         Step()
         Spacer(Modifier.height(6.dp))
         // The share is read while drawing: a new one redraws only the bar.
         Box(
             Modifier.fillMaxWidth().height(5.dp).drawBehind {
                 val r = CornerRadius(size.height / 2)
-                drawRoundRect(Raised, cornerRadius = r)
+                drawRoundRect(Track, cornerRadius = r)
                 drawRoundRect(AccentSoft, size = size.copy(width = size.width * work.share.coerceIn(0f, 1f)), cornerRadius = r)
             },
         )
@@ -257,7 +257,7 @@ private fun PaneHead(
     buttons: (@Composable () -> Unit)? = null,
 ) {
     val narrow = narrow()
-    Column(Modifier.fillMaxWidth().panel().padding(horizontal = 14.dp, vertical = 9.dp)) {
+    Column(Modifier.fillMaxWidth().panel().padding(horizontal = 16.dp, vertical = 9.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 FitText(title, Fg, SUBTITLE, fontWeight = FontWeight.Bold)
@@ -279,7 +279,7 @@ private fun PaneHead(
 /** A button of [PaneHead]. Its width is fixed, so "Sure?" words move nothing. */
 @Composable
 private fun HeadButton(text: String, icon: Ico, width: Dp, color: Color = Fg, enabled: Boolean = true, busy: Boolean = false, onClick: () -> Unit) =
-    GroupButton(text, icon, BODY, Modifier.size(width, 34.dp), color, enabled, busy, onClick = onClick)
+    GroupButton(text, icon, BODY, Modifier.size(width + 8.dp, 34.dp), color, enabled, busy, onClick = onClick)
 
 @Composable
 private fun AllHead(checked: Checked) = PaneHead(
@@ -456,7 +456,7 @@ private fun Original() {
         HeadButton("Refresh", Ico.Refresh, 100.dp, enabled = !work.running, busy = work.looking) { work.refresh() }
     }
     if (work.sources.isNotEmpty()) {
-        Column(Modifier.fillMaxWidth().panel().padding(7.dp), Arrangement.spacedBy(3.dp)) {
+        Column(Modifier.fillMaxWidth().panel().padding(9.dp), Arrangement.spacedBy(3.dp)) {
             work.sources.forEach { SourceRow(it) }
         }
     } else if (work.lookError.isEmpty()) {

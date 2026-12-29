@@ -9,8 +9,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
@@ -29,42 +31,80 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import org.json.JSONObject
 
-// ---- Design tokens (described in DESIGN-NIGHT.md) --------------------------
+// ---- Design tokens (described in DESIGN.md) --------------------------
+
+/** What a surface looks like: a fall of two colours and a thin light along its edge, strongest at the top. */
+@Immutable
+internal data class Face(
+    val from: Color, val to: Color = from,
+    /** From left to right instead of top to bottom. */
+    val across: Boolean = false,
+    /** How strong the light is at the top edge. */
+    val light: Float = 0f,
+    /** Where [to] is reached. */
+    val end: Float = 1f,
+)
 
 /**
  * The colour of everything that is not an accent. All grounds have the lightness of the first one,
  * so words are as readable on each of them.
  */
 internal enum class Ground(val key: String, val label: String, private val hue: Float, private val strength: Float, private val light: Float = 1f) {
-    Night("night", "Night", 248f, 1f),
-    Ocean("ocean", "Ocean", 212f, 1.15f),
-    Jungle("jungle", "Jungle", 155f, 0.9f),
-    Ember("ember", "Ember", 16f, 0.9f),
-    Berry("berry", "Berry", 322f, 0.95f),
-    Graphite("graphite", "Graphite", 220f, 0.2f),
-    Black("black", "Black", 240f, 0.15f, 0.5f);
+    Plum("plum", "Plum", 278f, 1f),
+    Night("night", "Night", 248f, 1.35f),
+    Ocean("ocean", "Ocean", 212f, 1.5f),
+    Jungle("jungle", "Jungle", 155f, 1.1f),
+    Ember("ember", "Ember", 16f, 1.1f),
+    Berry("berry", "Berry", 322f, 1.2f),
+    Graphite("graphite", "Graphite", 220f, 0.3f),
+    Black("black", "Black", 240f, 0.2f, 0.65f);
 
     /** A shade of this ground: [s] and [l] are saturation and lightness in the first one. */
     fun shade(s: Float, l: Float) = Color.hsl(hue, (s * strength).coerceAtMost(1f), l * light)
+    private fun ink(s: Float, l: Float) = Color.hsl(hue, (s * strength).coerceAtMost(1f), l)
 
-    val night = if (light < 1f) Color.Black else shade(0.51f, 0.09f)
-    val chrome = shade(0.216f, 0.2f)
-    val raised = shade(0.15f, if (light < 1f) 0.31f else 0.263f)
-    val tile = shade(0.177f, 0.243f)
-    val pill = shade(0.18f, 0.225f)
+    val night = if (light < 1f) Color.Black else shade(0.33f, 0.094f)
+    /** A panel in one colour. */
+    val chrome = shade(0.3f, 0.16f)
+    val raised = shade(0.25f, 0.225f)
+    /** Under a meter, a slider or a switch that is off. */
+    val track = shade(0.23f, 0.284f)
+    /** What is chosen in a list. */
+    val chosen = shade(0.23f, 0.25f)
+    /** The large logo behind the pages. */
+    val art = shade(0.32f, 0.133f)
+    val second = ink(0.18f, 0.8f)
+    val third = ink(0.16f, 0.7f)
+
+    val panelTop = shade(0.27f, 0.194f)
+    val panelEnd = shade(0.31f, 0.147f)
+    val button = Face(shade(0.23f, 0.278f), shade(0.26f, 0.218f), light = 0.14f)
+    /** A button on a picture. */
+    val glass = Face(shade(0.24f, 0.31f).copy(alpha = 0.85f), shade(0.26f, 0.235f).copy(alpha = 0.9f), light = 0.14f)
+    /** A card without a picture. */
+    val card = Face(shade(0.28f, 0.165f), shade(0.36f, 0.104f))
+    /** The dark over a picture, behind words and buttons. */
+    val fade = shade(0.36f, if (light < 1f) 0.09f else 0.104f)
 }
 
 /** An accent the person can choose. The same [key] is the same accent. */
 internal class AccentColor(val key: String, val label: String, val main: Color, val on: Color = Color.White) {
     // A light accent needs less of everything, or white words on it are lost.
     val light = on != Color.White
-    val deep = lerp(main, Color.Black, if (light) 0.12f else 0.3f)
-    val soft = if (key == "violet") Color(0xFFA9A9FF) else lerp(main, Color.White, if (light) 0.2f else 0.5f)
+    val deep = if (key == "mango") Color(0xFFFF8A3A) else lerp(main, Color.Black, if (light) 0.12f else 0.3f)
+    val soft = when (key) {
+        "mango" -> Color(0xFFFFB53A)
+        "violet" -> Color(0xFFA9A9FF)
+        else -> lerp(main, Color.White, if (light) 0.2f else 0.5f)
+    }
+    /** The main button and whatever else is switched on. */
+    val face = Face(main, deep, across = true, light = if (light) 0.5f else 0.3f)
 
     override fun equals(other: Any?) = other is AccentColor && other.key == key
     override fun hashCode() = key.hashCode()
 
     companion object {
+        val Mango = AccentColor("mango", "Mango", Color(0xFFFFC93C), Color(0xFF2A1200))
         val Violet = AccentColor("violet", "Violet", Color(0xFF6B4BFF))
         val Blue = AccentColor("blue", "Blue", Color(0xFF2466F0))
         val Teal = AccentColor("teal", "Teal", Color(0xFF0B7F78))
@@ -73,7 +113,7 @@ internal class AccentColor(val key: String, val label: String, val main: Color, 
         val Red = AccentColor("red", "Red", Color(0xFFD22F3D))
         val Pink = AccentColor("pink", "Pink", Color(0xFFCF2E78))
         val Banana = AccentColor("banana", "Banana", Color(0xFFF2C744), Color(0xFF1D1804))
-        val entries = listOf(Violet, Blue, Teal, Green, Orange, Red, Pink, Banana)
+        val entries = listOf(Mango, Violet, Blue, Teal, Green, Orange, Red, Pink, Banana)
 
         /** Any colour of the rainbow, as light as it can be with white words on it. */
         fun ofHue(hue: Int): AccentColor {
@@ -84,7 +124,7 @@ internal class AccentColor(val key: String, val label: String, val main: Color, 
         }
 
         fun of(key: String): AccentColor =
-            entries.find { it.key == key } ?: key.removePrefix("hue:").takeIf { it != key }?.toIntOrNull()?.let(::ofHue) ?: Violet
+            entries.find { it.key == key } ?: key.removePrefix("hue:").takeIf { it != key }?.toIntOrNull()?.let(::ofHue) ?: Mango
     }
 
     /** The hue of an own colour, else null. */
@@ -103,15 +143,18 @@ internal enum class Letters(val key: String, val label: String, val family: Font
 private fun onPhone(name: String) =
     FontFamily(listOf(FontWeight.Normal, FontWeight.Medium, FontWeight.SemiBold, FontWeight.Bold).map { Font(DeviceFontFamilyName(name), it) })
 
+/** Where a card has its buttons. */
+internal enum class CardButtons(val key: String, val label: String) { Bottom("bottom", "Bottom"), Left("left", "Left"), Right("right", "Right") }
+
 /** Everything the person can choose about the look. The defaults are Monke's own look. */
 internal data class Skin(
-    val accent: AccentColor = AccentColor.Violet,
-    val backdrop: Backdrop = Backdrop.Leaves,
-    val ground: Ground = Ground.Night,
+    val accent: AccentColor = AccentColor.Mango,
+    val backdrop: Backdrop = Backdrop.Logo,
+    val ground: Ground = Ground.Plum,
     /** Corners, in percent of the usual ones. */
     val round: Int = 100,
     /** How solid panels are, in percent. */
-    val panel: Int = 95,
+    val panel: Int = 100,
     /** How dark an own picture gets, in percent. */
     val dim: Int = 55,
     /** When the own picture was chosen; another one is another number. */
@@ -124,7 +167,7 @@ internal data class Skin(
     val columns: Int = 0,
     /** Clients that need a look come first. */
     val troubleFirst: Boolean = false,
-    val buttonsLeft: Boolean = false,
+    val buttons: CardButtons = CardButtons.Bottom,
     val appNames: Boolean = true,
     val meters: Boolean = true,
     val tiles: Boolean = true,
@@ -133,7 +176,7 @@ internal data class Skin(
     fun toJson(): JSONObject = JSONObject()
         .put("ground", ground.key).put("round", round).put("panel", panel).put("dim", dim).put("picture", picture)
         .put("letters", letters.key).put("text", text).put("size", size).put("motion", motion).put("columns", columns)
-        .put("trouble_first", troubleFirst).put("buttons_left", buttonsLeft)
+        .put("trouble_first", troubleFirst).put("buttons", buttons.key)
         .put("app_names", appNames).put("meters", meters).put("tiles", tiles)
 
     companion object {
@@ -156,7 +199,7 @@ internal data class Skin(
                 motion = o.optBoolean("motion", d.motion),
                 columns = n("columns", d.columns, 0..4),
                 troubleFirst = o.optBoolean("trouble_first", d.troubleFirst),
-                buttonsLeft = o.optBoolean("buttons_left", d.buttonsLeft),
+                buttons = CardButtons.entries.find { it.key == o.optString("buttons") } ?: if (o.optBoolean("buttons_left")) CardButtons.Left else d.buttons,
                 appNames = o.optBoolean("app_names", d.appNames),
                 meters = o.optBoolean("meters", d.meters),
                 tiles = o.optBoolean("tiles", d.tiles),
@@ -185,39 +228,43 @@ internal object Style {
 
 internal val Night: Color get() = Style.skin.ground.night
 internal val Chrome: Color get() = Style.skin.ground.chrome
-/** A panel or card on the scene. */
-internal val Panel: Color get() = Chrome.copy(alpha = Style.skin.panel / 100f)
+/** A panel or bar on the scene. */
+internal val PanelFace: Face get() = Style.skin.run { Face(ground.panelTop.copy(alpha = panel / 100f), ground.panelEnd.copy(alpha = panel / 100f), light = 0.18f, end = 0.6f) }
 internal val Raised: Color get() = Style.skin.ground.raised
-internal val Tile: Color get() = Style.skin.ground.tile
-internal val Pill: Color get() = Style.skin.ground.pill
+internal val Track: Color get() = Style.skin.ground.track
+/** An ordinary button. */
+internal val ButtonFace: Face get() = Style.skin.ground.button
+/** The one main button. */
+internal val MainFace: Face get() = Style.skin.accent.face
 internal val Fg = Color(0xFFFFFFFF)
-internal val Fg2 = Color(0xFFCFCCDD)
-internal val Fg3 = Color(0xFFA9A6BA)
+internal val Fg2: Color get() = Style.skin.ground.second
+internal val Fg3: Color get() = Style.skin.ground.third
 /** Hairline between two rows of one panel. */
-internal val Hair = Color(0x14FFFFFF)
+internal val Hair = Color(0x12FFFFFF)
 internal val Ok = Color(0xFF45D483)
 internal val Info = Color(0xFF7CC4FF)
 internal val Warn = Color(0xFFFFB35C)
 internal val Err = Color(0xFFFF8D95)
-internal val ErrBack: Color get() = lerp(Color(0xFFC03048), Chrome, 0.78f)
+internal val ErrBack: Color get() = lerp(Color(0xFFC03048), Chrome, 0.7f)
 
 internal val Accent: Color get() = Style.skin.accent.main
 internal val AccentDeep: Color get() = Style.skin.accent.deep
 internal val AccentSoft: Color get() = Style.skin.accent.soft
 internal val OnAccent: Color get() = Style.skin.accent.on
-internal val Chosen: Color get() = lerp(Accent, Chrome, 0.8f)
-internal val ChosenHigh: Color get() = lerp(Accent, Chrome, if (Style.skin.accent.light) 0.7f else 0.55f)
+internal val Chosen: Color get() = Style.skin.ground.chosen
 
 private fun rounded(usual: Float): Dp = (usual * Style.skin.round / 100f).dp
 
-/** Top left corner of the page. */
-internal val RADIUS_PAGE: Dp get() = rounded(14f)
-/** Panels and cards. */
-internal val RADIUS: Dp get() = rounded(12f)
-/** Buttons, fields and tiles. */
-internal val RADIUS_SM: Dp get() = rounded(10f)
-/** Small buttons and pictures. */
-internal val RADIUS_XS: Dp get() = rounded(8f)
+/** The bars at the top, the side and the bottom: half as round as they are high. */
+internal val RADIUS_BAR: Dp get() = rounded(27f)
+/** Panels. Never so round that the corners cut into the words. */
+internal val RADIUS: Dp get() = rounded(22f).coerceAtMost(28.dp)
+/** Cards. */
+internal val RADIUS_CARD: Dp get() = rounded(20f).coerceAtMost(26.dp)
+/** Buttons and fields: whole pills. */
+internal val RADIUS_SM: Dp get() = rounded(18f)
+/** Pictures and small things. */
+internal val RADIUS_XS: Dp get() = rounded(14f)
 
 /** How something moves for [ms], or not at all if the person wants none of that. */
 internal fun <T> moving(ms: Int): FiniteAnimationSpec<T> = if (Style.skin.motion) tween(ms) else snap()
@@ -226,9 +273,9 @@ internal val MICRO = 11.sp
 internal val META = 12.sp
 internal val BODY = 13.sp
 internal val SUBTITLE = 15.sp
-internal val TAB = 14.sp
+internal val TAB = 13.sp
 internal val TITLE = 18.sp
-internal val PAGE = 23.sp
+internal val PAGE = 22.sp
 
 /**
  * Width class of the window, decided once at the top of the tree:
@@ -270,11 +317,11 @@ internal fun MonkeTheme(content: @Composable () -> Unit) {
 }
 
 /** What an account's state means to the person watching it. */
-internal enum class Tone(val color: Color) {
+internal enum class Tone(val color: Color, val word: Color = color) {
     Ok(com.monke.tool.Ok),
     Move(Info),
     Bad(Err),
-    Idle(Fg3),
+    Idle(Color(0xFF9A96A8), Color(0xFFC9C3D3)),
 }
 
 /**

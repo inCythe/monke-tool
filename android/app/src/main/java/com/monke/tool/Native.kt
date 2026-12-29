@@ -145,6 +145,8 @@ object Native {
     /** wm size / wm density override; 0 leaves that part alone. "" on success. */
     external fun applyDisplay(width: Int, height: Int, dpi: Int): String
     /** Reapply saved resolution only if the phone drifted from it. */
+    /** Has Android turn Monke into machine code; "" or why not. Takes up to a few minutes. */
+    @JvmStatic external fun compileApp(): String
     external fun ensureDisplay(): String
     external fun resetDisplay(): String
     /** BootReceiver: open Monke via `am start com.monke.tool/.MainActivity`. */

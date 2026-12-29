@@ -1,24 +1,19 @@
 package com.monke.tool
 
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.Image
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -32,41 +27,57 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.layout
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.node.DelegatableNode
+import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.progressBarRangeInfo
-import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -76,34 +87,92 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 
-/** The surface of a card: one shade over the scene, no line around it. */
-internal fun Modifier.panel(): Modifier = clip(RoundedCornerShape(RADIUS)).background(Panel)
+/** Draws [face] behind everything else. */
+internal fun Modifier.face(face: Face, radius: Dp): Modifier = if (face.from.alpha == 0f) this else drawWithCache {
+    val r = radius.toPx().coerceAtMost(size.minDimension / 2)
+    val fill = when {
+        face.from == face.to -> SolidColor(face.from)
+        face.across -> Brush.horizontalGradient(listOf(face.from, face.to))
+        else -> Brush.verticalGradient(0f to face.from, face.end to face.to)
+    }
+    val line = 1.dp.toPx()
+    val low = Color.White.copy(alpha = face.light * 0.4f)
+    val rim = Brush.verticalGradient(0f to Color.White.copy(alpha = face.light), (14.dp.toPx() / size.height.coerceAtLeast(1f)).coerceAtMost(0.5f) to low, 1f to low)
+    onDrawBehind {
+        drawRoundRect(fill, cornerRadius = CornerRadius(r))
+        if (face.light > 0f) drawRoundRect(
+            rim, Offset(line / 2, line / 2), Size(size.width - line, size.height - line), CornerRadius((r - line / 2).coerceAtLeast(0f)), style = Stroke(line),
+        )
+    }
+}
+
+/** The surface of a panel. */
+internal fun Modifier.panel(radius: Dp = RADIUS): Modifier = clip(RoundedCornerShape(radius)).face(PanelFace, radius)
+
+/** A light in the colour of a client's state: along the edge, strongest at the top, and a hint of it below that. */
+internal fun Modifier.glow(color: Color, radius: Dp): Modifier = drawWithCache {
+    val line = 1.5.dp.toPx()
+    val r = radius.toPx().coerceAtMost(size.minDimension / 2)
+    val edge = Brush.verticalGradient(0f to color, 0.45f to color.copy(alpha = 0.45f), 1f to color.copy(alpha = 0.22f))
+    val wide = (size.width * 0.9f).coerceAtLeast(1f)
+    val top = Offset(size.width / 2, 0f)
+    val tint = Brush.radialGradient(listOf(color.copy(alpha = 0.22f), color.copy(alpha = 0f)), top, wide)
+    val flat = 46.dp.toPx() / wide
+    onDrawWithContent {
+        drawContent()
+        withTransform({ scale(1f, flat, top) }) { drawCircle(tint, wide, top) }
+        drawRoundRect(edge, Offset(line / 2, line / 2), Size(size.width - line, size.height - line), CornerRadius((r - line / 2).coerceAtLeast(0f)), style = Stroke(line))
+    }
+}
 
 /**
  * Something to press: it answers in the same frame, a little smaller and lighter, whatever the
- * press has to wait for. [fill] may be transparent. [end] makes it a gradient.
+ * press has to wait for.
  */
-@Composable
 internal fun Modifier.press(
-    fill: Color = Raised, end: Color = fill, radius: Dp = RADIUS_SM,
-    enabled: Boolean = true, role: Role? = Role.Button, label: String? = null, onClick: () -> Unit,
-): Modifier {
-    val touch = remember { MutableInteractionSource() }
-    val down by touch.collectIsPressedAsState()
-    val size = animateFloatAsState(if (down && Style.skin.motion) 0.97f else 1f, moving(80), label = "press")
-    val named = if (label != null) semantics { contentDescription = label } else this
-    return named.graphicsLayer {
-        scaleX = size.value
-        scaleY = size.value
-    }.drawBehind {
-        val r = CornerRadius(radius.toPx())
-        if (end == fill) drawRoundRect(fill, cornerRadius = r)
-        else drawRoundRect(Brush.horizontalGradient(listOf(fill, end)), cornerRadius = r)
-        if (down) drawRoundRect(Color.White.copy(alpha = 0.09f), cornerRadius = r)
-    }.clickable(touch, null, enabled, role = role, onClick = onClick)
+    face: Face, radius: Dp = RADIUS_SM, enabled: Boolean = true, role: Role? = Role.Button, label: String? = null, onClick: () -> Unit,
+): Modifier = (if (label != null) semantics { contentDescription = label } else this)
+    .clickable(null, PressLook(radius, Style.skin.motion), enabled, role = role, onClick = onClick).face(face, radius)
+
+/** The same in one colour, which may be transparent. */
+internal fun Modifier.press(
+    fill: Color, radius: Dp = RADIUS_SM, enabled: Boolean = true, role: Role? = Role.Button, label: String? = null, onClick: () -> Unit,
+): Modifier = press(Face(fill), radius, enabled, role, label, onClick)
+
+/** How a press looks. Nothing of it exists until the first press, so buttons cost little to make. */
+private data class PressLook(val radius: Dp, val moves: Boolean) : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode = PressNode(interactionSource, radius, moves)
+}
+
+private class PressNode(private val touches: InteractionSource, private val radius: Dp, private val moves: Boolean) : Modifier.Node(), DrawModifierNode {
+    private val down = Animatable(0f)
+
+    override fun onAttach() {
+        coroutineScope.launch {
+            var fingers = 0
+            touches.interactions.collectLatest {
+                when (it) {
+                    is PressInteraction.Press -> fingers++
+                    is PressInteraction.Release, is PressInteraction.Cancel -> fingers--
+                }
+                down.animateTo(if (fingers > 0) 1f else 0f, if (moves) tween(80) else snap())
+            }
+        }
+    }
+
+    override fun ContentDrawScope.draw() {
+        val d = down.value
+        if (d == 0f) return drawContent()
+        withTransform({ if (moves) scale(1f - 0.03f * d, 1f - 0.03f * d) }) {
+            this@draw.drawContent()
+            drawRoundRect(Color.White.copy(alpha = 0.09f * d), cornerRadius = CornerRadius(radius.toPx().coerceAtMost(size.minDimension / 2)))
+        }
+    }
 }
 
 /** Makes what is too wide smaller instead of cutting it off. */
@@ -120,56 +189,61 @@ private fun Modifier.shrinkToFit() = layout { child, room ->
     }
 }
 
+/** Words on a picture stay readable with it. */
+internal val SHADOW = Shadow(Color.Black.copy(alpha = 0.8f), Offset(0f, 1.5f), 5f)
+
 /** One line that is always readable to its end: it shrinks when space is short. */
 @Composable
 internal fun FitText(
     text: String, color: Color, fontSize: TextUnit, modifier: Modifier = Modifier,
-    fontWeight: FontWeight? = null, fontFamily: FontFamily? = null, lineHeight: TextUnit = TextUnit.Unspecified,
+    fontWeight: FontWeight? = null, fontFamily: FontFamily? = null, lineHeight: TextUnit = TextUnit.Unspecified, shadow: Shadow? = null,
 ) {
-    Text(
-        text, color = color, fontSize = fontSize, fontWeight = fontWeight, fontFamily = fontFamily, lineHeight = lineHeight,
-        maxLines = 1, softWrap = false, modifier = modifier.shrinkToFit(),
+    BasicText(
+        text, modifier.shrinkToFit(),
+        LocalTextStyle.current.merge(TextStyle(color = color, fontSize = fontSize, fontWeight = fontWeight, fontFamily = fontFamily, lineHeight = lineHeight, shadow = shadow)),
+        softWrap = false, maxLines = 1,
     )
-}
-
-/** Monke's own icon. */
-@Composable
-internal fun Mark(size: Dp) = Image(painterResource(R.drawable.logo), null, Modifier.size(size))
-
-@Composable
-internal fun Brand(compact: Boolean = false) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Mark(if (compact) 24.dp else 26.dp)
-        Spacer(Modifier.width(10.dp))
-        Text("Monke Tool", color = Fg, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-    }
 }
 
 /** Page title row: title + optional trailing content (wraps under on compact). */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun PageHeader(title: String, subtitle: String = "", trailing: @Composable () -> Unit = {}) {
-    val compact = LocalWidthClass.current == WidthClass.Compact
-    if (compact) {
+internal fun PageHeader(title: String, subtitle: String = "", color: Color = Fg3, trailing: @Composable () -> Unit = {}) {
+    val wc = LocalWidthClass.current
+    if (wc == WidthClass.Compact) {
         Column(Modifier.fillMaxWidth()) {
             FitText(title, Fg, PAGE, fontWeight = FontWeight.Bold)
-            if (subtitle.isNotEmpty()) Text(subtitle, color = Fg3, fontSize = META)
+            if (subtitle.isNotEmpty()) Text(subtitle, color = color, fontSize = META)
             Spacer(Modifier.height(8.dp))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { trailing() }
         }
     } else {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                FitText(title, Fg, PAGE, fontWeight = FontWeight.Bold)
-                if (subtitle.isNotEmpty()) Text(subtitle, color = Fg3, fontSize = META)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) { trailing() }
+        Row(Modifier.fillMaxWidth().heightIn(min = 34.dp), verticalAlignment = Alignment.CenterVertically) {
+            TitleLine(title, subtitle, Modifier.weight(1f).padding(end = 12.dp), color)
+            Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) { trailing() }
+        }
+    }
+}
+
+/** A page's title with what else to know beside it, or below it where that has no room. */
+@Composable
+internal fun TitleLine(title: String, subtitle: String, modifier: Modifier, color: Color = Fg3) {
+    if (LocalWidthClass.current == WidthClass.Expanded) {
+        Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+            FitText(title, Fg, PAGE, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(11.dp))
+            Text(subtitle, Modifier.weight(1f).padding(top = 4.dp), color = color, fontSize = META, lineHeight = 15.sp, maxLines = 2)
+        }
+    } else {
+        Column(modifier) {
+            FitText(title, Fg, PAGE, fontWeight = FontWeight.Bold, lineHeight = 26.sp)
+            if (subtitle.isNotEmpty()) Text(subtitle, color = color, fontSize = META, lineHeight = 15.sp)
         }
     }
 }
 
 @Composable
-internal fun Card(modifier: Modifier = Modifier, padding: Dp = 14.dp, content: @Composable () -> Unit) {
+internal fun Card(modifier: Modifier = Modifier, padding: Dp = 16.dp, content: @Composable () -> Unit) {
     Box(
         modifier.panel().padding(padding),
     ) {
@@ -196,7 +270,7 @@ internal fun Section(title: String, subtitle: String = "") {
 
 @Composable
 internal fun Divider() {
-    Box(Modifier.fillMaxWidth().height(1.dp).background(Hair))
+    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(1.dp).background(Hair))
 }
 
 @Composable
@@ -228,8 +302,8 @@ internal fun PrimaryButton(
     val fg = if (danger) Err else OnAccent
     Row(
         modifier.heightIn(min = 34.dp).alpha(if (enabled) 1f else 0.38f)
-            .press(if (danger) ErrBack else Accent, if (danger) ErrBack else AccentDeep, enabled = enabled && !busy, onClick = onClick)
-            .padding(horizontal = 14.dp),
+            .press(if (danger) Face(ErrBack, light = 0.14f) else MainFace, enabled = enabled && !busy, onClick = onClick)
+            .padding(horizontal = 15.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
     ) {
         if (busy) Spinner(fg) else Icon(icon, fg, 15.dp)
@@ -246,8 +320,8 @@ internal fun GhostButton(
 ) {
     Row(
         modifier.heightIn(min = 34.dp).alpha(if (enabled) 1f else 0.38f)
-            .press(if (quiet) Color.Transparent else Raised, enabled = enabled && !busy, onClick = onClick)
-            .padding(horizontal = 12.dp),
+            .press(if (quiet) Face(Color.Transparent) else ButtonFace, enabled = enabled && !busy, onClick = onClick)
+            .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
     ) {
         if (busy || icon != null) {
@@ -266,26 +340,26 @@ internal fun GhostButton(
 internal fun GroupButton(
     text: String, icon: Ico, fontSize: TextUnit, modifier: Modifier,
     color: Color = Fg, enabled: Boolean = true, busy: Boolean = false,
-    start: Boolean = false, main: Boolean = false, onClick: () -> Unit,
+    start: Boolean = false, main: Boolean = false, face: Face = ButtonFace, onClick: () -> Unit,
 ) {
     val fg = if (main) OnAccent else color
     val small = fontSize == MICRO
     Row(
         modifier.alpha(if (enabled) 1f else 0.38f)
-            .press(if (main) Accent else Raised, if (main) AccentDeep else Raised, if (small) RADIUS_XS else RADIUS_SM, enabled && !busy, onClick = onClick)
-            .padding(horizontal = if (start) 10.dp else 6.dp),
+            .press(if (main) MainFace else face, enabled = enabled && !busy, onClick = onClick)
+            .padding(horizontal = if (start) (if (small) 10.dp else 14.dp) else 5.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = if (start) Arrangement.Start else Arrangement.Center,
     ) {
         val size = if (small) 13.dp else 15.dp
         if (busy) Spinner(fg, size) else Icon(icon, fg, size)
-        Spacer(Modifier.width(if (start) 8.dp else 6.dp))
+        Spacer(Modifier.width(if (start) 8.dp else if (small) 5.dp else 7.dp))
         FitText(text, fg, fontSize, fontWeight = FontWeight.SemiBold)
     }
 }
 
 /** A square button with only an icon; [label] is read out. */
 @Composable
-internal fun IconAction(icon: Ico, label: String, color: Color = Fg, enabled: Boolean = true, back: Color = Color.Transparent, onClick: () -> Unit) {
+internal fun IconAction(icon: Ico, label: String, color: Color = Fg, enabled: Boolean = true, back: Face = Face(Color.Transparent), onClick: () -> Unit) {
     Box(
         Modifier.size(34.dp).alpha(if (enabled) 1f else 0.38f).press(back, enabled = enabled, label = label, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -296,15 +370,15 @@ internal fun IconAction(icon: Ico, label: String, color: Color = Fg, enabled: Bo
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun <T> Segments(options: List<Pair<T, String>>, current: T, modifier: Modifier = Modifier, enabled: Boolean = true, onPick: (T) -> Unit) {
-    FlowRow(modifier.background(Raised, RoundedCornerShape(RADIUS_SM)).padding(3.dp).alpha(if (enabled) 1f else 0.38f)) {
+    FlowRow(modifier.background(Night.copy(alpha = 0.55f), RoundedCornerShape(RADIUS_SM)).padding(3.dp).alpha(if (enabled) 1f else 0.38f)) {
         options.forEach { (value, text) ->
             val on = value == current
             Box(
                 Modifier.height(28.dp).semantics { selected = on }
-                    .press(if (on) ChosenHigh else Color.Transparent, radius = RADIUS_XS, enabled = enabled, role = Role.RadioButton) { onPick(value) }
-                    .padding(horizontal = 11.dp),
+                    .press(if (on) MainFace else Face(Color.Transparent), enabled = enabled, role = Role.RadioButton) { onPick(value) }
+                    .padding(horizontal = 12.dp),
                 contentAlignment = Alignment.Center,
-            ) { FitText(text, if (on) Fg else Fg2, META, fontWeight = FontWeight.SemiBold) }
+            ) { FitText(text, if (on) OnAccent else Fg2, META, fontWeight = FontWeight.SemiBold) }
         }
     }
 }
@@ -316,17 +390,17 @@ internal fun PaneRow(
     second: String = "", secondColor: Color = Fg3, onClick: () -> Unit,
 ) {
     Row(
-        modifier.heightIn(min = if (second.isEmpty()) 38.dp else 44.dp).semantics { selected = on }
+        modifier.heightIn(min = if (second.isEmpty()) 36.dp else 44.dp).semantics { selected = on }
             .press(if (on) Chosen else Color.Transparent, role = Role.Tab, onClick = onClick)
-            .drawBehind {
-                if (on) drawRoundRect(AccentSoft, Offset(0f, size.height * 0.26f), Size(3.dp.toPx(), size.height * 0.48f), CornerRadius(2.dp.toPx()))
-            }
-            .padding(horizontal = 12.dp, vertical = 5.dp),
+            .padding(horizontal = 14.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (icon != null) {
             Icon(icon, if (on) AccentSoft else Fg3, 16.dp)
             Spacer(Modifier.width(10.dp))
+        } else if (on) {
+            Dot(AccentSoft)
+            Spacer(Modifier.width(9.dp))
         }
         Column {
             FitText(text, if (on) Fg else Fg2, BODY, fontWeight = FontWeight.SemiBold)
@@ -337,26 +411,47 @@ internal fun PaneRow(
 
 /**
  * A list and what is chosen in it: side by side, each scrolling on its own, or on a narrow screen
- * the list as a wrapping row above the content.
+ * the list as a wrapping row above the content. Another [shown] starts at its top, and only its
+ * side is made anew. [framed]: the content is one panel.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun TwoPanes(listWidth: Dp, list: @Composable () -> Unit, content: @Composable () -> Unit) {
+internal fun TwoPanes(listWidth: Dp, list: @Composable () -> Unit, shown: Any? = null, framed: Boolean = false, content: @Composable () -> Unit) {
     if (LocalWidthClass.current == WidthClass.Compact) {
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 12.dp)) {
-            FlowRow(Modifier.fillMaxWidth().panel().padding(6.dp), Arrangement.spacedBy(4.dp), Arrangement.spacedBy(4.dp)) { list() }
+        val scroll = rememberScrollState()
+        LaunchedEffect(shown) { scroll.scrollTo(0) }
+        Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(bottom = 12.dp)) {
+            FlowRow(Modifier.fillMaxWidth().panel().padding(8.dp), Arrangement.spacedBy(4.dp), Arrangement.spacedBy(4.dp)) { list() }
             Spacer(Modifier.height(10.dp))
-            content()
+            key(shown) { Column(if (framed) Modifier.fillMaxWidth().panel().padding(vertical = 4.dp) else Modifier) { content() } }
         }
     } else {
-        Row(Modifier.fillMaxSize().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxSize().padding(bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Column(
-                Modifier.width(listWidth).fillMaxHeight().panel().verticalScroll(rememberScrollState()).padding(7.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                Modifier.width(listWidth).fillMaxHeight().panel().verticalScroll(rememberScrollState()).padding(9.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) { list() }
-            Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState())) { content() }
+            key(shown) {
+                Column(Modifier.weight(1f).fillMaxHeight().then(if (framed) Modifier.panel() else Modifier).verticalScroll(rememberScrollState()).padding(vertical = if (framed) 4.dp else 0.dp)) { content() }
+            }
         }
     }
+}
+
+/**
+ * How many of [total] parts of a long page to make now: those in sight first, the rest over the
+ * next frames, so that the page is there at once.
+ */
+@Composable
+internal fun partsSoFar(total: Int, first: Int = 6, step: Int = 2): Int {
+    var n by remember { mutableIntStateOf(first) }
+    LaunchedEffect(total) {
+        while (n < total) {
+            withFrameNanos { }
+            n += step
+        }
+    }
+    return minOf(n, total)
 }
 
 /** Two-tap confirmation: the first tap arms the button for 3 s. */
@@ -382,14 +477,14 @@ internal fun rememberConfirm(): Pair<String?, (String) -> Boolean> {
 
 @Composable
 internal fun Switch(on: Boolean) {
-    val track by animateColorAsState(if (on) Accent else Raised, moving(150), label = "track")
-    val thumb by animateColorAsState(if (on) OnAccent else Fg2, moving(150), label = "thumb")
-    val bias by animateFloatAsState(if (on) 1f else -1f, moving(150), label = "bias")
-    Box(
-        Modifier.width(40.dp).height(22.dp).background(track, RoundedCornerShape(11.dp)).padding(3.dp),
-        contentAlignment = BiasAlignment(bias, 0f),
-    ) {
-        Box(Modifier.size(16.dp).background(thumb, CircleShape))
+    val at = animateFloatAsState(if (on) 1f else 0f, moving(150), label = "switch")
+    // Only drawn anew while it moves.
+    Canvas(Modifier.size(42.dp, 24.dp)) {
+        val t = at.value
+        val r = CornerRadius(size.height / 2)
+        drawRoundRect(Track, cornerRadius = r)
+        if (t > 0f) drawRoundRect(Brush.horizontalGradient(listOf(Accent, AccentDeep)), cornerRadius = r, alpha = t)
+        drawCircle(lerp(Fg3, OnAccent, t), 9.dp.toPx(), Offset(size.height / 2 + (size.width - size.height) * t, size.height / 2))
     }
 }
 
@@ -465,7 +560,7 @@ internal fun SettingRow(
 ) {
     val base = Modifier.fillMaxWidth().let { m ->
         if (checked != null) m.toggleable(checked, role = Role.Switch, onValueChange = onChange) else m
-    }.padding(horizontal = 14.dp, vertical = 10.dp)
+    }.padding(horizontal = 16.dp, vertical = 10.dp)
     if (stack) {
         Column(base) {
             Text(label, color = Fg, fontSize = BODY, fontWeight = FontWeight.SemiBold)
@@ -523,7 +618,7 @@ internal fun Slide(
             val r = CornerRadius(high / 2)
             if (track != null) drawRoundRect(Brush.horizontalGradient(track, edge, size.width - edge), from, bar, r)
             else {
-                drawRoundRect(Raised, from, bar, r)
+                drawRoundRect(Track, from, bar, r)
                 drawRoundRect(Accent, from, bar.copy(width = x - from.x), r)
             }
             drawCircle(Color.Black.copy(alpha = 0.35f), edge, Offset(x, size.height / 2))
@@ -545,8 +640,8 @@ internal fun InlineField(
     Row(
         modifier
             .heightIn(min = 34.dp)
-            .background(Raised, RoundedCornerShape(RADIUS_SM))
-            .padding(horizontal = 11.dp, vertical = 8.dp),
+            .face(ButtonFace, RADIUS_SM)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         BasicTextField(

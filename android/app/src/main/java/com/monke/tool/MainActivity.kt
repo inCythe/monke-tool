@@ -6,35 +6,23 @@ import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -43,14 +31,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,6 +41,9 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** Once per process, however often the page is made. */
+private val compiling = java.util.concurrent.atomic.AtomicBoolean()
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -70,9 +56,28 @@ class MainActivity : ComponentActivity() {
         // leftover session back up on its own.
         val cfg = runCatching { org.json.JSONObject(Native.configJson()) }.getOrNull()
         if (cfg != null) Style.load(cfg)
+        Thread { compileOnce() }.apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start()
         // Not when Android only makes the page anew, or a stop would not last.
         if (savedInstanceState == null && cfg?.optBoolean("start_on_open", false) == true) MonkeService.start(this)
         setContent { MonkeTheme { App() } }
+    }
+
+    /**
+     * Android interprets a newly installed app until it has watched it for days. Turned into
+     * machine code once per build, it is faster from the next time Monke starts.
+     */
+    private fun compileOnce() = runCatching<Unit> {
+        if (compiling.getAndSet(true)) return@runCatching
+        // It keeps the phone busy for a while, so not while clients start or move.
+        val model = AppModel.get(applicationContext)
+        do Thread.sleep(20_000) while (model.transition != null || model.accounts.any { toneOf(it.status, true) == Tone.Move })
+        @Suppress("DEPRECATION")
+        val build = packageManager.getPackageInfo(packageName, 0).lastUpdateTime
+        val notes = getSharedPreferences(MonkeService.PREFS, MODE_PRIVATE)
+        if (notes.getLong("compiled_build", 0) == build) return@runCatching
+        val err = Native.compileApp()
+        if (err.isEmpty()) notes.edit().putLong("compiled_build", build).apply()
+        else Native.note("Monke could not be compiled for this phone: $err", false)
     }
 
     override fun onResume() {
@@ -129,7 +134,8 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
 
     /** Clients nobody is signed in to. */
     var others by mutableStateOf<List<Client>>(emptyList())
-    val clients: List<Client> get() = clientsOf(accounts, others)
+    /** The same list until something about a client changes, so what shows it is left alone. */
+    val clients: List<Client> by derivedStateOf { clientsOf(accounts, others) }
     /** What the last scan found, set up or not. */
     var found by mutableStateOf<List<Acc>>(emptyList())
     var scanning by mutableStateOf(false)
@@ -141,6 +147,8 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
     var execCheck by mutableStateOf(true)
     /** How often the card pictures are asked for, 0 = never. */
     var cardRefreshMs by mutableStateOf(1000L)
+    /** New card pictures as soon as there are any, whatever [cardRefreshMs] says. */
+    var cardLive by mutableStateOf(false)
     /** Width the card pictures are scaled to. */
     var cardPicturePx by mutableStateOf(360)
     /** FPS cap of the clients, 0 = none. */
@@ -163,7 +171,7 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
     val pending = mutableStateMapOf<String, String>()
     var notice by mutableStateOf<Notice?>(null)
 
-    val running: Boolean get() = transition ?: stat.running
+    val running: Boolean by derivedStateOf { transition ?: stat.running }
     val rootOk: Boolean get() = rootMsg.isEmpty() || rootMsg.startsWith("root via")
 
     fun toast(text: String, error: Boolean = false) {
@@ -333,6 +341,23 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
         if (err.isNotBlank()) toast("$action: $err", error = true)
     }
 
+    /** The settings as last read, so the Settings page is there at once. */
+    @Volatile
+    var config: org.json.JSONObject? = null
+        private set
+    private var configText = ""
+
+    /** The settings from the engine; the same object as long as they are the same. Not on the main thread. */
+    @Synchronized
+    fun readConfig(): org.json.JSONObject? {
+        val text = runCatching { Native.configJson() }.getOrNull() ?: return null
+        if (text != configText || config == null) {
+            config = runCatching { org.json.JSONObject(text) }.getOrNull() ?: return null
+            configText = text
+        }
+        return config
+    }
+
     /** Main 1 s poll: status, accounts, logs, timers. */
     suspend fun pollOnce(tick: Int) {
         if (tick % 10 == 0) runCatching { Native.syncAccounts() }
@@ -340,13 +365,14 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
         val a = readAccounts()
         val o = readOthers()
         val l = readLogs()
-        val cfg = runCatching { org.json.JSONObject(Native.configJson()) }.getOrNull()
+        val cfg = readConfig()
         val ec = cfg?.optBoolean("exec_check", true) ?: true
         val err = MonkeService.lastError(ctx)
         withContext(Dispatchers.Main) {
             logs = l
             execCheck = ec
             cardRefreshMs = cfg?.optLong("card_refresh_ms", 1000L)?.coerceIn(0L, 60_000L) ?: 1000L
+            cardLive = cfg?.optBoolean("card_live", false) ?: false
             cardPicturePx = cfg?.optInt("card_picture_px", 360)?.coerceIn(160, 640) ?: 360
             // Lite mode has a cap of its own, `Config::fps_cap` in the engine.
             fpsCap = (cfg?.optInt("client_fps_cap", 0) ?: 0).let { if (it == 0 && cfg?.optBoolean("lite") == true) LITE_FPS else it }
@@ -425,11 +451,14 @@ private fun App() {
         if (tab == Tab.Clients) withContext(Dispatchers.IO) {
             while (true) {
                 // The dark page behind an opened client needs no new pictures.
+                val live = model.cardLive
                 val every = model.cardRefreshMs
-                if (every > 0 && model.showPictures && MainActivity.shown && opened == null) {
-                    val live = model.clients.filter { it.open && !it.outside }
-                    Screens.refresh(live.map { it.pkg }.toSet())
-                    delay(every)
+                if ((live || every > 0) && model.showPictures && MainActivity.shown && opened == null) {
+                    val began = SystemClock.elapsedRealtime()
+                    Screens.refresh(model.clients.filter { it.open && !it.outside }.map { it.pkg }.toSet())
+                    val took = SystemClock.elapsedRealtime() - began
+                    // Live: up to 10 a second, but never more than a third of the time, so a busy phone gets fewer.
+                    delay(if (live) maxOf(100 - took, took * 2) else every)
                 } else {
                     delay(500)
                 }
@@ -458,44 +487,52 @@ private fun App() {
     }
     // The phone's Back button goes back within Monke first.
     BackHandler(opened != null || tab != Tab.Clients) { if (opened != null) opened = null else tab = Tab.Clients }
-    BoxWithConstraints(Modifier.fillMaxSize().background(Chrome)) {
+    // Only the opened client, or the frame would be made anew whenever any of them changes.
+    val client = model.watch(opened) { clients.find { it.pkg == opened } }
+    // Uninstalled while it was open: the page is back, and its pictures go on.
+    val gone = client == null && model.watch(opened) { opened != null && clients.isNotEmpty() }
+    LaunchedEffect(gone) { if (gone) opened = null }
+    // The chosen client's tile goes back to the page.
+    val choose = { pkg: String -> opened = if (opened == pkg) null else pkg }
+    BoxWithConstraints(Modifier.fillMaxSize().background(Night)) {
         // Through the density, or a new "Size of everything" would count only after a restart.
         val (wide, high) = with(LocalDensity.current) { constraints.maxWidth.toDp() to constraints.maxHeight.toDp() }
         val wc = widthClassOf(wide)
         CompositionLocalProvider(LocalWidthClass provides wc, LocalShort provides (high < 600.dp)) {
-            val client = model.clients.find { it.pkg == opened }
-            // Uninstalled while it was open: the page is back, and its pictures go on.
-            val gone = opened != null && client == null && model.clients.isNotEmpty()
-            LaunchedEffect(gone) { if (gone) opened = null }
-            // The chosen client's tile goes back to the page.
-            val choose = { pkg: String -> opened = if (opened == pkg) null else pkg }
-            val page: @Composable (Modifier) -> Unit = { m ->
-                BoxWithConstraints(m.clip(if (wc == WidthClass.Compact) RectangleShape else RoundedCornerShape(topStart = RADIUS_PAGE))) {
-                    Scene()
-                    Box(Modifier.fillMaxSize().padding(start = 12.dp, end = 12.dp, top = 10.dp)) {
-                        when (tab) {
-                            Tab.Clients -> ClientsPage(model) { opened = it }
-                            Tab.Cloner -> ClonerPage()
-                            Tab.Settings -> SettingsPage(model)
-                            Tab.Activity -> ActivityPage(model)
-                        }
-                    }
-                    if (client != null) ClientPreview(model, client, maxWidth, maxHeight, show = { opened = it }) { opened = null }
-                    NoticeHost(model, Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp))
-                }
-            }
+            val compact = wc == WidthClass.Compact
+            val tiles = Style.skin.tiles
+            Scene()
             Column(Modifier.fillMaxSize()) {
                 TopBar(model, tab, show)
-                if (wc == WidthClass.Compact) {
-                    if (Style.skin.tiles) ClientTiles(model, opened, rail = false, choose)
-                    page(Modifier.weight(1f).fillMaxWidth())
-                    BottomNav(tab, show)
-                } else {
-                    Row(Modifier.weight(1f)) {
-                        if (Style.skin.tiles) ClientTiles(model, opened, rail = true, choose)
-                        page(Modifier.weight(1f).fillMaxHeight())
+                if (compact && tiles) ClientTiles(model, opened, rail = false, choose)
+                Row(Modifier.weight(1f)) {
+                    if (!compact && tiles) ClientTiles(model, opened, rail = true, choose)
+                    val side = if (compact) 12.dp else EDGE
+                    BoxWithConstraints(Modifier.weight(1f).fillMaxHeight().padding(start = if (compact || !tiles) side else 12.dp, end = side, top = if (compact) 0.dp else 4.dp)) {
+                        // Behind an opened client the page is kept as it is, but not drawn.
+                        val covered = client != null
+                        Box(
+                            Modifier.fillMaxSize().layout { page, room ->
+                                val p = page.measure(room)
+                                layout(p.width, p.height) { if (!covered) p.place(0, 0) }
+                            },
+                        ) {
+                            when (tab) {
+                                Tab.Clients -> ClientsPage(model) { opened = it }
+                                Tab.Cloner -> ClonerPage()
+                                Tab.Settings -> SettingsPage(model)
+                                Tab.Activity -> ActivityPage(model)
+                            }
+                        }
+                        val pageW = maxWidth
+                        val pageH = maxHeight - 12.dp
+                        if (client != null) Box(Modifier.padding(bottom = 12.dp)) {
+                            ClientPreview(model, client, pageW, pageH, show = { opened = it }) { opened = null }
+                        }
+                        NoticeHost(model, Modifier.align(Alignment.BottomCenter).padding(bottom = 18.dp))
                     }
                 }
+                if (compact) BottomNav(tab, show)
             }
         }
     }

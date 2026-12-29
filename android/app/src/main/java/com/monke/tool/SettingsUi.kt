@@ -1,12 +1,9 @@
 package com.monke.tool
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -26,11 +23,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -75,6 +69,7 @@ private class SettingsForm {
     var clientHeight by mutableStateOf(720)
     var fpsCap by mutableStateOf("0")
     var cardRefresh by mutableStateOf("1000")
+    var cardLive by mutableStateOf(false)
     var cardPx by mutableStateOf("360")
     var showPics by mutableStateOf(true)
     var showBar by mutableStateOf(true)
@@ -125,6 +120,7 @@ private class SettingsForm {
         clientHeight = o.optInt("client_height", 720)
         fpsCap = o.optInt("client_fps_cap", 0).toString()
         cardRefresh = (o.optLong("card_refresh_ms", 1000) / 1000).toString()
+        cardLive = o.optBoolean("card_live", false)
         cardPx = o.optInt("card_picture_px", 360).toString()
         showPics = o.optBoolean("show_card_pictures", true)
         showBar = o.optBoolean("show_countdown_bar", true)
@@ -180,6 +176,7 @@ private class SettingsForm {
             .put("client_height", clientHeight)
             .put("client_fps_cap", i(fpsCap, 0).let { if (it <= 0) 0 else it.coerceIn(5, 240) })
             .put("card_refresh_ms", l(cardRefresh, 1).coerceIn(0, 60) * 1000)
+            .put("card_live", cardLive)
             .put("card_picture_px", i(cardPx, 360).coerceIn(160, 640))
             .put("show_card_pictures", showPics)
             .put("show_countdown_bar", showBar)
@@ -259,37 +256,28 @@ internal fun <T> ChoiceRow(label: String, description: String, options: List<Pai
     SettingRow(label, description, stack = narrow()) { Segments(options, current, onPick = onPick) }
 }
 
-/** Setting lines in one panel, separated by hairlines. */
+/** Setting lines, separated by hairlines. The panel around them is the page's own. */
 @Composable
 internal fun Rows(vararg rows: @Composable () -> Unit) {
-    ListCard {
-        rows.forEachIndexed { i, row ->
-            row()
-            if (i < rows.lastIndex) Divider()
-        }
+    val now = partsSoFar(rows.size)
+    for (i in 0 until now) {
+        if (i > 0) Divider()
+        rows[i]()
     }
 }
 
-/** Title and, always in the same place under it, whether the last change is saved. */
+/** Title and, always in the same place beside it, whether the last change is saved. */
 @Composable
 private fun Head(state: () -> String, onReload: () -> Unit) {
     val now = state()
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            FitText("Settings", Fg, PAGE, fontWeight = FontWeight.Bold)
-            Text(
-                now.ifEmpty { "Changes save by themselves" },
-                color = when (now) {
-                    "", SAVING -> Fg3
-                    SAVED -> Ok
-                    else -> Err
-                },
-                fontSize = META,
-            )
-        }
-        Spacer(Modifier.width(8.dp))
-        GhostButton("Reload", Ico.Refresh, onClick = onReload)
-    }
+    PageHeader(
+        "Settings", now.ifEmpty { "Changes save by themselves" },
+        when (now) {
+            "", SAVING -> Fg3
+            SAVED -> Ok
+            else -> Err
+        },
+    ) { GhostButton("Reload", Ico.Refresh, onClick = onReload) }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -300,8 +288,8 @@ internal fun SettingsPage(model: AppModel) {
     val narrow = narrow()
     val scope = rememberCoroutineScope()
     // Marked as saved, so a config that can't be read is never overwritten with these values.
-    val f = remember { SettingsForm().apply { markSaved() } }
-    var loaded by remember { mutableStateOf(false) }
+    val f = remember { SettingsForm().apply { model.config?.let(::load); markSaved() } }
+    var loaded by remember { mutableStateOf(model.config != null) }
     var state by remember { mutableStateOf("") }
     var edits by remember { mutableIntStateOf(0) }
     var displayBusy by remember { mutableStateOf(false) }
@@ -310,10 +298,12 @@ internal fun SettingsPage(model: AppModel) {
     var group by rememberSaveable { mutableStateOf(Group.Game) }
     val (armed, confirm) = rememberConfirm()
 
-    fun reload() {
+    /** [first]: the page already shows what was read a moment ago, and an edit since then stays. */
+    fun reload(first: Boolean = false) {
         scope.launch(Dispatchers.IO) {
-            val o = runCatching { JSONObject(Native.configJson()) }.getOrNull()
+            val o = model.readConfig()
             withContext(Dispatchers.Main) {
+                if (first && edits > 0) return@withContext
                 if (o != null) {
                     f.load(o)
                     f.markSaved()
@@ -323,7 +313,7 @@ internal fun SettingsPage(model: AppModel) {
             }
         }
     }
-    LaunchedEffect(Unit) { reload() }
+    LaunchedEffect(Unit) { reload(first = true) }
 
     // Every change saves itself 400 ms after the last edit; no Save button.
     fun edit(change: () -> Unit) {
@@ -339,6 +329,7 @@ internal fun SettingsPage(model: AppModel) {
         val err = errorOf { Native.saveSettings(changed.toString()) }
         if (err.isEmpty()) {
             f.markSaved(sent)
+            withContext(Dispatchers.IO) { model.readConfig() }
             if (changed.has("wake_lock")) withContext(Dispatchers.IO) { MonkeService.stayAwake(ctx.applicationContext) }
         }
         state = if (err.isEmpty()) SAVED else "Not saved: $err. The next change tries again."
@@ -350,6 +341,7 @@ internal fun SettingsPage(model: AppModel) {
             val left = if (loaded) f.changes() else JSONObject()
             if (left.length() > 0) model.scope.launch(Dispatchers.IO) {
                 runCatching { Native.saveSettings(left.toString()) }
+                model.readConfig()
                 if (left.has("wake_lock")) MonkeService.stayAwake(ctx.applicationContext)
             }
         }
@@ -385,7 +377,14 @@ internal fun SettingsPage(model: AppModel) {
                             listOf(720 to "1280 × 720", 540 to "960 × 540", 360 to "640 × 360"), f.clientHeight,
                         ) { v -> edit { f.clientHeight = v } }
                     },
-                    { NumberRow("Card preview speed", "Seconds between card picture updates. 0 stops them.", f.cardRefresh, "1", "s") { v -> edit { f.cardRefresh = v } } },
+                    {
+                        SwitchRow(
+                            "Live card previews",
+                            "Up to 10 pictures a second, fewer when the phone is busy. Heavier for the phone. Off uses the speed below.",
+                            f.cardLive,
+                        ) { v -> edit { f.cardLive = v } }
+                    },
+                    { NumberRow("Card preview speed", if (f.cardLive) "Not used while the previews are live" else "Seconds between card picture updates. 0 stops them.", f.cardRefresh, "1", "s") { v -> edit { f.cardRefresh = v } } },
                     {
                         ChoiceRow(
                             "Card picture sharpness", "Width of the card pictures in pixels. Wider is sharper, but heavier for the phone.",
@@ -544,7 +543,7 @@ internal fun SettingsPage(model: AppModel) {
             model.toast("Defaults restored")
         }
         Spacer(Modifier.height(3.dp))
-        Text("Place, webhook, look and accounts stay.", color = Fg3, fontSize = MICRO)
+        Text("Place, webhook, look and accounts stay.", Modifier.padding(horizontal = 6.dp), color = Fg3, fontSize = MICRO)
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -554,21 +553,15 @@ internal fun SettingsPage(model: AppModel) {
             Spinner(Fg3, 20.dp)
             return@Column
         }
-        // Another group starts at its top.
-        key(group) {
-            TwoPanes(200.dp, list = {
-                Group.entries.forEach { g ->
-                    PaneRow(g.title, g == group, if (compact) Modifier else Modifier.fillMaxWidth(), g.icon) { group = g }
-                }
-                if (!compact) defaults()
-            }) {
-                groupRows()
-                if (compact) {
-                    Spacer(Modifier.height(16.dp))
-                    defaults()
-                }
+        TwoPanes(186.dp, list = {
+            Group.entries.forEach { g ->
+                PaneRow(g.title, g == group, if (compact) Modifier else Modifier.fillMaxWidth(), g.icon) { group = g }
             }
-        }
+            if (!compact) {
+                Spacer(Modifier.height(4.dp))
+                defaults()
+            } else if (group != Group.Look && group != Group.Update) defaults()
+        }, shown = group, framed = group != Group.Look && group != Group.Update) { groupRows() }
     }
 }
 
@@ -592,7 +585,8 @@ private fun VersionList(model: AppModel) {
     Section("All versions", "Your accounts and settings stay")
     Spacer(Modifier.height(8.dp))
     ListCard {
-        model.versions.forEachIndexed { i, v ->
+        val now = partsSoFar(model.versions.size)
+        model.versions.take(now).forEachIndexed { i, v ->
             val note = if (v.code < FIRST_WITH_UPDATE) "${v.notes} It can’t update itself. To come back, install Monke from its GitHub page.".trim() else v.notes
             SettingRow(v.name, note) {
                 if (v.code == model.versionCode) {
@@ -604,7 +598,7 @@ private fun VersionList(model: AppModel) {
                     }
                 }
             }
-            if (i < model.versions.lastIndex) Divider()
+            if (i < now - 1) Divider()
         }
     }
     Spacer(Modifier.height(10.dp))

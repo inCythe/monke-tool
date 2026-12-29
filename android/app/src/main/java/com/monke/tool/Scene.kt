@@ -12,16 +12,16 @@ import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
@@ -31,19 +31,21 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.PI
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** What can be behind the pages. */
 internal enum class Backdrop(val key: String, val label: String) {
+    Logo("logo", "Monke"),
     Leaves("leaves", "Leaves"),
     Stars("stars", "Stars"),
     Waves("waves", "Waves"),
@@ -89,14 +91,18 @@ internal fun Scene(modifier: Modifier = Modifier) {
     )
 }
 
+/** Drawn once while Monke runs, so the Look page opens with all of them. Main thread. */
+private val samples = HashMap<Pair<Backdrop, Ground>, ImageBitmap>()
+
 /** A small one of [skin]'s backgrounds, to choose from. */
 @Composable
 internal fun SceneSample(skin: Skin, round: Dp) {
-    val density = LocalDensity.current.density
-    var picture by remember { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(skin.backdrop, skin.ground, density) {
+    val which = skin.backdrop to skin.ground
+    var picture by remember(which) { mutableStateOf(samples[which]) }
+    LaunchedEffect(which) {
         // Drawn as for a page and made small, so it looks the same.
-        picture = withContext(Dispatchers.Default) { runCatching { scene(skin.backdrop, skin.ground, IntSize(740, 420), 1f) }.getOrNull() }
+        if (picture == null) picture = withContext(Dispatchers.Default) { runCatching { scene(which.first, which.second, IntSize(560, 316), 1f) }.getOrNull() }
+            ?.also { samples[which] = it }
     }
     Box(
         Modifier.fillMaxSize().clip(RoundedCornerShape(round)).background(skin.ground.night).drawBehind {
@@ -141,7 +147,12 @@ private fun scene(what: Backdrop, ground: Ground, size: IntSize, density: Float)
     val canvas = Canvas(out)
     canvas.scale(k, k)
     val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    fun shade(l: Float) = ground.shade(0.52f, l).toArgb()
+    fun shade(l: Float) = ground.shade(0.45f, l * 0.8f).toArgb()
+    if (what == Backdrop.Logo) {
+        canvas.drawColor(ground.night.toArgb())
+        logo(canvas, paint, ground.art.toArgb(), w, h)
+        return out.asImageBitmap()
+    }
     // An oval light, a little above the middle.
     canvas.save()
     canvas.scale(w, h)
@@ -204,6 +215,18 @@ private fun scene(what: Backdrop, ground: Ground, size: IntSize, density: Float)
         else -> Unit
     }
     return out.asImageBitmap()
+}
+
+/** The M of the logo, so large that only its legs are seen. */
+private fun logo(canvas: Canvas, paint: Paint, color: Int, w: Float, h: Float) {
+    val k = maxOf(w / 96, h / 90)
+    paint.style = Paint.Style.STROKE
+    paint.strokeCap = Paint.Cap.ROUND
+    paint.strokeWidth = 9f
+    paint.color = color
+    canvas.translate(w / 2 - 54 * k, h / 2 - 77 * k)
+    canvas.scale(k, k)
+    canvas.drawPath(androidx.core.graphics.PathParser.createPathFromPathData(LOGO_M), paint)
 }
 
 /** Everything below a wavy line around [top]. */
