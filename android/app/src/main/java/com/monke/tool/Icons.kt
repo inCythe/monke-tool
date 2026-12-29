@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -101,13 +102,15 @@ private val logoM by lazy(LazyThreadSafetyMode.NONE) { PathParser().parsePathStr
 private val logoEars by lazy(LazyThreadSafetyMode.NONE) { PathParser().parsePathString(LOGO_EARS).toPath() }
 private val GOLD = Brush.linearGradient(0f to Color(0xFFFFEB8A), 0.45f to Color(0xFFFFC83A), 1f to Color(0xFFFF7D33), start = Offset(28f, 28f), end = Offset(80f, 82f))
 
-/** The logo without its box, [width] wide and 0.75 of that high. [ghost]: only a hint of it, in this colour. */
+/** The logo without its box, [width] wide and 0.75 of that high. [ghost]: only a hint of it, in this colour.
+ *  The hint is faded as a whole: see-through strokes would show where the ears lie over the M. */
 @Composable
 internal fun Logo(width: Dp, ghost: Color? = null) {
-    Canvas(Modifier.size(width, width * 0.75f)) {
+    val faded = if (ghost == null) Modifier else Modifier.graphicsLayer { alpha = ghost.alpha }
+    Canvas(Modifier.size(width, width * 0.75f).then(faded)) {
         val k = size.width / 72f
         withTransform({ scale(k, k, Offset.Zero); translate(-18f, -30f) }) {
-            val color = ghost?.let(::SolidColor) ?: GOLD
+            val color = ghost?.let { SolidColor(it.copy(alpha = 1f)) } ?: GOLD
             drawPath(logoEars, color, style = Stroke(6.5f, cap = StrokeCap.Round))
             drawPath(logoM, color, style = Stroke(9f, cap = StrokeCap.Round))
             if (ghost == null) for (x in floatArrayOf(44f, 64f)) drawCircle(Color.White, 3.7f, Offset(x, 53f))
