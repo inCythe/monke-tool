@@ -480,7 +480,7 @@ private fun App() {
                             Tab.Activity -> ActivityPage(model)
                         }
                     }
-                    if (client != null) ClientPreview(model, client, maxWidth, maxHeight) { opened = null }
+                    if (client != null) ClientPreview(model, client, maxWidth, maxHeight, show = { opened = it }) { opened = null }
                     NoticeHost(model, Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp))
                 }
             }

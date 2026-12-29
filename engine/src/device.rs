@@ -1946,12 +1946,17 @@ pub fn login_launch_script(package: &str) -> String {
     let pkg = package.trim();
     let place = crate::clients::place_step(pkg);
     let launcher = launcher_step(pkg);
-    let screen = crate::screens::flag(pkg);
-    format!(
-        r#"{place}; {launcher}; am start {screen}-a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$A" >/dev/null 2>&1; i=0; while [ $i -lt 50 ]; do [ -n "$(pidof {pkg})" ] && break; sleep 0.2; i=$((i+1)); done; [ -z "$(pidof {pkg})" ] && echo "OPEN_FAILED {pkg}"; true"#
-    )
+    format!("{place}; {launcher}; {}", start_launcher_step(pkg, &crate::screens::flag(pkg)))
 }
 
+/// Starts `$A` and waits for the client's process. On a loaded phone that took longer
+/// than the 10 s this once allowed, and an open client was reported as not opened.
+/// 10 s are left for a start Android itself refuses.
+fn start_launcher_step(pkg: &str, screen: &str) -> String {
+    format!(
+        r#"W=45; case "$(am start {screen}-a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$A" 2>&1)" in *Error*|*Exception*) W=10 ;; esac; E=$(($(date +%s)+W)); while [ -z "$(pidof {pkg})" ]; do [ $(date +%s) -ge $E ] && {{ echo "OPEN_FAILED {pkg}"; break; }}; sleep 0.3; done; true"#
+    )
+}
 
 /// Open Roblox itself in this client, signed in or not, without joining a game: a leftover background process goes
 /// first, so the window settings and the start are clean.
@@ -2624,6 +2629,27 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    /// With a clock that `sleep` moves on by five seconds.
+    #[test]
+    fn a_slow_client_is_not_reported_as_not_opened() {
+        let clock = std::env::temp_dir().join(format!("monke_clock_{}", std::process::id()));
+        let file = clock.display().to_string().replace('\\', "/");
+        let run = |says: &str, opens_at: u32| {
+            let script = format!(
+                r#"T='{file}'; echo 0 > "$T"; A=x/y; am() {{ echo '{says}'; }}; date() {{ cat "$T"; }}; sleep() {{ echo $(($(cat "$T")+5)) > "$T"; }}; pidof() {{ [ $(cat "$T") -ge {opens_at} ] && echo 77; }}; {}; cat "$T""#,
+                super::start_launcher_step("free.nokaF", "")
+            );
+            let out = std::process::Command::new("sh").args(["-c", &script]).output().expect("run sh");
+            String::from_utf8_lossy(&out.stdout).trim().replace('\n', " ")
+        };
+        let starting = "Starting: Intent { cmp=x/y }";
+        assert_eq!(run(starting, 0), "0", "open at once, no waiting");
+        assert_eq!(run(starting, 30), "30", "slow, but it opened");
+        assert_eq!(run(starting, 999), "OPEN_FAILED free.nokaF 45");
+        assert_eq!(run("Error: Activity class {x/y} does not exist.", 999), "OPEN_FAILED free.nokaF 10");
+        let _ = std::fs::remove_file(clock);
     }
 
     #[test]

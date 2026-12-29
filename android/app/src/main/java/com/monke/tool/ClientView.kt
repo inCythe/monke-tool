@@ -15,6 +15,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -93,18 +96,29 @@ private fun ClearLogs(model: AppModel, c: Client, start: Boolean, modifier: Modi
     }
 }
 
+/** All clients, to go from one to the next without closing the large view. */
+@Composable
+private fun Switcher(model: AppModel, shown: String, modifier: Modifier, show: (String) -> Unit) {
+    Row(modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
+        model.clients.forEach { c -> ClientTile(model, c, c.pkg == shown, HEADER) { if (it != shown) show(it) } }
+    }
+}
+
 /** One client, live and ready to use, over the darkened page. The rail beside it stays usable. */
 @Composable
-internal fun ClientPreview(model: AppModel, client: Client, pageWidth: Dp, pageHeight: Dp, leave: () -> Unit) {
+internal fun ClientPreview(
+    model: AppModel, client: Client, pageWidth: Dp, pageHeight: Dp, show: (String) -> Unit, leave: () -> Unit,
+) {
     // The fps change all the time; TimeLine reads them itself.
     val c = client.copy(fps = 0)
     val tall = pageHeight > pageWidth
+    val others = model.clients.size > 1
     val columns = if (LocalWidthClass.current == WidthClass.Compact) 2 else 3
     val header = if (tall) HEADER_TALL else HEADER
     val aroundW = (EDGE + PAD) * 2 + if (tall) 0.dp else GAP + BUTTONS
     // A signed-in client has six buttons.
     val buttonsH = (BUTTON + BUTTON_GAP) * (6 / columns) - BUTTON_GAP
-    val aroundH = (EDGE + PAD) * 2 + header + GAP + if (tall) GAP + buttonsH + BUTTON_GAP + BUTTON else 0.dp
+    val aroundH = (EDGE + PAD) * 2 + header + GAP + if (tall) GAP + buttonsH + BUTTON_GAP + BUTTON + (if (others) HEADER + GAP else 0.dp) else 0.dp
     val picture = minOf(pageWidth - aroundW, (pageHeight - aroundH) * (16f / 9f))
     val entry = remember { Animatable(0f) }
     LaunchedEffect(Unit) { entry.animateTo(1f, moving(140)) }
@@ -139,10 +153,15 @@ internal fun ClientPreview(model: AppModel, client: Client, pageWidth: Dp, pageH
                         TimeLine(model, c.pkg, META)
                         More(model, look, META)
                     }
+                    if (others) Switcher(model, c.pkg, Modifier.widthIn(max = picture / 2).padding(end = 10.dp), show)
                 }
                 IconAction(Ico.X, "Close the large view, the client stays open", back = Raised, onClick = leave)
             }
             Spacer(Modifier.height(GAP))
+            if (tall && others) {
+                Switcher(model, c.pkg, Modifier.fillMaxWidth(), show)
+                Spacer(Modifier.height(GAP))
+            }
             val live: @Composable () -> Unit = {
                 Box(Modifier.width(picture).clip(RoundedCornerShape(RADIUS_XS))) {
                     key(c.pkg) { Picture(model, c, Modifier.fillMaxWidth(), live = true) }

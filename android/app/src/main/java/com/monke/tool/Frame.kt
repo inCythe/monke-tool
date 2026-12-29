@@ -40,6 +40,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
@@ -153,23 +154,27 @@ internal fun Meters(model: AppModel, modifier: Modifier = Modifier) {
     }
 }
 
+/** A client's letter with the colour of its state. */
+@Composable
+internal fun ClientTile(model: AppModel, c: Client, on: Boolean, size: Dp, choose: (String) -> Unit) {
+    val tone = toneOf(c, model.running)
+    Box(
+        Modifier.size(size).semantics { selected = on }
+            .press(if (on) ChosenHigh else Tile, role = Role.Tab, label = "Client ${c.letter}, ${c.name}, ${c.status}") { choose(c.pkg) }
+            .drawBehind {
+                val r = 3.5.dp.toPx()
+                val edge = size.toPx() / 8
+                drawCircle(tone.color, r, Offset(this.size.width - r - edge, r + edge))
+            },
+        contentAlignment = Alignment.Center,
+    ) { Text(c.letter, color = if (c.isOpen || on) Fg else Fg3, fontSize = SUBTITLE, fontWeight = FontWeight.Bold) }
+}
+
 /** Every client, one tap away from any page: down the left side, or in a row on a narrow screen. */
 @Composable
 internal fun ClientTiles(model: AppModel, opened: String?, rail: Boolean, choose: (String) -> Unit) {
     val tiles: @Composable () -> Unit = {
-        model.clients.forEach { c ->
-            val on = c.pkg == opened
-            val tone = toneOf(c, model.running)
-            Box(
-                Modifier.size(if (rail) 40.dp else 38.dp).semantics { selected = on }
-                    .press(if (on) ChosenHigh else Tile, role = Role.Tab, label = "Client ${c.letter}, ${c.name}, ${c.status}") { choose(c.pkg) }
-                    .drawBehind {
-                        val r = 3.5.dp.toPx()
-                        drawCircle(tone.color, r, Offset(size.width - r - 5.dp.toPx(), r + 5.dp.toPx()))
-                    },
-                contentAlignment = Alignment.Center,
-            ) { Text(c.letter, color = if (c.isOpen || on) Fg else Fg3, fontSize = SUBTITLE, fontWeight = FontWeight.Bold) }
-        }
+        model.clients.forEach { c -> ClientTile(model, c, c.pkg == opened, if (rail) 40.dp else 38.dp, choose) }
     }
     if (rail) {
         Column(Modifier.width(RAIL).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
