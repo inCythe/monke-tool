@@ -23,6 +23,9 @@ object Native {
     /** Sends one status message to the Discord webhook; empty on success. */
     external fun testWebhook(): String
 
+    /** Sends accounts.txt to the Discord webhook; empty on success. */
+    external fun sendAccountsFile(): String
+
     // The clients' own screens, see [Screens] and `screens.rs`.
     /** Starts the helper that owns them; "" or why it can't. */
     external fun screenHelper(apk: String, secret: String, uid: Int, build: Int): String

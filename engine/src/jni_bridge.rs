@@ -348,6 +348,10 @@ pub extern "system" fn Java_com_monke_tool_Native_startEngine<'l>(
         s.started = std::time::Instant::now();
     }
     drop(pause);
+    // Going on after Android ended Monke is no new start.
+    if !resume {
+        crate::engine::tell_started(&cfg, &shared);
+    }
     let engine = Engine::start(cfg, shared.clone(), resume);
     runtime().engine = Some(engine);
     log::info!("engine started from kotlin (resume={resume})");
@@ -364,6 +368,8 @@ pub extern "system" fn Java_com_monke_tool_Native_stopEngine<'l>(
     // Closing the clients takes a while, and the process may end meanwhile.
     crate::journal::note("monitoring is asked to stop");
     if let Some(engine) = engine {
+        let cfg = crate::state::lock(&shared_ref()).config.clone();
+        crate::engine::tell_stopped(&cfg, &shared_ref());
         engine.signal_stop();
         engine.stop_async();
     }
@@ -1832,6 +1838,26 @@ pub extern "system" fn Java_com_monke_tool_Native_testWebhook<'l>(mut env: JNIEn
         }
     };
     env.new_string(answer).unwrap().into_raw()
+}
+
+/// Send `accounts.txt` to the Discord webhook right now. Empty string on success,
+/// otherwise the reason.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_sendAccountsFile<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
+    init_logging();
+    let shared = shared_ref();
+    sync_accounts(&shared);
+    let answer = match crate::engine::send_accounts_now(&Config::load(), &shared) {
+        Ok(()) => {
+            crate::state::log(&shared, crate::model::Level::Ok, "accounts file sent");
+            String::new()
+        }
+        Err(e) => {
+            crate::state::log(&shared, crate::model::Level::Error, format!("accounts file not sent: {e}"));
+            e
+        }
+    };
+    jstring_out(&mut env, &answer)
 }
 
 /// Close every client. Accounts count as stopped by hand, so monitoring leaves

@@ -237,9 +237,16 @@ pub struct Config {
     pub webhook_accounts: bool,
     /// Include cookie lines in the accounts text file.
     pub webhook_cookies: bool,
-    /// Send the accounts text file (`accounts.txt`) when an account is on the
-    /// list that was not sent before.
+    /// Send the accounts text file (`accounts.txt`) at every start of monitoring and
+    /// when an account is on the list that was not sent before.
     pub webhook_accounts_file: bool,
+    /// Also send it with every status message, always as the same message.
+    pub webhook_accounts_every: bool,
+    /// Word in every message with that file, to find it with Discord's search.
+    pub webhook_accounts_tag: String,
+    /// Send a message when monitoring starts / stops.
+    pub webhook_started: bool,
+    pub webhook_stopped: bool,
     /// Include the phone stats block (CPU/RAM/Swap/Disk/Temp/Uptime).
     pub webhook_device: bool,
     /// Send a full status webhook when an account drops / rejoins / is banned.
@@ -334,6 +341,10 @@ impl Default for Config {
             webhook_accounts: true,
             webhook_cookies: true,
             webhook_accounts_file: true,
+            webhook_accounts_every: false,
+            webhook_accounts_tag: "monke-accounts".into(),
+            webhook_started: true,
+            webhook_stopped: true,
             webhook_device: true,
             webhook_events: true,
             low_mem_pct: 0,

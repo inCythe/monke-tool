@@ -20,6 +20,12 @@ pub enum EventKind {
     /// Roblox gave up reaching the server just joined and shows error 279.
     /// `sure`: in the words only Roblox's own connection uses.
     ConnectFailed { sure: bool },
+    /// The server closed the connection and Roblox shows error 256. Without a code
+    /// and without the lines a connection otherwise ends with (`Teardown`).
+    Dropped,
+    /// Roblox's own error state, in which it shows its error window. 17 times in 62
+    /// logs, always while joining, and no client ever came back from it.
+    ErrorShown,
     /// Any teleport handshake marker (doTeleport, ...).
     Teleport,
     /// `Teleported.`: the old server is left for good.
@@ -245,6 +251,10 @@ pub fn parse_line(epoch: f64, payload: &str) -> Option<LogEvent> {
 
     let kind = if low.contains("banned") && (has_explicit || has_code) {
         EventKind::Ban
+    } else if low.contains("client has been disconnected with reason") {
+        EventKind::Dropped
+    } else if low.contains("session transition fsm: error occurred") {
+        EventKind::ErrorShown
     } else if low.contains("! joining game") {
         EventKind::Join {
             session: quoted(text).unwrap_or("").to_string(),
@@ -416,6 +426,31 @@ pub fn fold_from(
                 if view.answer_due || (*sure && (view.state == LogState::Starting || (view.teleporting && view.join_pending))) {
                     view.answer_due = true;
                     unreachable(&mut view, ev.epoch);
+                }
+            }
+            // An old server may say this too, as long as its connection is open or the
+            // new one has not answered. `ErrorShown` follows within a second.
+            EventKind::Dropped => {
+                let here = match view.state {
+                    LogState::Teleporting => view.join_pending,
+                    LogState::Starting => view.join_epoch > 0.0,
+                    state => state == LogState::InGame,
+                };
+                if here && !view.answer_due && view.closing_due == 0 {
+                    lost(&mut view, ev.epoch, 256, "the server closed the connection");
+                }
+            }
+            // Only while joining: a failed teleport may be an error too, and leaves the
+            // player in the game.
+            EventKind::ErrorShown => {
+                let joining = match view.state {
+                    LogState::Teleporting => view.join_pending,
+                    LogState::Starting => view.join_epoch > 0.0,
+                    _ => false,
+                };
+                if joining {
+                    view.state = LogState::Disconnected;
+                    view.last_disconnect = Some(Disconnect { epoch: ev.epoch, code: None, text: "Roblox shows an error window".into() });
                 }
             }
             EventKind::Ready => {
@@ -971,6 +1006,45 @@ mod tests {
             all.push(ev(171.0, &line(171.0, "Output", "Server RobloxGitHash: x")));
             assert_eq!(fold(&all, 172.0).state, LogState::InGame, "{said}");
         }
+    }
+
+    /// The lines of a real 256: no code, and none of the usual closing lines.
+    #[test]
+    fn the_error_window_of_a_teleport_ends_it() {
+        const DROPPED: &str = "Client has been disconnected with reason: Disconnected from game, please reconnect";
+        const SHOWN: &str = "Session Transition FSM: Error Occurred.";
+        let accepted = (105.0, "Network", "Connection accepted from 9.9.9.9|6");
+        let gone = (112.0, "Network", DROPPED);
+        let shown = (112.3, "Output", SHOWN);
+        for lines in [vec![accepted, gone], vec![accepted, gone, shown], vec![accepted, shown], vec![shown]] {
+            let mut all = joining_the_next(&lines);
+            let view = fold(&all, 113.0);
+            assert_eq!((view.state, view.last_disconnect.is_some()), (LogState::Disconnected, true), "{lines:?}");
+            // The old server's remains don't bring it back.
+            all.push(ev(120.0, &line(120.0, "NetworkClient", "Client:Disconnect")));
+            all.push(ev(121.0, &line(121.0, "X", "Destroying MegaReplicator.")));
+            assert_eq!(fold(&all, 122.0).state, LogState::Disconnected, "{lines:?}");
+            // Loading after all does.
+            all.push(ev(130.0, &line(130.0, "Output", "Server RobloxGitHash: x")));
+            assert_eq!(fold(&all, 131.0).state, LogState::InGame, "{lines:?}");
+        }
+        // Before the new server's answer it can only be the old one.
+        assert_eq!(fold(&joining_the_next(&[gone]), 113.0).state, LogState::Teleporting);
+        // The reason Roblox gave first stays.
+        let refused = (111.0, "NetworkClient", "Failed to connect to server after falling back from RbxTransport to RakNet.");
+        let view = fold(&joining_the_next(&[refused, shown]), 113.0);
+        assert_eq!(view.last_disconnect.and_then(|d| d.code), Some(279));
+        // In the game: the drop counts, a mere error (a failed teleport?) does not.
+        let playing = |said| {
+            let mut all = joining_the_next(&[accepted]);
+            all.push(ev(130.0, &line(130.0, "Output", "Server RobloxGitHash: x")));
+            all.push(ev(200.0, &line(200.0, "Network", said)));
+            fold(&all, 201.0).state
+        };
+        assert_eq!(playing(DROPPED), LogState::Disconnected);
+        assert_eq!(playing(SHOWN), LogState::InGame);
+        // What a script prints is no proof.
+        assert!(parse_line(1.0, &line(1.0, "CreatorOutput", SHOWN)).is_none());
     }
 
     /// Times of a real teleport on 2026-12-29, back to the server it came from.

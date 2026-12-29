@@ -713,6 +713,12 @@ fn new_accounts(archive: &AccountArchive, with_cookies: bool, waited: Duration) 
     new.into_iter().map(|(k, _)| k.clone()).collect()
 }
 
+/// The file of a start waits for logins that were never read, but not forever.
+fn start_ready(archive: &AccountArchive, with_cookies: bool, waited: Duration) -> bool {
+    let mut here = archive.accounts.values().filter(|e| e.active).peekable();
+    here.peek().is_some() && (!with_cookies || waited >= COOKIE_WAIT || here.all(|e| !e.cookie.is_empty()))
+}
+
 fn load_archive() -> AccountArchive {
     std::fs::read_to_string(crate::model::Config::archive_path())
         .ok()
@@ -816,7 +822,14 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
     let mut cookie_tried: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut cookie_told = (usize::MAX, 0);
     let mut cookie_owner: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let (file_tx, file_rx) = std::sync::mpsc::channel::<Vec<String>>();
+    let (file_tx, file_rx) = std::sync::mpsc::channel::<FileSent>();
+    // The message a file sent with every status goes into, see `webhook_accounts_every`.
+    let mut file_msg: Option<String> = None;
+    let mut next_every = Instant::now();
+    let file_busy = Arc::new(AtomicBool::new(false));
+    // Every start sends the file (user decision, 2026-12-29), until Discord has it.
+    let mut start_file = !resume;
+    let mut next_start = Instant::now();
     let mut new_since: Option<Instant> = None;
     let mut next_file = Instant::now();
 
@@ -1760,10 +1773,14 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     dirty = true;
                 }
             }
-            for key in file_rx.try_iter().flatten() {
-                if let Some(entry) = archive.accounts.get_mut(&key) {
-                    entry.sent = true;
-                    dirty = true;
+            for (keys, id) in file_rx.try_iter() {
+                file_msg = id.or(file_msg);
+                start_file = false;
+                for key in keys {
+                    if let Some(entry) = archive.accounts.get_mut(&key).filter(|e| !e.sent) {
+                        entry.sent = true;
+                        dirty = true;
+                    }
                 }
             }
             if dirty || last_archive_write.elapsed() >= Duration::from_secs(60) {
@@ -1772,18 +1789,44 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                 save_archive(&archive);
             }
         }
-        if archive.accounts.values().any(|e| e.active && !e.sent) {
+        start_file &= cfg.webhook_accounts_file;
+        if start_file {
+            if Instant::now() >= next_start
+                && start_ready(&archive, cfg.webhook_cookies, loop_started.elapsed())
+                && !file_busy.swap(true, Ordering::Relaxed)
+            {
+                next_start = Instant::now() + Duration::from_secs(120);
+                next_every = Instant::now() + Duration::from_secs(cfg.webhook_interval_s);
+                let all = archive.accounts.iter().filter(|(_, e)| e.active).map(|(k, _)| k.clone()).collect();
+                send_accounts_file(&cfg, &shared, &archive, "Monitoring started.", all, None, file_tx.clone(), file_busy.clone());
+            }
+        } else if archive.accounts.values().any(|e| e.active && !e.sent) {
             let waited = new_since.get_or_insert_with(Instant::now).elapsed();
             let new = new_accounts(&archive, cfg.webhook_cookies, waited);
             if !new.is_empty() && Instant::now() >= next_file {
                 // Long enough for the answer; without one it is tried again.
                 next_file = Instant::now() + Duration::from_secs(120);
-                let text = archive_text(&archive, cfg.webhook_cookies);
-                send_accounts_file(&cfg, &shared, text, new, file_tx.clone());
+                if cfg.webhook_accounts_file && !file_busy.swap(true, Ordering::Relaxed) {
+                    let note = format!("{} new.", new.len());
+                    send_accounts_file(&cfg, &shared, &archive, &note, new, None, file_tx.clone(), file_busy.clone());
+                    next_every = Instant::now() + Duration::from_secs(cfg.webhook_interval_s);
+                }
             }
         } else {
             new_since = None;
             next_file = Instant::now();
+        }
+
+        if cfg.webhook_accounts_every
+            && !start_file
+            && cfg.webhook_interval_s > 0
+            && Instant::now() >= next_every
+            && archive.accounts.values().any(|e| e.active)
+            && !file_busy.swap(true, Ordering::Relaxed)
+        {
+            next_every = Instant::now() + Duration::from_secs(cfg.webhook_interval_s);
+            let there = included(&archive, cfg.webhook_cookies);
+            send_accounts_file(&cfg, &shared, &archive, "", there, file_msg.clone(), file_tx.clone(), file_busy.clone());
         }
 
         // Discord live status message, sent from this app to Discord directly.
@@ -2209,27 +2252,138 @@ fn archive_text(archive: &AccountArchive, include_cookies: bool) -> String {
     out
 }
 
-/// `new` goes back through `sent` once Discord has the file.
-fn send_accounts_file(cfg: &Config, shared: &SharedRef, text: String, new: Vec<String>, sent: std::sync::mpsc::Sender<Vec<String>>) {
-    if cfg.webhook_url.trim().is_empty() || !cfg.webhook_accounts_file {
+/// The accounts Discord now has, and the id of a new message.
+type FileSent = (Vec<String>, Option<String>);
+
+/// Accounts a file made now has everything about; the others are still announced as new.
+fn included(archive: &AccountArchive, with_cookies: bool) -> Vec<String> {
+    let whole = |e: &ArchiveEntry| e.active && !(with_cookies && e.cookie.is_empty());
+    archive.accounts.iter().filter(|(_, e)| whole(e)).map(|(k, _)| k.clone()).collect()
+}
+
+fn accounts_message(cfg: &Config, shared: &SharedRef, archive: &AccountArchive, note: &str) -> (apis::Embed, String) {
+    let mut names: Vec<String> = archive.accounts.values().map(|e| e.username.clone()).collect();
+    names.sort();
+    let footer = status_snapshot(shared, None, None, None).footer;
+    let embed = apis::accounts_embed(&cfg.webhook_accounts_tag, note, &names, cfg.webhook_cookies, footer);
+    (embed, archive_text(archive, cfg.webhook_cookies))
+}
+
+/// Posts the file, or puts it into message `edit`. `new` goes back through `sent` once
+/// Discord has it.
+#[allow(clippy::too_many_arguments)]
+fn send_accounts_file(
+    cfg: &Config,
+    shared: &SharedRef,
+    archive: &AccountArchive,
+    note: &str,
+    new: Vec<String>,
+    edit: Option<String>,
+    sent: std::sync::mpsc::Sender<FileSent>,
+    busy: Arc<AtomicBool>,
+) {
+    if cfg.webhook_url.trim().is_empty() {
+        busy.store(false, Ordering::Relaxed);
         return;
     }
-    let note = format!("{} new, {} saved in total.", new.len(), text.matches("username:").count());
-    let embed = status_snapshot(shared, Some("Accounts"), Some(&note), None);
+    let (embed, text) = accounts_message(cfg, shared, archive, note);
     let url = cfg.webhook_url.clone();
     let shared_log = shared.clone();
     thread::spawn(move || {
         let agent = apis::agent();
         let files: Vec<(&str, &[u8])> = vec![("accounts.txt", text.as_bytes())];
-        match apis::send(&agent, &url, &embed, &files, None, None) {
+        let mut res = apis::send(&agent, &url, &embed, &files, edit.as_deref(), None);
+        if matches!(res, Ok(apis::Sent::Gone)) {
+            res = apis::send(&agent, &url, &embed, &files, None, None);
+        }
+        match res {
             Ok(res) => {
-                let _ = sent.send(new);
-                if let apis::Sent::Message(id) = res {
+                let id = if let apis::Sent::Message(id) = res { Some(id) } else { None };
+                if let Some(id) = &id {
                     log(&shared_log, Level::Info, format!("webhook accounts file posted ({id})"));
                 }
+                let _ = sent.send((new, id));
             }
             Err(e) => log(&shared_log, Level::Warn, format!("webhook: {e}")),
         }
+        busy.store(false, Ordering::Relaxed);
+    });
+}
+
+/// The button: the file as it is now, as a new message. Works without monitoring, so
+/// the logins are read here.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn send_accounts_now(cfg: &Config, shared: &SharedRef) -> Result<(), String> {
+    if cfg.webhook_url.trim().is_empty() {
+        return Err("Add a webhook URL first".into());
+    }
+    let mut cookies = std::collections::HashMap::new();
+    if cfg.webhook_cookies {
+        let pkgs: Vec<String> = cfg.accounts.iter().map(|a| a.package_or_default().to_string()).collect();
+        cookies = crate::device::cookie_values(cfg, &cfg.pad_code, &pkgs);
+    }
+    let mut archive = load_archive();
+    add_current(&mut archive, cfg, &cookies, now_epoch());
+    if archive.accounts.is_empty() {
+        return Err("No accounts on the list yet".into());
+    }
+    let (embed, text) = accounts_message(cfg, shared, &archive, "");
+    apis::send(&apis::agent(), &cfg.webhook_url, &embed, &[("accounts.txt", text.as_bytes())], None, None).map(|_| ())
+}
+
+/// The archive is only kept up to date while monitoring runs. Not saved from here:
+/// the monitor has its own copy.
+fn add_current(archive: &mut AccountArchive, cfg: &Config, cookies: &std::collections::HashMap<String, String>, now: i64) {
+    for a in &cfg.accounts {
+        let key = if a.user_id.trim().is_empty() { format!("name:{}", a.username) } else { a.user_id.clone() };
+        let entry = archive.accounts.entry(key).or_default();
+        entry.username = a.username.clone();
+        entry.user_id = a.user_id.clone();
+        entry.active = true;
+        if let Some(cookie) = cookies.get(a.package_or_default()) {
+            entry.cookie = cookie.clone();
+        }
+    }
+    archive.updated = now;
+}
+
+/// "Monitoring started" on Discord. Has its own switch, "Alerts" does not matter.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn tell_started(cfg: &Config, shared: &SharedRef) {
+    if cfg.webhook_started {
+        let n = cfg.accounts.len();
+        let text = format!("{n} {} will be opened one after the other.", if n == 1 { "account" } else { "accounts" });
+        send_notice(cfg, shared, "Monitoring started", &text, apis::Tone::Good);
+    }
+}
+
+/// Before the clients are closed: afterwards nobody knows who was in game.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn tell_stopped(cfg: &Config, shared: &SharedRef) {
+    if !cfg.webhook_stopped {
+        return;
+    }
+    let text = {
+        let s = lock(shared);
+        let playing = s.accounts.iter().filter(|rt| tone_for(&rt.detail, rt.status) == apis::Tone::Good).count();
+        format!(
+            "It ran for {}. {playing} of {} accounts were in game. All clients are being closed.",
+            apis::duration_text(s.started.elapsed().as_secs() as i64),
+            s.accounts.len()
+        )
+    };
+    send_notice(cfg, shared, "Monitoring stopped", &text, apis::Tone::Muted);
+}
+
+fn send_notice(cfg: &Config, shared: &SharedRef, title: &str, text: &str, tone: apis::Tone) {
+    if cfg.webhook_url.trim().is_empty() {
+        return;
+    }
+    let embed = apis::notice_embed(title, text, tone, status_snapshot(shared, None, None, None).footer);
+    let (url, shared, title) = (cfg.webhook_url.clone(), shared.clone(), title.to_lowercase());
+    thread::spawn(move || match apis::send(&apis::agent(), &url, &embed, &[], None, None) {
+        Ok(_) => log(&shared, Level::Info, format!("webhook: told that {title}")),
+        Err(e) => log(&shared, Level::Warn, format!("webhook: {e}")),
     });
 }
 
@@ -3144,6 +3298,34 @@ mod tests {
         assert_eq!(new_accounts(&again(&archive), true, no_wait), ["2"]);
         archive.accounts.get_mut("2").unwrap().sent = true;
         assert!(new_accounts(&again(&archive), true, no_wait).is_empty());
+    }
+
+    #[test]
+    fn the_file_of_a_start_waits_for_logins_only_so_long() {
+        let mut archive = AccountArchive::default();
+        assert!(!start_ready(&archive, false, COOKIE_WAIT), "nothing to send");
+        archive.accounts.insert("1".into(), ArchiveEntry { active: true, sent: true, ..Default::default() });
+        assert!(start_ready(&archive, false, Duration::ZERO));
+        assert!(!start_ready(&archive, true, Duration::ZERO));
+        assert!(start_ready(&archive, true, COOKIE_WAIT));
+        archive.accounts.get_mut("1").unwrap().cookie = "c".into();
+        assert!(start_ready(&archive, true, Duration::ZERO), "sent before does not matter");
+    }
+
+    #[test]
+    fn the_button_sends_accounts_the_archive_does_not_know_yet() {
+        let mut archive = AccountArchive::default();
+        archive.accounts.insert("1".into(), ArchiveEntry { username: "Old".into(), user_id: "1".into(), cookie: "a".into(), ..Default::default() });
+        let account = |name: &str, id: &str, pkg: &str| Account { username: name.into(), user_id: id.into(), package: pkg.into(), ..Default::default() };
+        let cfg = Config { accounts: vec![account("Old", "1", "free.nokaA"), account("New", "2", "free.nokaB")], ..Config::default() };
+        let cookies = [("free.nokaB".to_string(), "b".to_string())].into_iter().collect();
+        add_current(&mut archive, &cfg, &cookies, 5);
+        let text = archive_text(&archive, true);
+        assert!(text.contains("username: Old\nuser_id: 1\ncookie: a\n"), "a login that can't be read now is kept: {text}");
+        assert!(text.contains("username: New\nuser_id: 2\ncookie: b\n"), "{text}");
+        archive.accounts.get_mut("1").unwrap().cookie.clear();
+        assert_eq!(included(&archive, true), ["2"], "without its cookie it still counts as new");
+        assert_eq!(included(&archive, false).len(), 2);
     }
 
     #[test]

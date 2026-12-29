@@ -766,7 +766,7 @@ pub(crate) const LOG_MARKERS: &str = concat!(
     r"|Disconnection Notification|[Bb]anned|Detected application backgrounding",
     r"|nativeAppBridgeV2LeaveGame|endGameInBackground",
     r"|raiseTeleportInitFailedEvent|Teleport failed|Teleport init failed",
-    r"|Connection accepted from|Assigned peer id|onnection attempt failed|Handshake complete|Failed to connect to server",
+    r"|Connection accepted from|Assigned peer id|onnection attempt failed|Handshake complete|Failed to connect to server|FSM: Error Occurred",
 );
 
 /// How much of a log line the probe sends, and how much for one client.

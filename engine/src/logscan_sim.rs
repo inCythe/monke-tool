@@ -226,6 +226,8 @@ fn oracle(log: &[Line], end: f64) -> Truth {
                 Some(code) => Some((*t, Some(code))),
                 // Roblox gives up in two lines, a few ms apart; this is the first.
                 None if l.contains("Failed to connect to server at") => Some((*t, Some(279))),
+                // Error 256 on the screen; no client of 62 logs came back from it.
+                None if l.contains("Client has been disconnected with reason") => Some((*t, Some(256))),
                 None => l.contains("Server RobloxGitHash").then_some((*t, None)),
             });
             playing = false;
@@ -432,10 +434,12 @@ impl Rng {
 }
 
 /// How a session ends, and whether real logs show it (else it is only counted).
-const KINDS: [(&str, bool); 10] = [
+const KINDS: [(&str, bool); 11] = [
     ("goes on", true),
     ("join fails, 279", true),
     ("closed after accepted", true),
+    // 3 times on 2026-12-29: no `Client:Disconnect`, no `Time to disconnect`, no code.
+    ("dropped after accepted, 256", true),
     ("kicked while playing", true),
     ("log ends midway", true),
     ("IsTeleporting from a script", true),
@@ -602,6 +606,17 @@ fn session(seed: u64) -> Session {
         }
         let answered = m.accepted(accept, &server.clone());
         t = (accept + m.rng.skewed(5.0, if is("slow phone") { 120.0 } else { 60.0 })).max(answered);
+        if ends && is("dropped after accepted, 256") {
+            // The old connection may still be closing.
+            let at = accept + m.rng.within(0.5, 20.0);
+            m.log.retain(|l| l.0 < at || !l.1.contains("Assigned peer id"));
+            m.say(at, "FLog::Network", "Client has been disconnected with reason: Disconnected from game, please reconnect");
+            let shown = at + m.rng.within(0.05, 0.8);
+            m.say(shown, "FLog::Output", "Session Transition FSM: Error Occurred.");
+            m.truth.spans.push((join, Health::Fine, "joining"));
+            m.lose(at, at);
+            return finish(m, kind, at);
+        }
         if ends && is("closed after accepted") {
             // After the old one's end: before it, nobody could tell the two apart.
             let at = (accept + m.rng.within(1.0, 20.0)).max(old_done + 0.1).max(answered);

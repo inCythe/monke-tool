@@ -188,6 +188,8 @@ fn place_text(place: &str) -> Option<String> {
 }
 
 pub struct Embed {
+    /// Text above the box. Discord's search is sure to find words in here.
+    pub content: String,
     pub title: String,
     pub description: String,
     pub color: u32,
@@ -312,6 +314,7 @@ pub fn status_embed(
     }
     let version = env!("CARGO_PKG_VERSION");
     Embed {
+        content: String::new(),
         title,
         description: parts.join("\n"),
         color: tone.color(),
@@ -322,6 +325,37 @@ pub fn status_embed(
         },
         png: false,
     }
+}
+
+/// The message that carries `accounts.txt`: `tag` to search for, the names in the box.
+/// Discord shows the file itself below the box; it can't be put inside.
+pub fn accounts_embed(tag: &str, note: &str, names: &[String], cookies: bool, footer: String) -> Embed {
+    const SHOWN: usize = 60;
+    let mut lines: Vec<String> = names.iter().take(SHOWN).cloned().collect();
+    if names.len() > SHOWN {
+        lines.push(format!("and {} more", names.len() - SHOWN));
+    }
+    let count = format!("{} {}", names.len(), if names.len() == 1 { "account" } else { "accounts" });
+    let with = if cookies { "with login cookies" } else { "without login cookies" };
+    let note = if note.is_empty() { String::new() } else { format!(" {note}") };
+    Embed {
+        content: tag.trim().chars().take(100).collect(),
+        title: "Account file".into(),
+        description: format!("{count}, {with}.{note}\n{}", code_block(&lines)),
+        color: GREY,
+        footer,
+        png: false,
+    }
+}
+
+/// Monitoring started or stopped.
+pub fn notice_embed(title: &str, text: &str, tone: Tone, footer: String) -> Embed {
+    Embed { content: String::new(), title: title.into(), description: text.into(), color: tone.color(), footer, png: false }
+}
+
+/// "1h 06m"
+pub fn duration_text(secs: i64) -> String {
+    short_time(secs)
 }
 
 fn multipart(payload: &str, files: &[(&str, &[u8])]) -> (Vec<u8>, String) {
@@ -367,7 +401,7 @@ fn multipart(payload: &str, files: &[(&str, &[u8])]) -> (Vec<u8>, String) {
 fn payload_json(embed: &Embed, ping: Option<&str>, files: &[(&str, &[u8])]) -> String {
     let mut payload = json!({
         "username": "Monke Tool",
-        "content": "",
+        "content": embed.content,
         "embeds": [embed.to_json()],
         "allowed_mentions": { "parse": [] },
     });
@@ -467,6 +501,20 @@ pub fn iso_from_epoch(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_accounts_message_can_be_searched_for() {
+        let names: Vec<String> = (0..200).map(|n| format!("SomeLongAccountName{n}")).collect();
+        let embed = accounts_embed(" monke-accounts ", "2 new.", &names, true, "Phone".into());
+        let sent: Value = serde_json::from_str(&payload_json(&embed, None, &[("accounts.txt", b"x")])).unwrap();
+        assert_eq!(sent["content"], "monke-accounts");
+        assert_eq!(sent["allowed_mentions"]["parse"], json!([]), "the word can't ping anyone");
+        let text = sent["embeds"][0]["description"].as_str().unwrap();
+        assert!(text.starts_with("200 accounts, with login cookies. 2 new.\n") && text.contains("SomeLongAccountName0\n"), "{text}");
+        assert!(text.ends_with("and 140 more\n```") && text.len() < 4000, "{text}");
+        let none = accounts_embed("", "", &names[..1], false, String::new());
+        assert!(none.content.is_empty() && none.description.starts_with("1 account, without login cookies.\n"));
+    }
 
     fn rows() -> Vec<StatusRow> {
         vec![

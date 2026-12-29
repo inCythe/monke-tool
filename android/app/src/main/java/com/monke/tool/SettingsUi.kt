@@ -92,6 +92,10 @@ private class SettingsForm {
     var whAccounts by mutableStateOf(true)
     var whCookies by mutableStateOf(true)
     var whAccountsFile by mutableStateOf(true)
+    var whAccountsEvery by mutableStateOf(false)
+    var whAccountsTag by mutableStateOf("")
+    var whStarted by mutableStateOf(true)
+    var whStopped by mutableStateOf(true)
     var whDevice by mutableStateOf(true)
     var whEvents by mutableStateOf(true)
     var whScreenshot by mutableStateOf(true)
@@ -138,6 +142,10 @@ private class SettingsForm {
         whAccounts = o.optBoolean("webhook_accounts", true)
         whCookies = o.optBoolean("webhook_cookies", true)
         whAccountsFile = o.optBoolean("webhook_accounts_file", true)
+        whAccountsEvery = o.optBoolean("webhook_accounts_every", false)
+        whAccountsTag = o.optString("webhook_accounts_tag", "monke-accounts")
+        whStarted = o.optBoolean("webhook_started", true)
+        whStopped = o.optBoolean("webhook_stopped", true)
         whDevice = o.optBoolean("webhook_device", true)
         whEvents = o.optBoolean("webhook_events", true)
         whScreenshot = o.optBoolean("webhook_screenshot", true)
@@ -189,6 +197,10 @@ private class SettingsForm {
             .put("webhook_accounts", whAccounts)
             .put("webhook_cookies", whCookies)
             .put("webhook_accounts_file", whAccountsFile)
+            .put("webhook_accounts_every", whAccountsEvery)
+            .put("webhook_accounts_tag", whAccountsTag.trim())
+            .put("webhook_started", whStarted)
+            .put("webhook_stopped", whStopped)
             .put("webhook_device", whDevice)
             .put("webhook_events", whEvents)
             .put("webhook_screenshot", whScreenshot)
@@ -294,6 +306,7 @@ internal fun SettingsPage(model: AppModel) {
     var edits by remember { mutableIntStateOf(0) }
     var displayBusy by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
+    var sendingFile by remember { mutableStateOf(false) }
     var group by rememberSaveable { mutableStateOf(Group.Game) }
     val (armed, confirm) = rememberConfirm()
 
@@ -415,12 +428,32 @@ internal fun SettingsPage(model: AppModel) {
                 },
                 { SwitchRow("Accounts", "The state of every account", f.whAccounts) { v -> edit { f.whAccounts = v } } },
                 { SwitchRow("Phone health", "CPU, RAM, swap, disk, temperature and uptime", f.whDevice) { v -> edit { f.whDevice = v } } },
-                { SwitchRow("Alerts", "All alert messages. Off sends only the status message.", f.whEvents) { v -> edit { f.whEvents = v } } },
-                { SwitchRow("Rejoin alerts", "Send a message when an account rejoins", f.whRejoin) { v -> edit { f.whRejoin = v } } },
-                { SwitchRow("Ban alerts", "Send a message when an account is banned", f.whBan) { v -> edit { f.whBan = v } } },
+                { SwitchRow("Alerts", "Main switch for rejoin, ban and locked account alerts", f.whEvents) { v -> edit { f.whEvents = v } } },
+                { SwitchRow("Rejoin alerts", "When a client went offline and is restarted. Needs Alerts.", f.whRejoin) { v -> edit { f.whRejoin = v } } },
+                { SwitchRow("Ban alerts", "When an account is banned from the game. Needs Alerts.", f.whBan) { v -> edit { f.whBan = v } } },
                 { SwitchRow("Screenshot", "Attach the screen to messages", f.whScreenshot) { v -> edit { f.whScreenshot = v } } },
-                { SwitchRow("Accounts file", "Send accounts.txt when a new account is added", f.whAccountsFile) { v -> edit { f.whAccountsFile = v } } },
+                { SwitchRow("Monitoring started", "Send a message when monitoring starts", f.whStarted) { v -> edit { f.whStarted = v } } },
+                { SwitchRow("Monitoring stopped", "Send a message when monitoring stops", f.whStopped) { v -> edit { f.whStopped = v } } },
+                { SwitchRow("Accounts file", "Send accounts.txt when monitoring starts and when a new account is added", f.whAccountsFile) { v -> edit { f.whAccountsFile = v } } },
+                { SwitchRow("Accounts file with every status", "Keeps one message with the newest file, as often as the status", f.whAccountsEvery) { v -> edit { f.whAccountsEvery = v } } },
+                {
+                    SettingRow("Search word", "Written above every accounts file, to find it with Discord's search", stack = narrow) {
+                        InlineField(f.whAccountsTag, "monke-accounts", number = false, modifier = Modifier.width(200.dp)) { v -> edit { f.whAccountsTag = v } }
+                    }
+                },
                 { SwitchRow("Login cookies in the accounts file", "Anyone who can read the channel can sign in with them", f.whCookies) { v -> edit { f.whCookies = v } } },
+                {
+                    SettingRow("Send the accounts file", "Posts accounts.txt to the webhook now") {
+                        GhostButton("Send file", Ico.Bell, busy = sendingFile) {
+                            sendingFile = true
+                            scope.launch {
+                                val err = errorOf { Native.sendAccountsFile() }
+                                sendingFile = false
+                                model.toast(if (err.isEmpty()) "Accounts file sent" else "Accounts file not sent: $err", error = err.isNotEmpty())
+                            }
+                        }
+                    }
+                },
                 {
                     SettingRow("Send a test message", "Posts one status message to the webhook above") {
                         GhostButton("Send test", Ico.Bell, busy = testing) {
