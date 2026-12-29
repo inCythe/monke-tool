@@ -16,6 +16,7 @@ pub mod dash;
 pub mod device;
 pub mod engine;
 pub mod icons;
+pub mod robloxlogs;
 pub mod screens;
 #[cfg(target_os = "android")]
 pub mod jni_bridge;

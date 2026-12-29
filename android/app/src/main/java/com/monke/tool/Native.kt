@@ -80,6 +80,10 @@ object Native {
     external fun installClone(apk: String, pkg: String): String
     /** Copies a finished clone to Download/Monke Clones/[name].apk. */
     external fun saveClone(apk: String, name: String): String
+    /** Puts the newest Roblox logs of a client, without logins, into [dir] of Monke. How many, or "ERR reason". */
+    external fun collectLogs(pkg: String, dir: String): String
+    /** Copies [zip] to Download/Monke Logs/[name].zip. */
+    external fun saveLogs(zip: String, name: String): String
     /** Download/clones.json, or "ERR reason". */
     external fun readCloneSet(): String
     /** Copies [file] to Download/clones.json. */

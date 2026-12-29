@@ -785,6 +785,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
         std::collections::HashMap::new();
     let mut last_health = Instant::now() - Duration::from_secs(60);
     let mut overruled_told: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut window_told: std::collections::HashSet<i64> = std::collections::HashSet::new();
     // Whether each account's FPS cap held when it was last told.
     let mut cap_told: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let log_events = crate::device::spawn_logcat_events(&cfg, stop.clone());
@@ -1148,6 +1149,15 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                         }
                         s => s,
                     };
+                    // Roblox's own error window is on the screen, whatever the log says.
+                    let window = error_window(beats.get(&username), now_secs)
+                        .filter(|_| matches!(st, crate::device::ClientState::InGame | crate::device::ClientState::Teleporting));
+                    if window.is_none() {
+                        window_told.remove(&id);
+                    } else if window_told.insert(id) {
+                        log(&shared, Level::Info, format!("{username}: Roblox shows error {}", window.unwrap_or_default()));
+                    }
+                    let st = if window.is_some() { crate::device::ClientState::Disconnected } else { st };
                     // The log can be misread; the game itself knows better.
                     let overruled = st == crate::device::ClientState::Disconnected
                         && still_connected(beats.get(&username), now_secs);
@@ -2052,6 +2062,15 @@ fn still_connected(beat: Option<&crate::device::Heartbeat>, now: i64) -> bool {
     beat.is_some_and(|b| b.up == Some(true) && now - b.t <= UP_FRESH_SECS)
 }
 
+/// The code in Roblox's error window, from a fresh heartbeat. Only codes that end
+/// the connection: a failed teleport's window (773) leaves the player in the game.
+fn error_window(beat: Option<&crate::device::Heartbeat>, now: i64) -> Option<u32> {
+    use crate::logscan::{CodeClass, classify_code};
+    beat.filter(|b| now - b.t <= UP_FRESH_SECS)
+        .and_then(|b| b.err)
+        .filter(|c| matches!(classify_code(*c), CodeClass::Kick | CodeClass::JoinError))
+}
+
 /// "Alerts" is the switch for all of them; rejoins and bans have their own too.
 fn wants_events(cfg: &Config) -> bool {
     cfg.webhook_events && !cfg.webhook_url.trim().is_empty()
@@ -2932,6 +2951,9 @@ mod tests {
 
     #[test]
     fn only_a_fresh_word_from_the_game_overrules_the_log() {
+        let shows = |t, code| super::error_window(Some(&crate::device::Heartbeat { t, err: Some(code), ..Default::default() }), 102);
+        assert_eq!((shows(100, 256), shows(100, 279), shows(100, 529)), (Some(256), Some(279), Some(529)));
+        assert_eq!((shows(90, 256), shows(100, 773), shows(100, 285)), (None, None, None), "gone, or still playing");
         let beat = |t, up| crate::device::Heartbeat { t, up, ..Default::default() };
         assert!(super::still_connected(Some(&beat(100, Some(true))), 102));
         assert!(!super::still_connected(Some(&beat(100, Some(true))), 110), "silent");

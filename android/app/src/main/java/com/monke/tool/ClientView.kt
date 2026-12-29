@@ -72,6 +72,16 @@ private val EDGE = 12.dp
 private val PAD = 12.dp
 private val GAP = 10.dp
 
+@Composable
+private fun SaveLogs(model: AppModel, c: Client, start: Boolean) {
+    GroupButton(
+        if (model.savingLogs) "Saving…" else "Save logs", Ico.Download, BODY, Modifier.fillMaxWidth().height(BUTTON),
+        busy = model.savingLogs, start = start,
+    ) {
+        model.saveLogs(listOf(c))
+    }
+}
+
 /** One client, live and ready to use, over the darkened page. The rail beside it stays usable. */
 @Composable
 internal fun ClientPreview(model: AppModel, client: Client, pageWidth: Dp, pageHeight: Dp, leave: () -> Unit) {
@@ -83,7 +93,7 @@ internal fun ClientPreview(model: AppModel, client: Client, pageWidth: Dp, pageH
     val aroundW = (EDGE + PAD) * 2 + if (tall) 0.dp else GAP + BUTTONS
     // A signed-in client has six buttons.
     val buttonsH = (BUTTON + BUTTON_GAP) * (6 / columns) - BUTTON_GAP
-    val aroundH = (EDGE + PAD) * 2 + header + GAP + if (tall) GAP + buttonsH else 0.dp
+    val aroundH = (EDGE + PAD) * 2 + header + GAP + if (tall) GAP + buttonsH + BUTTON_GAP + BUTTON else 0.dp
     val picture = minOf(pageWidth - aroundW, (pageHeight - aroundH) * (16f / 9f))
     val entry = remember { Animatable(0f) }
     LaunchedEffect(Unit) { entry.animateTo(1f, moving(140)) }
@@ -132,10 +142,16 @@ internal fun ClientPreview(model: AppModel, client: Client, pageWidth: Dp, pageH
                 live()
                 Spacer(Modifier.height(GAP))
                 Actions(model, c, BODY, BUTTON, BUTTON_GAP, columns)
+                Spacer(Modifier.height(BUTTON_GAP))
+                SaveLogs(model, c, start = false)
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(GAP)) {
                     live()
-                    Box(Modifier.width(BUTTONS)) { Actions(model, c, BODY, BUTTON, BUTTON_GAP) }
+                    Column(Modifier.width(BUTTONS)) {
+                        Actions(model, c, BODY, BUTTON, BUTTON_GAP)
+                        Spacer(Modifier.height(BUTTON_GAP))
+                        SaveLogs(model, c, start = true)
+                    }
                 }
             }
         }

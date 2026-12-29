@@ -758,7 +758,7 @@ impl Default for ClientProbe {
 
 /// Log predicates worth waking the engine for (POSIX ERE for awk).
 const LOG_MARKERS: &str = concat!(
-    r"! Joining game|setStage: \(stage:|Server RobloxGitHash|doTeleport",
+    r"! Joining game|setStage: \(stage:|Server RobloxGitHash|doTeleport: url",
     r"|finishTeleportWithJoinScriptPayload|Teleported\.|Teleporting to",
     r"|teleportPlaceId|Client:Disconnect|Destroying MegaReplicator",
     r"|Time to disconnect replication data|disconnect with reason",
@@ -766,7 +766,7 @@ const LOG_MARKERS: &str = concat!(
     r"|Disconnection Notification|[Bb]anned|Detected application backgrounding",
     r"|nativeAppBridgeV2LeaveGame|endGameInBackground",
     r"|raiseTeleportInitFailedEvent|Teleport failed|Teleport init failed",
-    r"|Connection accepted from|Assigned peer id|onnection attempt failed",
+    r"|Connection accepted from|Assigned peer id|onnection attempt failed|Closing connection to",
 );
 
 /// One shell round trip: pid + activity record, then Roblox logcat lines that
@@ -1259,11 +1259,26 @@ local function limit(user)
 end
 
 local limiting = false
+-- The code in Roblox's error window ("Disconnected", "Connection Failed") while it is up.
+local function trouble()
+  local code
+  pcall(function()
+    for _, window in ipairs(game:GetService("CoreGui").RobloxPromptGui.promptOverlay:GetChildren()) do
+      if window.Name == "ErrorPrompt" and window.Visible then
+        for _, v in ipairs(window:GetDescendants()) do
+          code = code or v:IsA("TextLabel") and v.Text:match("(%d%d%d)%s*%)") or nil
+        end
+      end
+    end
+  end)
+  return code
+end
+
 local function beat()
   local Players = game:GetService("Players")
   repeat
     task.wait(0.5)
-  until game:IsLoaded() and Players.LocalPlayer ~= nil
+  until Players.LocalPlayer ~= nil and (game:IsLoaded() or trouble())
   if not limiting then
     limiting = true
     task.spawn(limit, Players.LocalPlayer.Name)
@@ -1290,6 +1305,8 @@ local function beat()
           end
           up = on and ',"up":1' or ',"up":0'
         end)
+        local code = trouble()
+        if code then up = up .. ',"err":' .. code end
         local data = string.format(
           '{"t":%d,"counter":%d,"place":%d,"user":"%s","job":"%s"%s%s}',
           os.time(), counter, place, user, job, up,
@@ -1516,6 +1533,8 @@ pub struct Heartbeat {
     pub job: String,
     /// The game's own word on being connected; only used to overrule the log.
     pub up: Option<bool>,
+    /// Code in Roblox's error window while that is on the screen.
+    pub err: Option<u32>,
 }
 
 /// Delete the old heartbeat file(s) before arming a new executor check.
@@ -1585,6 +1604,7 @@ fn parse_heartbeats(out: &str) -> (std::collections::HashMap<String, Heartbeat>,
         let number = |key: &str| after(key).and_then(|r| r[..r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len())].parse::<u32>().ok());
         let fps = number("\"fps\":").map(|n| (n, number("\"capped\":") != Some(0)));
         let up = number("\"up\":").map(|n| n == 1);
+        let err = number("\"err\":");
         let job = after("\"job\":").and_then(|r| r.split('"').nth(1)).unwrap_or("").to_string();
         let token = after("\"token\":").and_then(|r| r.split('"').nth(1)).unwrap_or("").to_string();
         // The path goes into a root shell script again.
@@ -1596,6 +1616,7 @@ fn parse_heartbeats(out: &str) -> (std::collections::HashMap<String, Heartbeat>,
             if t >= beat.t {
                 beat.fps = fps;
                 beat.up = up;
+                beat.err = err;
                 beat.job = job;
             }
             beat.t = t.max(beat.t);
@@ -2221,7 +2242,7 @@ mod tests {
         let keep = [
             "Sending disconnect with reason: 267", "Lost connection with reason", "Disconnected from server", "Kicked (Error Code: 267)",
             "Disconnection Notification. Reason: 1", "Teleport failed", "raiseTeleportInitFailedEvent",
-            "Connection accepted from 1.1.1.1|5", "Assigned peer id = 5", "(ID = 17: Connection attempt failed)",
+            "Connection accepted from 1.1.1.1|5", "Assigned peer id = 5", "Closing connection to 1.1.1.1:5", "(ID = 17: Connection attempt failed)",
         ];
         let line = |tag: &str, t: &str| format!("2026-12-21T18:00:00.000Z,1.0,t,6 [FLog::{tag}] {t}");
         let mut input: String = keep.iter().map(|t| line("Network", t) + "\n").collect();
@@ -2455,7 +2476,7 @@ mod tests {
             super::parse_heartbeats(&String::from_utf8_lossy(&out.stdout))
         };
         for (folder, user, text) in [
-            ("Arceus X/Workspace", "PlayerOne", r#"{"t":99999999990,"counter":3,"place":1,"user":"PlayerOne","job":"j-1"}"#),
+            ("Arceus X/Workspace", "PlayerOne", r#"{"t":99999999990,"counter":3,"place":1,"user":"PlayerOne","job":"j-1","up":0,"err":256}"#),
             ("Other/Workspace", "PlayerOne", r#"{"t":5,"user":"PlayerOne","up":0,"fps":60,"capped":0}"#),
             ("Arceus X/Workspace", "Player_Two", "{\"t\":99999999991,\n\"token\":\"abc\",\"up\":1,\"fps\":15,\"capped\":1}\n"),
             ("Arceus X/Workspace", "Empty", ""),
@@ -2474,7 +2495,8 @@ mod tests {
         assert_eq!(map["PlayerOne"].t, 99999999990, "the newer of two files");
         assert_eq!((map["Player_Two"].t, map["Player_Two"].token.as_str()), (99999999991, "abc"));
         assert_eq!((map["PlayerOne"].fps, map["Player_Two"].fps), (None, Some((15, true))));
-        assert_eq!((map["PlayerOne"].up, map["Player_Two"].up), (None, Some(true)));
+        assert_eq!((map["PlayerOne"].up, map["Player_Two"].up), (Some(false), Some(true)));
+        assert_eq!((map["PlayerOne"].err, map["Player_Two"].err), (Some(256), None));
         assert_eq!((map["PlayerOne"].job.as_str(), map["Player_Two"].job.as_str()), ("j-1", ""));
         assert!(map["Empty"].t > 0, "the file's own time");
         let one: super::BeatFiles = files.into_iter().filter(|(u, _)| u == "PlayerOne").collect();

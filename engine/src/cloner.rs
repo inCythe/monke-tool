@@ -138,7 +138,7 @@ fn quote(text: &str) -> String {
 }
 
 /// Runs a root command that has parts from outside.
-fn root(script: &str, secs: u64) -> Result<String, String> {
+pub(crate) fn root(script: &str, secs: u64) -> Result<String, String> {
     fits(script)?;
     device::run_on_this_device_timeout(script, secs).map_err(plain)
 }
@@ -153,7 +153,7 @@ fn plain(e: String) -> String {
 }
 
 /// Only files in Monke's own folder, and there below `inside`.
-fn own_file(path: &str, inside: &str) -> Result<(), String> {
+pub(crate) fn own_file(path: &str, inside: &str) -> Result<(), String> {
     let user = |p: &str| {
         let (n, rest) = p.strip_prefix("/data/user/")?.split_once('/')?;
         n.bytes().all(|b| b.is_ascii_digit()).then(|| rest.to_string())
@@ -165,7 +165,7 @@ fn own_file(path: &str, inside: &str) -> Result<(), String> {
     if ok { Ok(()) } else { Err("this is not a file of Monke".into()) }
 }
 
-fn package_name(p: &str) -> bool {
+pub(crate) fn package_name(p: &str) -> bool {
     let part = |s: &str| s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     p.len() <= 200 && p.contains('.') && p.split('.').all(part)
 }
@@ -285,10 +285,15 @@ fn file_name(name: &str) -> Result<(), String> {
 
 /// Copies a finished clone to `Download/Monke Clones/<name>.apk`.
 pub fn save(apk: &str, name: &str) -> Result<(), String> {
-    own_file(apk, "")?;
+    save_as(apk, "Download/Monke Clones", &format!("{name}.apk"))
+}
+
+/// Copies a file of Monke to the storage everyone sees.
+pub(crate) fn save_as(file: &str, folder: &str, name: &str) -> Result<(), String> {
+    own_file(file, "")?;
     file_name(name)?;
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    copied(&root(&save_script(apk, "Download/Monke Clones", &format!("{name}.apk")), COPY_SECS)?)
+    copied(&root(&save_script(file, folder, name), COPY_SECS)?)
 }
 
 fn read_set_script() -> String {

@@ -58,6 +58,9 @@ internal fun ActivityPage(model: AppModel) {
         PageHeader("Activity", "Newest first. Times count from when Monke started.") {
             InlineField(words, "Search", number = false, modifier = Modifier.width(130.dp)) { words = it }
             Segments(choices, filter) { filter = it }
+            GhostButton(if (model.savingLogs) "Saving…" else "Save Roblox logs", Ico.Download, busy = model.savingLogs, enabled = model.clients.isNotEmpty()) {
+                model.saveLogs(model.clients)
+            }
             GhostButton("Copy", Ico.Copy, enabled = shown.isNotEmpty()) {
                 val text = shown.asReversed().joinToString("\n") { "${it.line.at}  ${levelName(it.line.level)}  ${it.line.msg}" }
                 val done = runCatching { ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Monke", text)) }.isSuccess

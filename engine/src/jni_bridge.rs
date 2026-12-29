@@ -1645,6 +1645,33 @@ pub extern "system" fn Java_com_monke_tool_Native_saveClone<'l>(
     jstring_out(&mut env, &crate::cloner::save(&apk, &name).err().unwrap_or_default())
 }
 
+/// Copies a client's newest Roblox logs, without logins, into a folder of Monke.
+/// How many, else "ERR " and the reason.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_collectLogs<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    pkg: jni::objects::JString<'l>,
+    dir: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let (pkg, dir) = (text_arg(&mut env, &pkg), text_arg(&mut env, &dir));
+    let out = crate::robloxlogs::collect(&pkg, &dir).map_or_else(|e| format!("ERR {e}"), |n| n.to_string());
+    jstring_out(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_saveLogs<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    zip: jni::objects::JString<'l>,
+    name: jni::objects::JString<'l>,
+) -> jstring {
+    init_logging();
+    let (zip, name) = (text_arg(&mut env, &zip), text_arg(&mut env, &name));
+    jstring_out(&mut env, &crate::robloxlogs::save(&zip, &name).err().unwrap_or_default())
+}
+
 /// The text of Download/clones.json, else "ERR " and the reason.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_monke_tool_Native_readCloneSet<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {

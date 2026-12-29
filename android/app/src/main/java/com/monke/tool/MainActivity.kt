@@ -182,6 +182,21 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
         }
     }
 
+    var savingLogs by mutableStateOf(false)
+        private set
+
+    /** The Roblox logs of these clients in one ZIP, to send to someone. */
+    fun saveLogs(of: List<Client>) {
+        if (savingLogs) return
+        savingLogs = true
+        val activity = logs
+        scope.launch {
+            val out = withContext(Dispatchers.IO) { runCatching { RobloxLogs.save(ctx, of, activity, versionName) } }
+            savingLogs = false
+            out.onSuccess { toast("Saved to $it") }.onFailure { toast("Logs not saved: ${it.message}", error = true) }
+        }
+    }
+
     /** Main thread, after every poll. */
     private fun publish(s: Stat, a: List<Acc>, o: List<Client>, err: String) {
         val t = SystemClock.elapsedRealtime()
