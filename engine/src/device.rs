@@ -10,7 +10,7 @@
 use crate::model::{Config, DeviceMode};
 use crate::state::{DeviceRow, Telemetry};
 use serde_json::Value;
-use std::io::{BufRead, Read};
+use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -1089,43 +1089,80 @@ pub fn spawn_logcat_events(
     cfg: &Config,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::sync::mpsc::Receiver<()> {
-    let (tx, rx) = std::sync::mpsc::channel();
+    // This is a wake-up, not an event payload: the next probe reads all the
+    // markers. Keep at most one pending wake-up during a burst of join logs.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
     if cfg.device_mode != DeviceMode::LocalShell {
         return rx;
     }
     std::thread::spawn(move || {
         let shell = root_shell();
-        let Ok(mut child) = shell_command(shell, "logcat -v epoch -s Roblox")
+        let Ok(child) = shell_command(shell, "exec logcat -T 1 -v epoch -s Roblox")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
         else {
             return;
         };
-        let Some(stdout) = child.stdout.take() else {
-            return;
-        };
-        for line in std::io::BufReader::new(stdout).lines() {
-            if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-            let Ok(line) = line else { break };
-            let epoch = line
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let Some(tag) = line.find("Roblox") else { continue };
-            let Some(colon) = line[tag..].find(':') else { continue };
-            let payload = line[tag + colon + 1..].trim_start();
-            let is_event = crate::logscan::parse_line(epoch, payload).is_some();
-            if is_event && tx.send(()).is_err() {
-                break;
-            }
-        }
-        let _ = child.kill();
+        watch_logcat(child, stop, tx);
     });
     rx
+}
+
+/// Own the child independently of the blocking reader. A quiet logcat never
+/// produces another line to notice Stop, so the owner must terminate it.
+fn watch_logcat(
+    mut child: std::process::Child,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::SyncSender<()>,
+) {
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    };
+    let reader_stop = stop.clone();
+    let reader = std::thread::spawn(move || {
+        read_logcat_events(std::io::BufReader::new(stdout), &reader_stop, tx);
+    });
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) && !reader.is_finished() {
+        match child.try_wait() {
+            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    // Do not join a pipe reader here: vendor su wrappers may leave a descendant
+    // holding stdout. It exits on EOF or its next line without blocking Stop.
+}
+
+fn read_logcat_events(
+    input: impl std::io::BufRead,
+    stop: &std::sync::atomic::AtomicBool,
+    tx: std::sync::mpsc::SyncSender<()>,
+) {
+    for line in input.lines() {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let Ok(line) = line else { break };
+        let epoch = line
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let Some(tag) = line.find("Roblox") else { continue };
+        let Some(colon) = line[tag..].find(':') else { continue };
+        let payload = line[tag + colon + 1..].trim_start();
+        let is_event = crate::logscan::parse_line(epoch, payload).is_some();
+        if is_event {
+            match tx.try_send(()) {
+                Ok(()) | Err(std::sync::mpsc::TrySendError::Full(())) => {}
+                Err(std::sync::mpsc::TrySendError::Disconnected(())) => break,
+            }
+        }
+    }
 }
 
 /// The login cookie inside raw bytes of the cookie database: the warning text
@@ -2125,6 +2162,53 @@ pub fn telemetry(cfg: &Config, pad_code: &str, name: &str) -> Result<Telemetry, 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn logcat_bursts_keep_one_pending_wakeup_and_allow_the_next() {
+        use std::sync::{atomic::AtomicBool, mpsc};
+        let marker = "123.0 42 42 I Roblox: 2026-12-23T03:19:38.316Z,886.67,1,6 [FLog::Output] Server RobloxGitHash: abc\n";
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel(1);
+        // No consumer while 100,000 lines arrive: this must neither block the
+        // reader nor retain 100,000 obsolete wake-ups after a probe.
+        super::read_logcat_events(std::io::Cursor::new(marker.repeat(100_000)), &stop, tx.clone());
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        super::read_logcat_events(std::io::Cursor::new(marker), &stop, tx);
+        assert_eq!(rx.recv(), Ok(()));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn logcat_stop_terminates_a_silent_child() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+        use std::time::Duration;
+        #[cfg(windows)]
+        let mut command = {
+            let mut c = std::process::Command::new("powershell.exe");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("60");
+            c
+        };
+        let child = command.stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_stop = stop.clone();
+        let worker = std::thread::spawn(move || {
+            super::watch_logcat(child, worker_stop, tx);
+            done_tx.send(()).unwrap();
+        });
+        stop.store(true, Ordering::Relaxed);
+        done_rx.recv_timeout(Duration::from_secs(3)).expect("silent child must stop without another line");
+        worker.join().unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)), Err(mpsc::RecvTimeoutError::Disconnected));
+    }
 
     #[test]
     fn every_kind_of_su_gets_the_script_as_one_argument() {

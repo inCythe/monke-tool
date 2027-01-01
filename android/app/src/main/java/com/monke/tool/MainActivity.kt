@@ -212,9 +212,8 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
     fun saveLogs(of: List<Client>) {
         if (savingLogs) return
         savingLogs = true
-        val activity = logs
         scope.launch {
-            val out = withContext(Dispatchers.IO) { runCatching { RobloxLogs.save(ctx, of, activity, versionName) } }
+            val out = withContext(Dispatchers.IO) { runCatching { RobloxLogs.save(ctx, of, readLogs(), versionName) } }
             savingLogs = false
             out.onSuccess { toast("Saved to $it") }.onFailure { toast("Logs not saved: ${it.message}", error = true) }
         }
@@ -379,17 +378,19 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
     }
 
     /** Main 1 s poll: status, accounts, logs, timers. */
-    suspend fun pollOnce(tick: Int) {
+    suspend fun pollOnce(tick: Int, includeLogs: Boolean) {
         if (tick % 10 == 0) runCatching { Native.syncAccounts() }
         val s = readStat()
         val a = readAccounts()
         val o = readOthers()
-        val l = readLogs()
+        // Up to 500 entries cross JNI and are split into objects each time.
+        // Only the Activity page needs them; exports read a fresh copy above.
+        val l = if (includeLogs) readLogs() else null
         val cfg = readConfig()
         val ec = cfg?.optBoolean("exec_check", true) ?: true
         val err = MonkeService.lastError(ctx)
         withContext(Dispatchers.Main) {
-            logs = l
+            if (l != null) logs = l
             execCheck = ec
             cardRefreshMs = cfg?.optLong("card_refresh_ms", 1000L)?.coerceIn(0L, 60_000L) ?: 1000L
             cardLive = cfg?.optBoolean("card_live", false) ?: false
@@ -437,7 +438,7 @@ private fun App() {
             var tick = 0
             while (true) {
                 // The engine works without this; it is only for whoever looks.
-                if (MainActivity.shown || model.transition != null) model.pollOnce(tick++)
+                if (MainActivity.shown || model.transition != null) model.pollOnce(tick++, includeLogs = tab == Tab.Activity && opened == null)
                 delay(1_000)
             }
         }

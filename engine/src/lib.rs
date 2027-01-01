@@ -629,7 +629,10 @@ impl eframe::App for App {
         // `request_repaint()` pokes the event loop, which is what actually
         // keeps the numbers live. Keep it cheap: immediate only while a
         // monitor/telemetry is moving, deadline-based otherwise.
-        if running {
+        // Desktop deadlines wake winit correctly. Do not redraw at the display
+        // refresh rate just because monitoring is on; state changes also wake
+        // the UI through state::wake().
+        if cfg!(target_os = "android") && running {
             ui.ctx().request_repaint();
         } else {
             ui.ctx().request_repaint_after(Duration::from_millis(250));

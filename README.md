@@ -168,6 +168,11 @@ teleport/disconnect handling, icon rendering and executor-heartbeat debouncing.
 
 ## Notes
 
+- Resource diagnosis and optimization details: [PERFORMANCE.md](PERFORMANCE.md).
+  The Android app uses Kotlin/Compose with a Rust engine; the optional egui
+  window is a separate entry point. Virtual displays, Roblox rendering and
+  thumbnail copies contribute resource costs independently of UI language.
+
 - Root is required (`su`, or a vendor wrapper such as `/system/bin/vu` on cloud
   phones). Without root the app shows a blocking warning and Start refuses.
 - Cloud phones that expose `/system/bin/vu` work the same way as Magisk `su`.
