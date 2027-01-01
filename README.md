@@ -12,6 +12,9 @@ executor, using a native Rust engine and a Kotlin/Compose UI.
 
 ## Features
 
+Client Cloner is temporarily removed from Monke 0.15.2. Install client APKs separately;
+Monke continues detecting and monitoring installed clients.
+
 - **Auto-rejoin** — per-client state from the Roblox client's own logcat
   output (in game / teleporting / disconnected / banned / dead), close →
   deep-link launch. No presence API needed.

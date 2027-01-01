@@ -302,11 +302,13 @@ internal object Screens {
     /** Monke is on the phone's screen or not. Hidden, it takes no pictures. */
     fun front(on: Boolean) {
         inFront = on
+        RenderAdapter.front(on)
         views.toMap().forEach { (p, v) -> output(p, if (on) v else null) }
     }
 
     private fun show(pkg: String, surface: Surface) {
         views[pkg] = surface
+        RenderAdapter.opened(pkg)
         output(pkg, surface)
     }
 
@@ -314,6 +316,7 @@ internal object Screens {
     private fun hide(pkg: String, surface: Surface) {
         if (views[pkg] !== surface) return
         views.remove(pkg)
+        RenderAdapter.opened(views.keys.lastOrNull())
         output(pkg, null)
     }
 
@@ -354,6 +357,8 @@ internal object Screens {
         if (to == null) pairs.clear() else pairs.keys.retainAll(pkgs)
         val new = HashMap<String, ImageBitmap>()
         for (pkg in if (to == null) emptySet() else pkgs) {
+            // Retain the last picture; reduced clients need no new copies.
+            if (RenderAdapter.reduced[pkg] == true) continue
             val old = pairs[pkg]
             var bytes: ByteArray? = null
             val out = ask(to!!, ScreenHelper.PICTURE, { bytes = it.createByteArray() }) {

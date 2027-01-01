@@ -18,7 +18,7 @@ private const val LAST_CLONE = 702 // ZZ, the last one the settings file can nam
 
 /** In the order in which an error text lists them. */
 internal val CLONE_OPTIONS: Set<String> =
-    linkedSetOf("folder", "floating", "regular", "label", "package", "keep_icon", "lite", "target_sdk")
+    linkedSetOf("folder", "floating", "regular", "label", "package", "keep_icon", "target_sdk")
 
 internal val DEFAULT_CLONE_SET = CloneSet(
     linkedMapOf("floating" to true, "folder" to "shared"),
@@ -84,7 +84,6 @@ internal fun jobOf(number: Int, o: CloneOptions): CloneJob {
         floating = floating,
         regular = regular,
         keepIcon = o["keep_icon"] == true,
-        lite = o["lite"] == true,
         targetSdk = targetSdk,
     )
 }
@@ -189,9 +188,12 @@ internal fun readCloneSet(text: String, empty: Boolean = false): CloneSet {
     for ((who, o) in list) parts[who as String] = o
     val options = parts.mapValues { (who, o) ->
         if (o !is Map<*, *>) throw bad("$who needs options between { }")
-        optionProblem(who, o)?.let { throw bad(it) }
+        // Retire Lite without making existing saved clone sets unreadable.
+        if ("lite" in o && o["lite"] !is Boolean) throw bad("$who: lite has the wrong kind of value")
+        val current = o.filterKeys { it != "lite" }
+        optionProblem(who, current)?.let { throw bad(it) }
         @Suppress("UNCHECKED_CAST") // just checked
-        o as CloneOptions
+        current as CloneOptions
     }
     val defaults = options.getValue("defaults")
 

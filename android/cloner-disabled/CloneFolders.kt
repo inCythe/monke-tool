@@ -29,25 +29,6 @@ private const val CONTEXT = "Landroid/content/Context;"
 private const val CHARS = "Ljava/lang/CharSequence;"
 private const val MAP_STRING_DATA = 0x2002
 
-// Lite: Roblox has a way to load settings of one's own, but skips it in the version people get.
-private const val LITE_ACTIVITY = "Lcom/roblox/client/startup/MainGameActivity;"
-private const val LITE_FILE = "/data/local/tmp/ClientAppSettings.json"
-private const val LITE_FAILED = "Failed to read external JSON"
-/** Only used to print a purchase. Its place in the sorted list is one where the settings fit. */
-private const val LITE_SPARE = "{ providerProductId: "
-
-/** All on Roblox's list of settings a player may change (devforum 3966569, read 2026-12-29). */
-internal const val LITE_SETTINGS = "{\"DFIntDebugFRMQualityLevelOverride\":\"1\"," +
-    "\"FIntDebugForceMSAASamples\":\"1\"," +
-    "\"DFFlagDebugPauseVoxelizer\":\"True\"," +
-    "\"FFlagDebugSkyGray\":\"True\"," +
-    "\"FIntFRMMaxGrassDistance\":\"0\"," +
-    "\"FIntFRMMinGrassDistance\":\"0\"," +
-    "\"DFIntCSGLevelOfDetailSwitchingDistance\":\"0\"," +
-    "\"DFIntCSGLevelOfDetailSwitchingDistanceL12\":\"0\"," +
-    "\"DFIntCSGLevelOfDetailSwitchingDistanceL23\":\"0\"," +
-    "\"DFIntCSGLevelOfDetailSwitchingDistanceL34\":\"0\"}"
-
 private val FOLDER_NAME = Regex("[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,38}[A-Za-z0-9_-])?")
 private val CODE_FILE = Regex("classes[0-9]*\\.dex")
 
@@ -74,17 +55,6 @@ internal fun folderReplacements(names: List<String>, read: (String) -> ByteArray
     return mapOf(name to patchFolder(data, target))
 }
 
-/** The changed code file of a clone that always starts with [LITE_SETTINGS], as file name to contents. */
-internal fun liteReplacements(names: List<String>, read: (String) -> ByteArray): Map<String, ByteArray> {
-    val found = names.filter { CODE_FILE.matches(it) }.map { it to read(it) }.filter { (_, data) -> data.has(LITE_FILE.ascii() + 0) }
-    val (name, data) = found.singleOrNull() ?: throw CloneError(NO_LITE)
-    return mapOf(name to checked {
-        if (!isDex(data)) throw CloneError("unknown code format")
-        Dex(data).lite(LITE_SETTINGS)
-    })
-}
-
-private const val NO_LITE = "Lite doesn't work with this version of Roblox, turn it off to make the clone"
 private const val OTHER_WAY = "this version finds its folder in another way"
 
 /** Returns the code file with all executor files in this folder, made by [folderName]. */
@@ -395,78 +365,6 @@ private class Dex(private var b: ByteArray) {
             0x106E, path, 0x0002,       // invoke-virtual {v2}, getAbsolutePath()
             0x000C,                     // move-result-object v0
             0x0011)                     // return-object v0
-        return pack()
-    }
-
-    /**
-     * Makes the client start with [settings]. Roblox's reader of [LITE_FILE] returns them instead of
-     * looking for that file, and the start no longer skips what it does with them: it hands them to
-     * the engine. The check that is skipped answers "no" for every player; it is left as it is,
-     * because it also switches on pages for Roblox's own people.
-     */
-    fun lite(settings: String): ByteArray {
-        fun number(text: String): Int {
-            val want = text.ascii()
-            return (0 until texts).singleOrNull { isText(it, want) }?.takeIf { it <= 0xFFFF } ?: throw CloneError(NO_LITE)
-        }
-        val file = number(LITE_FILE)
-        val failed = number(LITE_FAILED)
-        val spare = number(LITE_SPARE)
-
-        var owner = -1
-        var reader = -1
-        var readerCode: Code? = null
-        for (c in 0 until classes) {
-            val data = u32(classOff + 32 * c + 24)
-            if (data == 0) continue
-            var hasFile = false
-            var found = -1
-            val methods = methodsAt(data)
-            for ((m, code) in methods) steps(code.at) { at, op ->
-                if (op == 0x1A && u16(at + 2) == file) hasFile = true
-                if (op == 0x1A && u16(at + 2) == failed) found = m
-            }
-            if (!hasFile || found < 0) continue
-            if (reader >= 0) throw CloneError(NO_LITE)
-            owner = u32(classOff + 32 * c)
-            reader = found
-            readerCode = methods[found]
-        }
-        val code = readerCode ?: throw CloneError(NO_LITE)
-        val proto = protoOff + 12 * u16(methodOff + 8 * reader + 2)
-        if (!isType(u32(proto + 4), STRING.ascii()) || u32(proto + 8) != 0) throw CloneError(NO_LITE)
-
-        // if (check()) engine.use(Reader(context).read()): the jump around it goes.
-        var skip = -1
-        for (start in methods(LITE_ACTIVITY).values) {
-            var last = -1
-            var before = -1
-            var jump = -1
-            steps(start.at) { at, op ->
-                if (op == 0x22 && u16(at + 2) == owner && last >= 0 && u8(last) == 0x38 && before >= 0 && u8(before) == 0x0A) jump = last
-                if ((op == 0x6E || op == 0x74) && u16(at + 2) == reader) {
-                    if (jump < 0 || skip >= 0) throw CloneError(NO_LITE)
-                    skip = jump
-                }
-                before = last
-                last = at
-            }
-        }
-        if (skip < 0) throw CloneError(NO_LITE)
-
-        // The first return is the good one; what is behind it handles errors and stays.
-        var done = -1
-        steps(code.at) { at, op -> if (op == 0x11 && done < 0) done = at + 2 }
-        val from = code.at + 16
-        if (done < from + 6) throw CloneError(NO_LITE)
-
-        rename(spare, settings.ascii())
-        put16(skip, 0)
-        put16(skip + 2, 0)
-        for (at in from until done step 2) put16(at, 0)
-        put16(from, 0x001A)     // const-string v0, settings
-        put16(from + 2, spare)
-        put16(from + 4, 0x0011) // return-object v0
         return pack()
     }
 

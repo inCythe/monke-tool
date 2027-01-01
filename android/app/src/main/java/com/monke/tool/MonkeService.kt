@@ -34,6 +34,7 @@ import javax.crypto.spec.SecretKeySpec
 class MonkeService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        RenderAdapter.start(applicationContext)
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         when (intent?.action) {
             ACTION_STOP -> {

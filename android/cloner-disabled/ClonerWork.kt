@@ -29,8 +29,8 @@ internal data class CloneSource(val app: Boolean, val path: String, val bytes: L
     val key: String get() = if (app) pkg else path
 }
 
-/** What the chosen APK turned out to be. [liteGone]: how many files of lite.json it does not have. */
-internal class SourceCheck(val info: ApkInfo, val sameHwid: Boolean, val liteGone: Int)
+/** What the chosen APK turned out to be. */
+internal class SourceCheck(val info: ApkInfo, val sameHwid: Boolean)
 
 /** The installed app that has a clone's package. [client]: a Roblox client, which a clone may replace. */
 internal class Taken(val name: String, val client: Boolean)
@@ -272,9 +272,8 @@ internal object ClonerWork {
         val there = File(s.path)
         val apk = if (there.canRead()) there else copy(s, "check.apk")
         try {
-            val parts = parts()
             return ApkZip(apk).use { z ->
-                SourceCheck(readApkInfo(z.read("AndroidManifest.xml")), sourceHasTestKey(apk), missingLite(z.names, parts))
+                SourceCheck(readApkInfo(z.read("AndroidManifest.xml")), sourceHasTestKey(apk))
             }
         } finally {
             if (apk != there) apk.delete()
@@ -408,7 +407,6 @@ internal object ClonerWork {
         val src = copy(from, "source.apk")
         goOn()
         val parts = parts()
-        val gone = if (jobs.any { it.lite }) ApkZip(src).use { missingLite(it.names, parts) } else 0
         val maker = if (jobs.all { it.keepIcon }) null else app.assets.open("cloner/astral.png").use { CloneIconMaker(BitmapFactory.decodeStream(it)) }
         jobs.forEachIndexed { i, job ->
             goOn()
@@ -431,7 +429,6 @@ internal object ClonerWork {
                     job, if (install) "Installed" else "Saved as ${job.file}.apk", Tone.Ok,
                     listOfNotNull(
                         "The icon stays the same, this version keeps it somewhere else".takeIf { sameIcon && !job.keepIcon },
-                        "$gone files that Lite leaves out are not in this version".takeIf { job.lite && gone > 0 },
                     ),
                 )
             } catch (e: CancellationException) {

@@ -44,6 +44,13 @@ fn shared_ref() -> SharedRef {
     runtime().shared.clone()
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_renderAdapterTargets<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>) -> jstring {
+    let shared = shared_ref();
+    let out = crate::state::render_adapter_targets(&crate::state::lock(&shared));
+    jstring_out(&mut env, &out)
+}
+
 fn engine_running() -> bool {
     runtime().engine.is_some()
 }

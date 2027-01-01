@@ -34,34 +34,13 @@ private val PACKAGE = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
 /** Reads the cloner's own files; [open] gets their names in assets/cloner. */
 internal fun loadCloneParts(open: (String) -> InputStream): CloneParts {
     fun bytes(name: String) = open(name).use { it.readBytes() }
-    val lite = liteLists(bytes("lite.json").toString(Charsets.UTF_8))
     return CloneParts(
         floatDex = bytes("floating.dex"),
-        drop = lite["drop"] ?: throw CloneError("lite.json has no \"drop\""),
-        blank = lite["blank"] ?: throw CloneError("lite.json has no \"blank\""),
         key = KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(bytes("testkey.pk8"))),
         cert = bytes("testkey.x509.pem").inputStream().use {
             CertificateFactory.getInstance("X.509").generateCertificate(it) as X509Certificate
         },
     )
-}
-
-/** lite.json is `{"drop": [names], "blank": [names]}`. Not read with org.json so that it also works on the PC. */
-private fun liteLists(text: String): Map<String, Set<String>> {
-    if ('\\' in text) throw CloneError("lite.json has names that can't be read")
-    val lists = HashMap<String, MutableSet<String>>()
-    var list: MutableSet<String>? = null
-    for (m in Regex("\"([^\"]*)\"\\s*(:)?").findAll(text)) {
-        val s = m.groupValues[1]
-        if (m.groupValues[2].isNotEmpty()) list = lists.getOrPut(s) { HashSet() } else list?.add(s)
-    }
-    return lists
-}
-
-/** How many files that "lite" leaves out or empties are not in this version. */
-internal fun missingLite(names: Collection<String>, parts: CloneParts): Int {
-    val have = names.toHashSet()
-    return (parts.drop + parts.blank).count { it !in have }
 }
 
 private fun sha256(c: X509Certificate) =
@@ -198,13 +177,12 @@ internal fun buildClone(
                 if (stop()) throw CancellationException()
                 job.folder?.let { replace.putAll(folderReplacements(z.names, z::read, it)) }
                 if (stop()) throw CancellationException()
-                if (job.lite) replace.putAll(liteReplacements(z.names) { replace[it] ?: z.read(it) })
             }
             if (stop()) throw CancellationException()
             dst.absoluteFile.parentFile?.mkdirs()
             val none = emptySet<String>()
             writeApk(
-                src, raw, replace, if (job.lite) parts.drop else none, if (job.lite) parts.blank else none,
+                src, raw, replace, none, none,
                 if (job.floating) parts.floatDex else null, { progress("Copying", 0.05f + 0.3f * it) }, stop,
             )
             replace.clear()

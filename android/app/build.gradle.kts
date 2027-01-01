@@ -12,8 +12,12 @@ android {
         applicationId = "com.monke.tool"
         minSdk = 26
         targetSdk = 34
-        versionCode = 89
-        versionName = "0.15.1"
+        versionCode = 90
+        versionName = "0.15.2"
+        val visualJobs = providers.gradleProperty("visualJobsPrototype").orNull == "true"
+        val renderPrototype = visualJobs || providers.gradleProperty("renderAdapterPrototype").orNull == "true"
+        if (renderPrototype) versionName = versionName + if (visualJobs) "-visual-jobs-prototype" else "-render-prototype"
+        buildConfigField("boolean", "RENDER_ADAPTER_PROTOTYPE", renderPrototype.toString())
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
@@ -34,7 +38,7 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
 
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
     packaging { jniLibs { useLegacyPackaging = false } }
 }
 
@@ -47,6 +51,4 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
-    // Signs and checks the clones of the Client Cloner.
-    implementation("com.android.tools.build:apksig:8.7.3")
 }

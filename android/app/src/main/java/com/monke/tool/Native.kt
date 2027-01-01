@@ -29,6 +29,9 @@ object Native {
 
     external fun version(): String
 
+    /** Prototype graphics control targets from fresh engine state; no shell calls. */
+    external fun renderAdapterTargets(): String
+
     /** Sends one status message to the Discord webhook; empty on success. */
     external fun testWebhook(): String
 

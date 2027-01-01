@@ -49,9 +49,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Native.load()
+        RenderAdapter.start(applicationContext)
         // The service keeps the process, so closing Monke does not end it: ask again for every new page.
         if (savedInstanceState == null) Vault.lock()
-        ClonerWork.load(this)
         OrientationOverlay.applyFromConfig(this)
         Thread { runCatching { Native.ensureDisplay() } }.apply { isDaemon = true }.start()
         // Monitoring only starts when asked to: opening the app never picks a
@@ -111,10 +111,13 @@ class MainActivity : ComponentActivity() {
 
 internal enum class Tab(val label: String, val icon: Ico) {
     Clients("Clients", Ico.Grid),
-    Cloner("Client Cloner", Ico.Copy),
+    // Kept only so Android can deserialize a saved pre-0.15.2 tab selection.
+    Cloner("Clients", Ico.Grid),
     Activity("Activity", Ico.Activity),
     Settings("Settings", Ico.Settings),
 }
+
+internal val VISIBLE_TABS = Tab.entries.filter { it != Tab.Cloner }
 
 internal data class Notice(val text: String, val error: Boolean, val id: Long = SystemClock.elapsedRealtime())
 
@@ -431,6 +434,7 @@ private fun App() {
     val model = remember { AppModel.get(ctx) }
     // Saved: a new resolution or text size starts the activity anew.
     var tab by rememberSaveable { mutableStateOf(Tab.Clients) }
+    LaunchedEffect(tab) { if (tab == Tab.Cloner) tab = Tab.Clients }
     var opened by rememberSaveable { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
@@ -539,7 +543,7 @@ private fun App() {
                         ) {
                             when (tab) {
                                 Tab.Clients -> ClientsPage(model) { opened = it }
-                                Tab.Cloner -> ClonerPage()
+                                Tab.Cloner -> ClientsPage(model) { opened = it }
                                 Tab.Settings -> SettingsPage(model)
                                 Tab.Activity -> ActivityPage(model)
                             }

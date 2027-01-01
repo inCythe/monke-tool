@@ -15,7 +15,7 @@ internal class CloneError(message: String) : Exception(message)
 /** The original Roblox app. */
 internal const val ROBLOX = "com.roblox.client"
 
-/** Options by their name in clones.json: folder, floating, regular, label, package, keep_icon, lite, target_sdk. */
+/** Options by their name in clones.json: folder, floating, regular, label, package, keep_icon, target_sdk. */
 internal typealias CloneOptions = Map<String, Any>
 
 /** clones.json: what holds for every clone, and per clone number (1 = A) what differs. */
@@ -35,15 +35,12 @@ internal data class CloneJob(
     val floating: Boolean,
     val regular: Boolean,
     val keepIcon: Boolean,
-    val lite: Boolean,
     val targetSdk: Int?,
 )
 
 /** The cloner's own files, from assets/cloner. */
 internal class CloneParts(
     val floatDex: ByteArray,
-    val drop: Set<String>,
-    val blank: Set<String>,
     val key: PrivateKey,
     val cert: X509Certificate,
 )

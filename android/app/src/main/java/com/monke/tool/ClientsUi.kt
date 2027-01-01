@@ -203,6 +203,9 @@ internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
         val wide = maxWidth
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
             Head(model)
+            if (BuildConfig.RENDER_ADAPTER_PROTOTYPE) {
+                SwitchRow("Native drawing prototype", "Adapted clients only. Opening requests normal drawing; verify farming progress.", RenderAdapter.enabled) { RenderAdapter.enable(it) }
+            }
             Spacer(Modifier.height(8.dp))
             Problems(model)
             Found(model)
@@ -500,6 +503,7 @@ private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () 
             Badge(c.letter, look.tone, 34.dp)
             Column(Modifier.weight(1f)) {
                 FitText(c.name, Fg, BODY, fontWeight = FontWeight.Bold, lineHeight = 17.sp, shadow = SHADOW)
+                RenderAdapterInfo(c.pkg, SHADOW)
                 Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
                     Timed(model, look.word, look.wordTimer, look.tone.word, META, FontWeight.SemiBold, SHADOW)
                     if (!side) {
@@ -552,6 +556,13 @@ internal fun appName(pkg: String): String {
 internal fun State(model: AppModel, look: Look) = Timed(model, look.word, look.wordTimer, look.tone.word, META, FontWeight.SemiBold)
 
 /** What else there is to say, if anything. */
+@Composable
+internal fun RenderAdapterInfo(pkg: String, shadow: Shadow? = null) {
+    if (BuildConfig.RENDER_ADAPTER_PROTOTYPE) RenderAdapter.words[pkg]?.lineSequence()?.forEach {
+        FitText(it, Fg2, MICRO, lineHeight = 14.sp, shadow = shadow)
+    }
+}
+
 @Composable
 internal fun More(model: AppModel, look: Look, fontSize: TextUnit, color: Color = look.moreColor, shadow: Shadow? = null) {
     if (look.more.isNotEmpty()) Timed(model, look.more, look.moreTimer, color, fontSize, if (shadow != null) FontWeight.SemiBold else null, shadow)

@@ -78,7 +78,7 @@ internal fun TopBar(model: AppModel, tab: Tab, onSelect: (Tab) -> Unit) {
     val big = Style.skin.bigLogo
     Layout({
         Spacer(Modifier.panel(RADIUS_BAR))
-        Row(Modifier.horizontalScroll(rememberScrollState())) { Tab.entries.forEach { PageTab(it, it == tab) { onSelect(it) } } }
+        Row(Modifier.horizontalScroll(rememberScrollState())) { VISIBLE_TABS.forEach { PageTab(it, it == tab) { onSelect(it) } } }
         StartStop(model)
         // The logo in the middle, in a notch of the page's colour.
         Box(Modifier.size(NOTCH_W, NOTCH_H).background(Night, RoundedCornerShape(NOTCH_H / 2)), contentAlignment = Alignment.Center) { Logo(76.dp) }
@@ -233,7 +233,7 @@ internal fun ClientTiles(model: AppModel, opened: String?, rail: Boolean, choose
 @Composable
 internal fun BottomNav(tab: Tab, onSelect: (Tab) -> Unit) {
     Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 10.dp).height(56.dp).panel(RADIUS_BAR).padding(5.dp)) {
-        Tab.entries.forEach { t ->
+        VISIBLE_TABS.forEach { t ->
             val on = t == tab
             Column(
                 Modifier.weight(1f).fillMaxHeight().semantics { selected = on }
