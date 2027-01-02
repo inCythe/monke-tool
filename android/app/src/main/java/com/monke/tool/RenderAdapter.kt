@@ -24,10 +24,7 @@ internal object RenderAdapter {
     @Volatile private var compatible = false
     var warmupSeconds by mutableIntStateOf(10)
         private set
-    var warmupPrepares by mutableIntStateOf(120)
-        private set
     @Volatile private var warmupDelayMs = 10_000L
-    @Volatile private var prepareMinimum = 120L
     @Volatile private var selected: String? = null
     @Volatile private var foreground = false
     @Volatile private var on = false
@@ -52,11 +49,10 @@ internal object RenderAdapter {
         prefs?.edit()?.putBoolean("native_headless_compat", value)?.apply()
         wake.trySend(Unit)
     }
-    fun configureWarmup(seconds: Int, prepares: Int) {
+    fun configureWarmup(seconds: Int) {
         warmupSeconds = seconds.coerceIn(0, 300)
-        warmupPrepares = prepares.coerceIn(0, 10_000)
-        warmupDelayMs = warmupSeconds * 1000L; prepareMinimum = warmupPrepares.toLong()
-        prefs?.edit()?.putInt("native_headless_warmup_seconds", warmupSeconds)?.putInt("native_headless_warmup_prepares", warmupPrepares)?.apply()
+        warmupDelayMs = warmupSeconds * 1000L
+        prefs?.edit()?.putInt("native_headless_warmup_seconds", warmupSeconds)?.apply()
         wake.trySend(Unit)
     }
     fun front(value: Boolean) { foreground = value; if (value) restoreSelected(); wake.trySend(Unit) }
@@ -69,7 +65,7 @@ internal object RenderAdapter {
         prefs = app.getSharedPreferences(MonkeService.PREFS, Context.MODE_PRIVATE)
         enabled = prefs!!.getBoolean("native_headless", true); on = enabled
         compatibility = prefs!!.getBoolean("native_headless_compat", false); compatible = compatibility
-        configureWarmup(prefs!!.getInt("native_headless_warmup_seconds", 10), prefs!!.getInt("native_headless_warmup_prepares", 120))
+        configureWarmup(prefs!!.getInt("native_headless_warmup_seconds", 10))
         scope.launch {
             val clients = handles
             val samples = HashMap<String, VisualSample>()
@@ -141,7 +137,7 @@ internal object RenderAdapter {
                         var suppress = background
                         val answer = synchronized(client) {
                             suppress = background && !(foreground && selected == pkg)
-                            if (compatible) suppress = suppress && !newHandle && compatibleHeadlessReady(warmup[pkg], samples[pkg], SystemClock.elapsedRealtime(), warmupDelayMs, prepareMinimum)
+                            if (compatible) suppress = suppress && !newHandle && compatibleHeadlessReady(warmup[pkg], samples[pkg], SystemClock.elapsedRealtime(), warmupDelayMs)
                             client.call("mode", if (suppress) "background" else "normal", null)
                         }
                         check(answer?.getBoolean("available") == true)
@@ -161,7 +157,7 @@ internal object RenderAdapter {
                             // Freshness uses RPC duration; counter deltas use that relative clock.
                             check(SystemClock.elapsedRealtime() - began <= 3000)
                             val before = samples.put(pkg, sample)
-                            if (compatible && background && !(foreground && selected == pkg) && status.optBoolean("attached") && warmup[pkg]?.pid != pid) warmup[pkg] = HeadlessWarmup(pid, SystemClock.elapsedRealtime(), sample.prepare - sample.skippedPrepare)
+                            if (compatible && background && !(foreground && selected == pkg) && status.optBoolean("attached") && warmup[pkg]?.pid != pid) warmup[pkg] = HeadlessWarmup(pid, SystemClock.elapsedRealtime())
                             visualReport(before, sample, suppress, suppressed, status.optBoolean("attached"), status.optBoolean("unsupported"), status.optInt("errorCode"))
                         } else {
                             HeadlessReport(if (suppress) HeadlessPhase.Waiting else HeadlessPhase.Normal,
@@ -169,8 +165,7 @@ internal object RenderAdapter {
                         }
                         if (compatible && background && !(foreground && selected == pkg) && report.phase == HeadlessPhase.Normal) {
                             val remaining = warmup[pkg]?.let { ((warmupDelayMs - (SystemClock.elapsedRealtime() - it.since)).coerceAtLeast(0) + 999) / 1000 } ?: warmupDelayMs / 1000
-                            val normal = samples[pkg]?.let { it.prepare - it.skippedPrepare - (warmup[pkg]?.normalStart ?: 0) }?.coerceIn(0, prepareMinimum) ?: 0
-                            report = HeadlessReport(HeadlessPhase.Starting, "Headless warming up", "${remaining}s · $normal/$prepareMinimum normal prepares")
+                            report = HeadlessReport(HeadlessPhase.Starting, "Headless warming up", "${remaining}s left")
                         }
                         report.copy(at = SystemClock.elapsedRealtime())
                     }

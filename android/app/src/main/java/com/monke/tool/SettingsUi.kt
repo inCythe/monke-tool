@@ -294,21 +294,12 @@ private fun HeadlessSettings() {
         listOf(true to "Compatibility", false to "Immediate"), RenderAdapter.compatibility) { RenderAdapter.compatibility(it) }
     if (RenderAdapter.compatibility) {
         var seconds by remember { mutableStateOf(RenderAdapter.warmupSeconds.toString()) }
-        var prepares by remember { mutableStateOf(RenderAdapter.warmupPrepares.toString()) }
         Divider()
-        NumberRow("Warm-up time", "0–300 seconds. Both warm-up checks must finish before skips are requested.", seconds, "30", "s") { value ->
+        NumberRow("Warm-up time", "0–300 seconds before skips are requested.", seconds, "10", "s") { value ->
             seconds = value
             value.toIntOrNull()?.let { n ->
                 val valid = n.coerceIn(0, 300); seconds = valid.toString()
-                RenderAdapter.configureWarmup(valid, RenderAdapter.warmupPrepares)
-            }
-        }
-        Divider()
-        NumberRow("Normal prepare calls", "0–10000 normal calls during the warm-up. Skipped and historical calls do not count.", prepares, "120", "calls") { value ->
-            prepares = value
-            value.toIntOrNull()?.let { n ->
-                val valid = n.coerceIn(0, 10_000); prepares = valid.toString()
-                RenderAdapter.configureWarmup(RenderAdapter.warmupSeconds, valid)
+                RenderAdapter.configureWarmup(valid)
             }
         }
     }
