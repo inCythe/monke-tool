@@ -11,8 +11,16 @@ internal object CookieLogin {
     @android.annotation.SuppressLint("StaticFieldLeak") private lateinit var app: Context
     fun initialize(ctx: Context) { app = ctx.applicationContext }
 
+    private fun hasProvider(pkg: String): Boolean {
+        val provider = app.packageManager.resolveContentProvider("$pkg.monke.login", 0) ?: return false
+        check(provider.packageName == pkg && provider.name == "astral.login.CookieControl") {
+            "Another app owns this client's login authority"
+        }
+        return true
+    }
+
     private fun ensureProvider(pkg: String) {
-        if (app.packageManager.resolveContentProvider("$pkg.monke.login", 0) != null) return
+        if (hasProvider(pkg)) return
         val info = app.packageManager.getApplicationInfo(pkg, 0)
         check(info.splitSourceDirs.isNullOrEmpty()) { "Cookie login requires a full Monke clone APK" }
         val directory = File(app.cacheDir, "login-support").apply { mkdirs() }
@@ -28,7 +36,7 @@ internal object CookieLogin {
             buildLoginSupport(source, output, parts)
             val error = Native.installClone(output.path, pkg)
             check(error.isEmpty()) { error }
-            check(app.packageManager.resolveContentProvider("$pkg.monke.login", 0) != null) { "Login support was not installed" }
+            check(hasProvider(pkg)) { "Login support was not installed" }
         } finally { copied.delete(); output.delete(); directory.delete() }
     }
 
