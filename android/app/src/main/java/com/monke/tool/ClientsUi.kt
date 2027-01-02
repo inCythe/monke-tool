@@ -189,7 +189,7 @@ private val CARD_LEAST = 192.dp
 private val ROW = 33.dp
 
 /** Icons alone need one row and not two. */
-private fun oneRow(s: Skin) = s.words == CardWords.Icons && s.buttons == CardButtons.Bottom
+private fun oneRow(s: Skin, count: Int) = s.words == CardWords.Icons && s.buttons == CardButtons.Bottom && count <= 6
 
 @Composable
 internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
@@ -206,6 +206,7 @@ internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
         val wide = maxWidth
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
             Head(model)
+            if (ClientResources.cpuBreakdown.isNotEmpty()) Text(ClientResources.cpuBreakdown, Modifier.padding(top = 5.dp), color = Fg3, fontSize = MICRO, lineHeight = 14.sp)
             Spacer(Modifier.height(8.dp))
             Problems(model)
             Found(model)
@@ -225,6 +226,8 @@ internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
                     else -> 2
                 }
                 // Up to two rows share the page's height, but a card is never higher than its picture.
+                val actionCount = clients.maxOf { actionsOf(model, it, false).size }
+                val minimum = cardMinimumHeight(actionCount, Style.skin.buttons != CardButtons.Bottom, model.showPictures, Style.skin.words == CardWords.Icons).dp
                 val rows = (clients.size + columns - 1) / columns
                 val shape = (wide - CARD_GAP * (columns - 1)) / columns * (9f / 16f)
                 val height = when {
@@ -233,7 +236,7 @@ internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
                     else -> minOf((room - CARD_GAP * (rows - 1)) / rows, maxOf(shape, CARD_LEAST + 8.dp)).coerceAtLeast(CARD_LEAST)
                 }.times(Style.skin.tall / 100f).coerceAtLeast(
                     // Never without room for the words and the buttons.
-                    (if (model.showPictures) CARD_LEAST else CARD_LEAST - 44.dp) - if (oneRow(Style.skin)) ROW else 0.dp,
+                    minimum,
                 )
                 val cards = clients.map<Client, @Composable (Modifier) -> Unit> { c ->
                     { m -> key(c.pkg) { ClientCard(model, c, m.height(height)) { open(c.pkg) } } }
@@ -480,9 +483,10 @@ private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () 
     val shown = model.showPictures && c.open && !c.outside
     // Not the picture itself, only whether there is one.
     val has by remember(c.pkg) { derivedStateOf { Screens.pictures.containsKey(c.pkg) } }
-    val pictured = shown && has
+    val capturePaused = RenderAdapter.reduced[c.pkg] == true
+    val pictured = shown && has && !capturePaused
     val side = skin.buttons != CardButtons.Bottom
-    val row = oneRow(skin)
+    val row = oneRow(skin, actionsOf(model, c, false).size)
     val buttonsW = if (skin.words == CardWords.Icons) 44.dp else 100.dp
     Box(
         // Its own layer: a new picture or a turning spinner draws this card again, not the page.
@@ -497,14 +501,19 @@ private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () 
             CardButtons.Right -> Modifier.padding(end = buttonsW + 8.dp)
         }
         if (model.showPictures) Box(Modifier.fillMaxSize().then(aside).padding(top = 48.dp, bottom = if (side) 30.dp else if (row) 92.dp - ROW else 92.dp), contentAlignment = Alignment.Center) {
-            Instead(model, c, doing, nothing = !pictured, 50.dp)
+            if (capturePaused && doing == null) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Logo(40.dp, ghost = Color.White.copy(alpha = 0.08f))
+                    FitText("Card preview paused", Fg3, MICRO)
+                }
+            } else Instead(model, c, doing, nothing = !pictured, 50.dp)
         }
         Row(Modifier.then(aside).padding(start = 10.dp, end = 10.dp, top = 10.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
             Badge(c.letter, look.tone, 34.dp)
             Column(Modifier.weight(1f)) {
                 FitText(c.name, Fg, BODY, fontWeight = FontWeight.Bold, lineHeight = 17.sp, shadow = SHADOW)
                 ClientResourceInfo(c.pkg, SHADOW)
-                RenderAdapterInfo(c.pkg, SHADOW)
+                RenderAdapterInfo(model, c.pkg, SHADOW)
                 Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
                     Timed(model, look.word, look.wordTimer, look.tone.word, META, FontWeight.SemiBold, SHADOW)
                     if (!side) {
@@ -526,7 +535,7 @@ private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () 
                 }
                 if (skin.appNames) FitText(appName(c.pkg), Fg, MICRO, fontWeight = FontWeight.SemiBold, lineHeight = 14.sp, shadow = SHADOW)
             }
-            if (!side) Actions(model, c, MICRO, height = 28.dp, gap = 5.dp, columns = if (row) 6 else 3, face = GlassFace, words = skin.words)
+            if (!side) Actions(model, c, MICRO, height = 28.dp, gap = 5.dp, columns = if (skin.words == CardWords.Icons) 6 else 3, face = GlassFace, words = skin.words)
         }
         if (side) Box(
             Modifier.align(if (skin.buttons == CardButtons.Left) Alignment.CenterStart else Alignment.CenterEnd).padding(horizontal = 10.dp).width(buttonsW - 2.dp),
@@ -574,9 +583,30 @@ internal fun ClientResourceInfo(pkg: String, shadow: Shadow? = null) {
 }
 
 @Composable
-internal fun RenderAdapterInfo(pkg: String, shadow: Shadow? = null) {
-    if (BuildConfig.RENDER_ADAPTER_PROTOTYPE) RenderAdapter.words[pkg]?.lineSequence()?.forEach {
-        FitText(it, Fg2, MICRO, lineHeight = 14.sp, shadow = shadow)
+internal fun RenderAdapterInfo(model: AppModel, pkg: String, shadow: Shadow? = null) {
+    if (!BuildConfig.RENDER_ADAPTER_PROTOTYPE) return
+    val report = RenderAdapter.reports[pkg]
+    val fresh = report != null && freshHeadless(report, maxOf(model.now, SystemClock.elapsedRealtime()))
+    val label = when {
+        !RenderAdapter.enabled -> "Headless off"
+        report == null -> "Headless idle"
+        !fresh -> "Headless status stale"
+        else -> report.label
+    }
+    val color = when {
+        !RenderAdapter.enabled || report == null -> Fg3
+        !fresh -> Warn
+        report.phase == HeadlessPhase.Active -> Ok
+        report.phase == HeadlessPhase.Normal -> Info
+        else -> Warn
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Dot(color, 6.dp)
+        FitText(label, color, MICRO, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold, shadow = shadow)
+    }
+    if (RenderAdapter.enabled && report != null) {
+        val detail = if (fresh) report.detail else "Waiting for fresh adapter counters"
+        if (detail.isNotEmpty()) FitText(detail, Fg2, MICRO, lineHeight = 14.sp, shadow = shadow)
     }
 }
 

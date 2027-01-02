@@ -19,6 +19,26 @@ Skipped pairs are paced at no more than about 15 per second to replace lost GPU
 backpressure. This affects render-thread timing and is not an independent
 simulation scheduler. Restoration occurs at a subsequent complete pair.
 
+Monke 0.15.6 controls running clients on its virtual displays independently of
+whether the rejoin monitor is enabled. The existing system helper supplies live
+PID inventory; its native stats broker is a read-only fallback. Monitoring's fresh
+targets are a fallback only when no live inventory is available. Missing adapters
+are labelled, not silently omitted. Existing handles request normal drawing on
+opening a live client, without launching closed clients or changing task focus.
+
+The green **Headless active** indicator requires fresh increases in both prepare
+and draw skip counters for the same PID, in a sample window no longer than six
+seconds, while the adapter reports attached/reduced and no error. Historical
+totals, a PID restart, initialization and stalled samples cannot confirm it. The
+adapter sample clock is relative to library load, not Android uptime; RPC duration
+and Monke's receipt time bound freshness. An unrefreshed green state expires.
+
+During requested reduction Monke stops the helper's thumbnail sampling and clears
+retained card images, displaying **Card preview paused**. The placeholder is not
+proof that native skipping works; the counter indicator supplies that evidence.
+Opening a live view restores normal drawing and card capture policy. This does
+not turn the prototype into a full null graphics device or verify farming.
+
 The provider accepts Monke's pinned signing certificate, the same UID and root.
 It exposes bounded mode/status calls, not a script or command executor. Do not
 remove its caller checks. Home and Recents are not routed through this adapter.

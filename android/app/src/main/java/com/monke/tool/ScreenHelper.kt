@@ -63,6 +63,8 @@ internal object ScreenHelper {
     const val STATS = 8
     const val KEY = 9
     const val VISIBLE = 10
+    const val RUNNING = 11
+    const val THUMBNAILS = 12
     const val CAPTURE = 11
 
     private const val NAME = "--nice-name=monke_screens"
@@ -238,6 +240,7 @@ internal object ScreenHelper {
     private class Screen(val display: VirtualDisplay, var w: Int, var h: Int, @Volatile var spare: Spare) {
         val number: Int = display.display.displayId
         var shown: Surface? = null
+        var thumbnails = true
         var visible: Boolean? = null
         var downAt = 0L
         @Volatile
@@ -370,6 +373,12 @@ internal object ScreenHelper {
                     screens.values.forEach { route(it) }
                 }
                 VISIBLE -> return screens.entries.joinToString(";") { (p, s) -> "$p=${when (s.visible) { true -> 1; false -> 0; null -> -1 }}" }
+                RUNNING -> return "OK ${stats.running(data.createStringArrayList().orEmpty())}"
+                THUMBNAILS -> {
+                    val s = screen(data)
+                    s.thumbnails = data.readInt() == 1
+                    route(s)
+                }
                 AREA -> screen(data).game = List(4) { data.readInt() }.let { (l, t, r, b) -> Area(l, t, r, b) }
                 STOP -> {
                     screens.values.forEach { it.display.release() }
@@ -383,7 +392,7 @@ internal object ScreenHelper {
 
         private fun route(s: Screen) {
             s.display.surface = if (capturing && s.visible == true) s.shown ?: s.spare.surface else s.spare.surface
-            s.spare.sampling(capturing && s.shown == null && s.visible == true)
+            s.spare.sampling(capturing && s.thumbnails && s.shown == null && s.visible == true)
         }
 
         private fun screen(data: Parcel): Screen {

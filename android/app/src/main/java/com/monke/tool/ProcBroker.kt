@@ -79,6 +79,7 @@ internal object ProcBroker {
             result.put(JSONObject().put("package", pkg).put("available", uid !in denied && unique)
                 .put("reason", if (!unique) "Shared app UID" else if (uid in denied) "Root proc access denied" else "")
                 .put("processes", values.size).put("sampled", values.isNotEmpty() && cpu.all { it != null })
+                .put("pids", JSONArray(values.map { it.pid }))
                 .put("cores", cpu.filterNotNull().sum()).put("rssBytes", values.sumOf { it.rssPages } * page))
         }
         if (updateBaseline) { previous = readings; at = now }

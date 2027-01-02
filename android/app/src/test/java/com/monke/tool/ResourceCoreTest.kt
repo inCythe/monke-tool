@@ -36,9 +36,16 @@ class ResourceCoreTest {
         assertNull(processCores(null, before, 2000, 100))
     }
     @Test fun guestTicksAreNotCountedTwice() {
-        assertEquals(CpuReading(360, 90), parseCpuStat("cpu 10 20 30 40 50 60 70 80 200 300\ncpu0 0 0 0 0"))
+        assertEquals(CpuReading(360, 90, 80), parseCpuStat("cpu 10 20 30 40 50 60 70 80 200 300\ncpu0 0 0 0 0"))
         assertEquals(50, cpuPercent(CpuReading(100, 40), CpuReading(200, 90)))
         assertNull(cpuPercent(CpuReading(100, 40), CpuReading(99, 40)))
+    }
+    @Test fun hostStealIsSeparateFromGuestCpuWork() {
+        val before = CpuReading(100, 20, 10)
+        val after = CpuReading(200, 40, 55)
+        assertEquals(35, cpuPercent(before, after))
+        assertEquals(45, cpuStealPercent(before, after))
+        assertNull(cpuStealPercent(before, before))
     }
     @Test fun recentsMiniatureCannotReplaceFullPreviewCrop() {
         assertTrue(stablePreviewArea(Area(0, 0, 1280, 720), 1280, 720, false))

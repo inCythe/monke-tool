@@ -179,7 +179,7 @@ private fun Wide(model: AppModel, c: Client, look: Look, width: Dp, height: Dp, 
         Column(Modifier.weight(1f).height(high)) {
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), Arrangement.spacedBy(gap)) {
                 ClientResourceInfo(c.pkg)
-                RenderAdapterInfo(c.pkg)
+                RenderAdapterInfo(model, c.pkg)
                 Actions(model, c, BODY, button, gap, all = true)
                 if (c.user != null) {
                     AvatarButton(model, c, back = false, start = true, Modifier.fillMaxWidth().height(button))
@@ -210,7 +210,7 @@ private fun Tall(model: AppModel, c: Client, look: Look, width: Dp, show: (Strin
         // The tiles above the page do the same.
         if (model.clients.size > 1 && !Style.skin.tiles) Switcher(model, c.pkg, Modifier.fillMaxWidth(), show)
         ClientResourceInfo(c.pkg)
-        RenderAdapterInfo(c.pkg)
+        RenderAdapterInfo(model, c.pkg)
         Live(model, c, look, width)
         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
             Actions(model, c, BODY, 36.dp, 7.dp, if (LocalWidthClass.current == WidthClass.Compact) 2 else 3, all = true)

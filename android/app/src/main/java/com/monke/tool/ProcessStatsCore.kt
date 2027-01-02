@@ -2,7 +2,7 @@ package com.monke.tool
 
 /** Kernel process identity prevents PID reuse/restarts from producing CPU spikes. */
 internal data class ProcReading(val pid: Int, val start: Long, val ticks: Long, val rssPages: Long)
-internal data class CpuReading(val total: Long, val idle: Long)
+internal data class CpuReading(val total: Long, val idle: Long, val steal: Long = 0)
 /** Device-wide shares, matching the denominator of the header meters. */
 internal fun resourceShare(used: Double?, total: Double): Double? =
     used?.takeIf { it.isFinite() && it >= 0 && total.isFinite() && total > 0 }?.let { (it * 100 / total).coerceIn(0.0, 100.0) }
@@ -20,7 +20,7 @@ internal fun parseCpuStat(text: String): CpuReading? = runCatching {
     require(fields[0] == "cpu" && fields.size >= 5)
     // guest/guest_nice are already included in user/nice; do not count them twice.
     val values = fields.drop(1).take(8).map(String::toLong)
-    CpuReading(values.sum(), values[3] + values.getOrElse(4) { 0 })
+    CpuReading(values.sum(), values[3] + values.getOrElse(4) { 0 }, values.getOrElse(7) { 0 })
 }.getOrNull()
 
 internal fun processCores(before: ProcReading?, after: ProcReading, elapsedMs: Long, hz: Long): Double? {
@@ -29,7 +29,12 @@ internal fun processCores(before: ProcReading?, after: ProcReading, elapsedMs: L
 }
 
 internal fun cpuPercent(before: CpuReading?, after: CpuReading): Int? {
-    if (before == null || after.total <= before.total || after.idle < before.idle) return null
+    if (before == null || after.total <= before.total || after.idle < before.idle || after.steal < before.steal) return null
     val total = after.total - before.total
-    return ((total - (after.idle - before.idle)).coerceAtLeast(0) * 100.0 / total).toInt().coerceIn(0, 100)
+    return ((total - (after.idle - before.idle) - (after.steal - before.steal)).coerceAtLeast(0) * 100.0 / total).toInt().coerceIn(0, 100)
+}
+
+internal fun cpuStealPercent(before: CpuReading?, after: CpuReading): Int? {
+    if (before == null || after.total <= before.total || after.steal < before.steal) return null
+    return ((after.steal - before.steal) * 100.0 / (after.total - before.total)).toInt().coerceIn(0, 100)
 }

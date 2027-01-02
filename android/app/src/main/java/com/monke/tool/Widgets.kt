@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -39,7 +40,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -47,6 +47,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -65,6 +66,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -296,7 +298,25 @@ internal fun StateLabel(text: String, dot: Color, textColor: Color = Fg, modifie
 
 @Composable
 internal fun Spinner(color: Color, size: Dp = 14.dp) {
-    CircularProgressIndicator(modifier = Modifier.size(size), color = color, strokeWidth = 2.dp, trackColor = Color.Transparent)
+    val angle = remember { mutableFloatStateOf(0f) }
+    // A frame-clock status indicator still moves when system animation scale is zero.
+    LaunchedEffect(Unit) {
+        var origin = 0L
+        while (true) {
+            withFrameNanos { now ->
+                if (origin == 0L) origin = now
+                angle.floatValue = ((now - origin) % 900_000_000L) / 900_000_000f * 360f
+            }
+            delay(32)
+        }
+    }
+    Canvas(Modifier.requiredSize(size).semantics { progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate }) {
+        val stroke = 2.dp.toPx()
+        val inset = stroke / 2
+        val area = Size(this.size.width - stroke, this.size.height - stroke)
+        drawArc(color.copy(alpha = color.alpha * 0.18f), 0f, 360f, false, Offset(inset, inset), area, style = Stroke(stroke))
+        drawArc(color, angle.floatValue, 240f, false, Offset(inset, inset), area, style = Stroke(stroke, cap = StrokeCap.Round))
+    }
 }
 
 /** The one main action of a page: Start, Build. [danger]: Stop. */

@@ -317,6 +317,26 @@ internal object Screens {
         return ask(to, ScreenHelper.STATS) { writeStringList(packages.take(128)) }.takeUnless { it.startsWith("ERR") }
     }
 
+    /** Actual running app PIDs from the existing system helper, independent of monitoring. */
+    fun runningClients(): Map<String, Set<Int>>? {
+        val to = helper ?: return null
+        val answer = ask(to, ScreenHelper.RUNNING) { writeStringList(all.keys.take(128)) }
+        if (!answer.startsWith("OK ")) return null
+        return answer.removePrefix("OK ").split(';').mapNotNull { row ->
+            val p = row.split('=', limit = 2)
+            if (p.size != 2) null else p[0] to p[1].split(',').mapNotNull(String::toIntOrNull).filter { it > 0 }.toSet()
+        }.toMap()
+    }
+
+    /** Stop card capture at its source without opening a live surface or changing render mode. */
+    private val thumbnailPolicy = java.util.concurrent.ConcurrentHashMap<String, kotlin.Pair<IBinder, Boolean>>()
+    fun thumbnails(pkg: String, enabled: Boolean) {
+        val to = helper ?: return
+        if (thumbnailPolicy.put(pkg, to to enabled) == (to to enabled)) return
+        calls.execute { ask(to, ScreenHelper.THUMBNAILS) { writeString(pkg); writeInt(if (enabled) 1 else 0) } }
+        if (!enabled) main.post { pictures.remove(pkg) }
+    }
+
     // ---- pictures ---------------------------------------------------------
 
     /** Monke is on the phone's screen or not. Hidden, it takes no pictures. */
@@ -378,8 +398,8 @@ internal object Screens {
         if (to == null) pairs.clear() else pairs.keys.retainAll(pkgs)
         val new = HashMap<String, ImageBitmap>()
         for (pkg in if (to == null) emptySet() else pkgs) {
-            // Retain the last picture; reduced clients need no new copies.
-            if (RenderAdapter.reduced[pkg] == true) continue
+            // A retained frame must not look like continued rendering.
+            if (RenderAdapter.reduced[pkg] == true) { pairs.remove(pkg); continue }
             val old = pairs[pkg]
             var bytes: ByteArray? = null
             val out = ask(to!!, ScreenHelper.PICTURE, { bytes = it.createByteArray() }) {

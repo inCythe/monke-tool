@@ -24,6 +24,9 @@ the clone definitions; it does not uninstall clients or erase their data.
   native root broker handles phones that deny the display helper access to client
   processes, without starting a shell for every sample. Unavailable metrics include
   a diagnostic reason rather than being reported as zero.
+  A CPU breakdown separates client work, Monke, the display helper and residual
+  system/other time. Reported VM steal time is shown as host contention separately
+  from Android work; measurements use different short windows and are approximate.
 - **Live preview navigation** — Back goes to a visible live client. Android
   Home and Recents act on Monke normally. Recents miniature bounds cannot become
   the preview's permanent crop. A fixed-size SurfaceView keeps capture buffers
@@ -32,8 +35,13 @@ the clone definitions; it does not uninstall clients or erase their data.
   placeholder; this is best-effort display capture, not private task-layer capture.
 - **Optional native headless** — enable Native headless in the clone's options,
   then turn on **Settings → Performance → Native headless**. Compatible running
-  clients can reduce visual work during startup without a stable-game delay.
-  Opening requests normal drawing. See [adapter source and limits](native-headless/README.md).
+  clients can reduce visual work during startup without a stable-game delay,
+  including when monitoring is off. The first complete prepare/draw pair still
+  initializes each render view. Opening requests normal drawing. A green
+  **Headless active** indicator requires fresh increases in both native skip
+  counters; missing/unsupported adapters and stale status are labelled. Card
+  capture pauses and shows a placeholder during reduction, clearing retained
+  frames. See [adapter source and limits](native-headless/README.md).
   This preserves original packaged engine/DEX/assets and still requires phone
   checks for farming progress, rendering restoration and resource savings.
 - **Per-client cookie login** — choose Cookie login on a client and enter your
@@ -52,6 +60,9 @@ the clone definitions; it does not uninstall clients or erase their data.
 - **Lighter defaults** — 640 × 360 client displays, 240-pixel card pictures,
   and card buttons on the right. Old standard display/picture defaults migrate
   once; other selected sizes remain. Settings remembers its last section.
+- **Card controls** — minimum height follows the real action count, including
+  seven side buttons and extra bottom rows. Loading indicators use a small
+  frame-clock arc that moves independently of Android's animation-duration scale.
 
 - **Auto-rejoin** — per-client state from the Roblox client's own logcat
   output (in game / teleporting / disconnected / banned / dead), close →
