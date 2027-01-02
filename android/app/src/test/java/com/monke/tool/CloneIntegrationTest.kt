@@ -28,7 +28,10 @@ class CloneIntegrationTest {
             if (previous?.isFile == true) {
                 val oldDex = ZipFile(previous).use { it.getInputStream(it.getEntry("assets/cloner/login.dex")).readBytes() }
                 val legacy = File(directory, "legacy.apk")
-                buildLoginSupport(source!!, legacy, parts.copy(loginDex = oldDex))
+                val legacyParts = loadCloneParts { name ->
+                    if (name == "login.dex") oldDex.inputStream() else File("src/main/assets/cloner", name).inputStream()
+                }
+                buildLoginSupport(source!!, legacy, legacyParts)
                 buildLoginSupport(legacy, output, parts)
                 ZipFile(output).use { after ->
                     val dex = after.entries().asSequence().filter { it.name.matches(Regex("classes[0-9]*\\.dex")) }.map { after.getInputStream(it).readBytes() }.toList()
