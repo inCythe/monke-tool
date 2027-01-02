@@ -63,9 +63,9 @@ internal object ScreenHelper {
     const val STATS = 8
     const val KEY = 9
     const val VISIBLE = 10
-    const val RUNNING = 11
-    const val THUMBNAILS = 12
     const val CAPTURE = 11
+    const val THUMBNAILS = 12
+    const val RUNNING = 13
 
     private const val NAME = "--nice-name=monke_screens"
     private const val SYSTEM = 1000

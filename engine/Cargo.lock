@@ -1486,7 +1486,7 @@ dependencies = [
 
 [[package]]
 name = "monke-app"
-version = "0.15.6"
+version = "0.15.7"
 dependencies = [
  "android_logger",
  "aws-lc-rs",
