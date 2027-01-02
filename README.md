@@ -19,18 +19,28 @@ the clone definitions; it does not uninstall clients or erase their data.
 
 - **Per-client CPU/RAM** — batched process CPU time and RSS every two seconds
   while Monke is visible. CPU is occupied logical cores (1.00 = one full core);
-  RSS includes shared pages and is not unique memory/PSS. Unavailable metrics
-  are labelled rather than reported as zero.
+  RSS includes shared pages and is not unique memory/PSS. A small authenticated
+  native root broker handles phones that deny the display helper access to client
+  processes, without starting a shell for every sample. Unavailable metrics include
+  a diagnostic reason rather than being reported as zero.
 - **Live preview navigation** — Back goes to a visible live client. Android
   Home and Recents act on Monke normally. Recents miniature bounds cannot become
-  the preview's permanent crop. Foreground gating hides unrelated apps behind a
+  the preview's permanent crop. A fixed-size SurfaceView keeps capture buffers
+  independent of the resumed UI layout; explicit preview attachment restores the
+  client's fullscreen task bounds without changing task focus. Foreground gating hides unrelated apps behind a
   placeholder; this is best-effort display capture, not private task-layer capture.
 - **Optional native headless** — enable Native headless in the clone's options,
-  then use the Native drawing prototype switch on Clients. Compatible running
+  then turn on **Settings → Performance → Native headless**. Compatible running
   clients can reduce visual work during startup without a stable-game delay.
   Opening requests normal drawing. See [adapter source and limits](native-headless/README.md).
   This preserves original packaged engine/DEX/assets and still requires phone
   checks for farming progress, rendering restoration and resource savings.
+- **Per-client cookie login** — choose Cookie login on a client and enter your
+  session in the masked dialog. Monke validates it with Roblox before changing
+  the selected client, then writes its session through Android CookieManager and
+  updates its account identity. Compatible test-signed clones can receive the
+  login provider automatically while retaining app data; differently signed
+  originals must be cloned first. See [provider details](client-login/README.md).
 
 - **Auto-rejoin** — per-client state from the Roblox client's own logcat
   output (in game / teleporting / disconnected / banned / dead), close →

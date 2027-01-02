@@ -12,8 +12,8 @@ android {
         applicationId = "com.monke.tool"
         minSdk = 26
         targetSdk = 34
-        versionCode = 91
-        versionName = "0.15.3"
+        versionCode = 92
+        versionName = "0.15.4"
         val visualJobs = providers.gradleProperty("visualJobsPrototype").orNull == "true"
         val renderPrototype = visualJobs || providers.gradleProperty("renderAdapterPrototype").orNull == "true"
         if (renderPrototype) versionName = versionName + if (visualJobs) "-visual-jobs-prototype" else "-render-prototype"

@@ -429,33 +429,26 @@ internal object Screens {
     }
     /**
      * A client's screen, live and ready to use: the display is drawn straight
-     * into the view's own texture. No frame copy, no bitmaps, nothing to leak.
+     * into a fixed-size SurfaceHolder. No live frame copy or bitmap allocation.
      */
     @android.annotation.SuppressLint("ClickableViewAccessibility")
-    fun view(ctx: Context, pkg: String, screen: ClientScreen): TextureView {
-        val view = TextureView(ctx)
-        var out: Surface? = null
-        view.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
-                texture.setDefaultBufferSize(screen.w, screen.h)
-                out = Surface(texture).also { show(pkg, it) }
+    fun view(ctx: Context, pkg: String, screen: ClientScreen): android.view.SurfaceView {
+        val view = android.view.SurfaceView(ctx)
+        // SurfaceHolder owns a fixed-size producer buffer independently of the
+        // Compose view's pixel size, including stop/resume and rotation.
+        view.holder.setFixedSize(screen.w, screen.h)
+        view.holder.addCallback(object : android.view.SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: android.view.SurfaceHolder) {
+                show(pkg, holder.surface)
             }
-
-            override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {
-                texture.setDefaultBufferSize(screen.w, screen.h)
+            override fun surfaceChanged(holder: android.view.SurfaceHolder, format: Int, width: Int, height: Int) {
+                if (width != screen.w || height != screen.h) holder.setFixedSize(screen.w, screen.h)
+                else show(pkg, holder.surface)
             }
-
-            override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-                out?.let {
-                    hide(pkg, it)
-                    it.release()
-                }
-                out = null
-                return true
+            override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
+                hide(pkg, holder.surface)
             }
-
-            override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
-        }
+        })
         view.setOnTouchListener { v, e ->
             touch(pkg, e, v.width, v.height)
             true

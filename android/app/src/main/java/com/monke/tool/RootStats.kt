@@ -27,7 +27,7 @@ internal class RootStats {
         val members = HashMap<String, MutableList<ProcReading>>()
         val failures = HashSet<String>()
         @Suppress("UNCHECKED_CAST")
-        val processResult = runCatching { processesMethod.invoke(activity) as? List<ActivityManager.RunningAppProcessInfo> ?: error("No process inventory") }
+        val processResult = runCatching { if (wanted.isEmpty()) emptyList() else processesMethod.invoke(activity) as? List<ActivityManager.RunningAppProcessInfo> ?: error("No process inventory") }
         if (processResult.isFailure) failures.addAll(wanted)
         val processes = processResult.getOrDefault(emptyList())
         for (process in processes) {

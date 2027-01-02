@@ -79,7 +79,7 @@ private val BUTTONS = 150.dp
 private val PAD = 12.dp
 private val GAP = 11.dp
 /** Every action of a signed-in client, both for its avatar and both for its logs. */
-private const val ALL_BUTTONS = 11
+private const val ALL_BUTTONS = 12
 private val APP = 34.dp
 
 @Composable

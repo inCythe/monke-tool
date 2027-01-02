@@ -47,6 +47,7 @@ internal class CloneParts(
     val headlessDex: ByteArray = byteArrayOf(),
     val headlessLibrary: ByteArray = byteArrayOf(),
     val supportedEngines: Set<String> = emptySet(),
+    val loginDex: ByteArray = byteArrayOf(),
 )
 
 /** Makes the icon files of clone [number]: file name to PNG. Empty when this version keeps its icon elsewhere. */

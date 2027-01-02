@@ -36,6 +36,7 @@ internal fun loadCloneParts(open: (String) -> InputStream): CloneParts {
     fun bytes(name: String) = open(name).use { it.readBytes() }
     return CloneParts(
         floatDex = bytes("floating.dex"),
+        loginDex = bytes("login.dex"),
         headlessDex = bytes("headless.dex"),
         headlessLibrary = bytes("libmonke_visual_jobs.so"),
         supportedEngines = bytes("profiles.tsv").toString(Charsets.UTF_8).lineSequence()
@@ -199,11 +200,12 @@ internal fun buildClone(
                 replace["AndroidManifest.xml"] =
                     patchManifest(manifest, job.pkg, job.label, !job.regular, job.targetSdk, job.floating, images.isNotEmpty(), icon?.second, job.headless)
                 replace["resources.arsc"] = icon?.first ?: resources
+                var slot = 2
+                fun nextDex(): String { while ("classes$slot.dex" in z.names || "classes$slot.dex" in replace) slot++; return "classes${slot++}.dex" }
+                if (job.floating) nextDex() // reserved by writeApk for floating code
+                replace[nextDex()] = parts.loginDex
                 if (job.headless) {
-                    var n = 2; while ("classes$n.dex" in z.names) n++
-                    // writeApk reserves the first free DEX for floating code.
-                    if (job.floating) { n++; while ("classes$n.dex" in z.names) n++ }
-                    replace["classes$n.dex"] = parts.headlessDex
+                    replace[nextDex()] = parts.headlessDex
                     replace["lib/arm64-v8a/libmonke_visual_jobs.so"] = parts.headlessLibrary
                 }
                 replace.putAll(images)
@@ -233,4 +235,24 @@ internal fun buildClone(
         raw.delete()
         done.delete()
     }
+}
+
+/** Adds only the login bridge to a compatible installed clone; preserves all original entries. */
+internal fun buildLoginSupport(src: File, dst: File, parts: CloneParts) {
+    if (!sourceHasTestKey(src)) throw CloneError("Cookie login needs a Monke-built clone. This app uses a different signing certificate.")
+    val raw = File(dst.path + ".raw")
+    try {
+        val pkg: String
+        val replacement = LinkedHashMap<String, ByteArray>()
+        ApkZip(src).use { z ->
+            val manifest = z.read("AndroidManifest.xml")
+            pkg = readApkInfo(manifest).pkg
+            replacement["AndroidManifest.xml"] = addCookieManifest(manifest, pkg)
+            var n = 2; while ("classes$n.dex" in z.names) n++
+            replacement["classes$n.dex"] = parts.loginDex
+        }
+        writeApk(src, raw, replacement, emptySet(), emptySet(), null, {}, { false })
+        sign(raw, dst, parts, {}, { false })
+        check(dst, pkg, {}, { false })
+    } finally { raw.delete() }
 }

@@ -2,6 +2,7 @@
 /engine/target/
 **/*.rs.bk
 /native-headless/native/target/
+/native-stats/target/
 **/__pycache__/
 
 # Android / Gradle

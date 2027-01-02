@@ -124,12 +124,13 @@ internal fun AppModel.lookOf(c: Client, live: Boolean = false): Look {
 /** [ask]: the first tap turns the button into [asks]. */
 private class Action(
     val label: String, val icon: Ico, val ask: Boolean = false, val danger: Boolean = false,
-    val enabled: Boolean = true, val main: Boolean = false, val asks: String = "Sure?", val call: () -> String,
+    val enabled: Boolean = true, val main: Boolean = false, val asks: String = "Sure?", val ui: (() -> Unit)? = null, val call: () -> String,
 )
 
 /** Every action of a client, always in the same places. [all]: with Rejoin, which cards have no room for. */
 private fun actionsOf(model: AppModel, c: Client, all: Boolean): List<Action> {
     val user = c.user ?: return listOf(
+        Action("Cookie login", Ico.User, ui = { model.cookieClient = c }) { "" },
         Action("Open", Ico.Play, enabled = !c.isOpen, main = true) { Native.openClient(c.pkg) },
         Action("Restart", Ico.Rotate, enabled = c.isOpen) { Native.openClient(c.pkg) },
         Action("Close", Ico.X, enabled = c.isOpen) { Native.closeClient(c.pkg) },
@@ -145,6 +146,7 @@ private fun actionsOf(model: AppModel, c: Client, all: Boolean): List<Action> {
         if (c.isOpen) Action("Close", Ico.X) { Native.stopAccount(user) } else Action("Open", Ico.Play) { Native.openAccount(user) },
         Action("Kill", Ico.Skull, ask = true, danger = true, enabled = c.isOpen) { Native.killAccount(user) },
         Action("Recheck", Ico.Check) { Native.checkAccount(user) },
+        Action("Cookie login", Ico.User, ui = { model.cookieClient = c }) { "" },
         Action("Log out", Ico.LogOut, ask = true, danger = true) { Native.logoutAccount(user) },
         Action("Delete", Ico.Trash, ask = true, danger = true) { Native.deleteAccount(user) },
     )
@@ -170,7 +172,7 @@ internal fun Actions(
                 start = columns == 1 && words == CardWords.Both, main = a.main, face = face,
                 // The question is always asked in words.
                 words = if (sure && !busy) CardWords.Words else words,
-            ) { if (!a.ask || confirm(key)) model.act(c.pkg, c.name, a.label, a.call) }
+            ) { if (!a.ask || confirm(key)) { if (a.ui != null) a.ui.invoke() else model.act(c.pkg, c.name, a.label, a.call) } }
         }
     }
     Grid(columns, buttons, gap)
@@ -203,9 +205,6 @@ internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
         val wide = maxWidth
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
             Head(model)
-            if (BuildConfig.RENDER_ADAPTER_PROTOTYPE) {
-                SwitchRow("Native drawing prototype", "Adapted clients only. Opening requests normal drawing; verify farming progress.", RenderAdapter.enabled) { RenderAdapter.enable(it) }
-            }
             Spacer(Modifier.height(8.dp))
             Problems(model)
             Found(model)
@@ -561,7 +560,7 @@ internal fun State(model: AppModel, look: Look) = Timed(model, look.word, look.w
 internal fun ClientResourceInfo(pkg: String, shadow: Shadow? = null) {
     val usage = ClientResources.clients[pkg] ?: return
     if (usage.processes == 0 && usage.available) return
-    val text = if (!usage.available) "Client CPU/RAM unavailable" else {
+    val text = if (!usage.available) "Stats: ${usage.reason.ifEmpty { "process access unavailable" }}" else {
         val cpu = usage.cores?.let { String.format(java.util.Locale.ROOT, "%.2f cores", it) } ?: "measuring…"
         "CPU $cpu · RAM ${usage.rssMiB} MiB RSS"
     }

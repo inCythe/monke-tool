@@ -344,11 +344,14 @@ internal object ScreenHelper {
                     return "OK ${list()}"
                 }
                 SHOW -> {
-                    val s = screen(data)
+                    val pkg = data.readString()!!
+                    val s = screens[pkg] ?: error("no client screen")
                     val surface = if (data.readInt() == 1) Surface.CREATOR.createFromParcel(data) else null
-                    s.shown?.release()
+                    val previous = s.shown
                     s.shown = surface
                     route(s)
+                    previous?.release()
+                    if (surface != null) runCatching { focus.fitOwnedClient(pkg, s.number, s.w, s.h) }
                 }
                 TOUCH -> touch(screen(data), data)
                 KEY -> {

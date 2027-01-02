@@ -49,6 +49,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Native.load()
+        CookieLogin.initialize(applicationContext)
         ClonerWork.load(this)
         RenderAdapter.start(applicationContext)
         // The service keeps the process, so closing Monke does not end it: ask again for every new page.
@@ -145,6 +146,12 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
     /** What the last scan found, set up or not. */
     var found by mutableStateOf<List<Acc>>(emptyList())
     var scanning by mutableStateOf(false)
+    var cookieClient by mutableStateOf<Client?>(null)
+
+    fun cookieSignIn(client: Client, cookie: String) = run(client.pkg, "Cookie login", { Native.loginCookie(client.pkg, cookie) }) { error ->
+        if (error.isEmpty()) { cookieClient = null; toast("Session saved. Confirm sign-in in the client.") }
+        else toast(error, error = true)
+    }
 
     var stat by mutableStateOf(Stat())
     var accounts by mutableStateOf<List<Acc>>(emptyList())
@@ -450,7 +457,7 @@ private fun App() {
         withContext(Dispatchers.IO) {
             while (true) {
                 if (MainActivity.shown) {
-                    ClientResources.refresh(model)
+                    ClientResources.refresh(ctx, model)
                 }
                 delay(2_000)
             }
@@ -563,6 +570,7 @@ private fun App() {
                             ClientPreview(model, client, pageW, pageH, show = { opened = it }) { opened = null }
                         }
                         NoticeHost(model, Modifier.align(Alignment.BottomCenter).padding(bottom = 18.dp))
+                        cookieClientDialog(model)
                     }
                 }
                 if (compact) BottomNav(tab, show)

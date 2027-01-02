@@ -17,6 +17,23 @@ class CloneIntegrationTest {
         while (true) { val n = input.read(buffer); if (n < 0) break; md.update(buffer, 0, n) }
         md.digest().joinToString("") { "%02x".format(it) }
     }
+    @Test fun loginSupportUpgradePreservesExistingClonePayloads() {
+        val source = System.getenv("MONKE_TEST_CLONE_APK")?.let(::File)
+        assumeTrue("Needs a supplied compatible clone APK", source?.isFile == true)
+        val parts = loadCloneParts { File("src/main/assets/cloner", it).inputStream() }
+        val directory = Files.createTempDirectory("monke-login-support-test-").toFile()
+        try {
+            val output = File(directory, "upgraded.apk")
+            buildLoginSupport(source!!, output, parts)
+            ZipFile(source).use { before -> ZipFile(output).use { after ->
+                for (entry in before.entries()) if (entry.name != "AndroidManifest.xml" && !entry.name.startsWith("META-INF/"))
+                    assertEquals("Existing clone payload changed: ${entry.name}", digest(before, entry.name), digest(after, entry.name))
+                assertEquals(readApkInfo(before.getInputStream(before.getEntry("AndroidManifest.xml")).readBytes()).pkg,
+                    readApkInfo(after.getInputStream(after.getEntry("AndroidManifest.xml")).readBytes()).pkg)
+            } }
+            assertTrue(sourceHasTestKey(output))
+        } finally { directory.deleteRecursively() }
+    }
     @Test fun originalContentSurvivesHeadlessAndFloatingCloneWithNewIcon() {
         val src = System.getenv("MONKE_TEST_APK")?.let(::File)
         assumeTrue("Needs a supplied original APK", src?.isFile == true)
@@ -36,7 +53,7 @@ class CloneIntegrationTest {
                     assertEquals("Original content changed: ${entry.name}", digest(before, entry.name), digest(after, entry.name))
                 val added = after.entries().asSequence().filter { it.name.matches(Regex("classes[0-9]*\\.dex")) }.count() -
                     before.entries().asSequence().filter { it.name.matches(Regex("classes[0-9]*\\.dex")) }.count()
-                assertEquals(2, added)
+                assertEquals(3, added)
             } }
             val sdk = System.getenv("ANDROID_HOME") ?: "C:/Users/inCythe/Android/Sdk"
             val aapt = File(sdk, "build-tools/35.0.0/aapt2.exe")

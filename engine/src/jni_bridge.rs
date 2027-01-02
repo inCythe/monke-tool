@@ -15,6 +15,14 @@ use crate::engine::Engine;
 use crate::model::Config;
 use crate::state::{Shared, SharedRef};
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_startStatsBroker<'l>(mut env:JNIEnv<'l>,_:JClass<'l>,exe:jni::objects::JString<'l>,socket:jni::objects::JString<'l>,uid:jint,build:jint)->jstring {
+    let e:String=env.get_string(&exe).map(|s|s.into()).unwrap_or_default();
+    let s:String=env.get_string(&socket).map(|s|s.into()).unwrap_or_default();
+    let result=crate::proc_broker::start(&e,&s,uid.max(0) as u32,build.max(0) as u32).err().unwrap_or_default();
+    jstring_out(&mut env,&result)
+}
+
 struct Runtime {
     shared: SharedRef,
     engine: Option<Engine>,
@@ -1400,6 +1408,33 @@ fn pause_for_logout() -> crate::engine::LogoutPause {
     let pause = crate::engine::LogoutPause::begin();
     crate::engine::wait_launches_done(LAUNCH_WAIT_MAX);
     pause
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_monke_tool_Native_loginCookie<'l>(mut env:JNIEnv<'l>,_:JClass<'l>,pkg:jni::objects::JString<'l>,cookie:jni::objects::JString<'l>)->jstring {
+    let package=match package_arg(&mut env,&pkg) {Ok(p)=>p,Err(e)=>return jstring_out(&mut env,&e)};
+    let supplied:String=env.get_string(&cookie).map(|s|s.into()).unwrap_or_default();
+    let session=match crate::cookie_login::verify(&supplied) {Ok(v)=>v,Err(e)=>return jstring_out(&mut env,&e)};
+    let _pause=pause_for_logout();
+    let result=(||->Result<(),String> {
+        let p=env.new_string(&package).map_err(|_|"Login could not start")?;
+        let c=env.new_string(&session.cookie).map_err(|_|"Login could not start")?;
+        let i=env.new_string(session.identity.to_string()).map_err(|_|"Login could not start")?;
+        let value=env.call_static_method("com/monke/tool/CookieLogin","perform","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",&[
+            jni::objects::JValue::Object(p.as_ref()),jni::objects::JValue::Object(c.as_ref()),jni::objects::JValue::Object(i.as_ref())])
+            .map_err(|_|"Client login transaction failed")?.l().map_err(|_|"Client did not answer")?;
+        let error:String=env.get_string(&jni::objects::JString::from(value)).map_err(|_|"Client did not answer")?.into();
+        if !error.is_empty() {return Err(error)}
+        if let Some(name)=session.identity["name"].as_str() {crate::engine::replaced_login(name);}
+        let (cfg,_)=Config::update(|cfg|cfg.accounts.retain(|a|a.package_or_default()!=package)).map_err(|_|"Login saved, but Monke could not refresh account settings")?;
+        let shared=shared_ref();
+        {let mut s=crate::state::lock(&shared);crate::state::mirror_accounts(&mut s,&cfg.accounts);s.config=cfg;}
+        crate::device::run_client_action(&crate::device::login_launch_script(&package)).map_err(|_|"Login saved; open the client to finish signing in")?;
+        crate::state::log(&shared,crate::model::Level::Action,format!("session installed for {package}; client opened"));
+        Ok(())
+    })();
+    if env.exception_check().unwrap_or(false) {let _=env.exception_clear();}
+    jstring_out(&mut env,&result.err().unwrap_or_default())
 }
 
 /// After a log out that failed: the accounts are still signed in. "Offline"

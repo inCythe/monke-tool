@@ -351,6 +351,7 @@ internal fun SettingsPage(model: AppModel) {
             )
             Group.Performance -> {
                 Rows(
+                    { if (BuildConfig.RENDER_ADAPTER_PROTOTYPE) SwitchRow("Native headless", "For compatible adapted clients. Reduces visual work while hidden; opening the live preview requests normal drawing. Verify farming progress.", RenderAdapter.enabled) { RenderAdapter.enable(it) } },
                     { NumberRow("Client FPS cap", "For every client, at least 5. 0 is no cap of your own. Needs the executor. Used from the next start of monitoring.", f.fpsCap, "0", "FPS") { v -> edit { f.fpsCap = v } } },
                     {
                         ChoiceRow(

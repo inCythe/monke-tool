@@ -737,7 +737,24 @@ fn load_archive() -> AccountArchive {
 /// `None` when monitoring has not refreshed it in the last minutes.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn archived_cookie(user: &str) -> Option<String> {
-    recent_cookie(&load_archive(), user, now_epoch())
+    let archive = load_archive();
+    let invalid = LOGIN_REPLACED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(since) = invalid.get(&user.to_ascii_lowercase()) {
+        if archive.accounts.values().any(|e| e.username.eq_ignore_ascii_case(user) && e.last_seen <= *since) {
+            return None;
+        }
+    }
+    recent_cookie(&archive, user, now_epoch())
+}
+
+static LOGIN_REPLACED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> = std::sync::OnceLock::new();
+
+/// Do not reuse the monitor's previous session after an explicit login replacement.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn replaced_login(user: &str) {
+    LOGIN_REPLACED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+        .insert(user.to_ascii_lowercase(), now_epoch());
+    crate::locks::forget_login(user);
 }
 
 fn recent_cookie(archive: &AccountArchive, user: &str, now: i64) -> Option<String> {

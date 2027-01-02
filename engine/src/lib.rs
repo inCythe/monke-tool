@@ -12,6 +12,8 @@
 
 pub mod avatar;
 pub mod clients;
+pub mod proc_broker;
+pub mod cookie_login;
 pub mod cloner;
 pub mod dash;
 pub mod device;

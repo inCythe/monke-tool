@@ -342,13 +342,15 @@ private class ManifestXml(data: ByteArray) {
         chunks = out
     }
 
-    fun addHeadless(pkg: String) {
+    fun addHeadless(pkg: String) = addControl(pkg, "astral.render.RenderControl", "render")
+    fun addLogin(pkg: String) = addControl(pkg, "astral.login.CookieControl", "login")
+    private fun addControl(pkg: String, name: String, suffix: String) {
         if (!has(A_NAME) || !has(A_EXPORTED) || !has(A_AUTH)) throw CloneError("Manifest cannot host the headless provider")
-        if (pool.indexOf("$pkg.monke.render") >= 0) throw CloneError("Headless provider already exists")
+        if (pool.indexOf("$pkg.monke.$suffix") >= 0) throw CloneError("Client control provider already exists")
         val app = chunks.indexOfFirst { it.kind == XML_START && tag(it) == "application" }
         if (app < 0) throw CloneError("No application in manifest")
-        chunks.addAll(app + 1, element("provider", Triple(A_NAME, T_STRING, "astral.render.RenderControl"),
-            Triple(A_EXPORTED, T_BOOL, NONE), Triple(A_AUTH, T_STRING, "$pkg.monke.render")))
+        chunks.addAll(app + 1, element("provider", Triple(A_NAME, T_STRING, name),
+            Triple(A_EXPORTED, T_BOOL, NONE), Triple(A_AUTH, T_STRING, "$pkg.monke.$suffix")))
         val visible = element("package", Triple(A_NAME, T_STRING, "com.monke.tool"))
         val queries = chunks.indexOfFirst { it.kind == XML_START && tag(it) == "queries" }
         if (queries >= 0) chunks.addAll(queries + 1, visible)
@@ -453,8 +455,11 @@ internal fun patchManifest(
     xml.setAppFlag(MULTI_RESUME)
     if (floating) xml.makeFloating(old, new)
     if (headless) xml.addHeadless(new)
+    xml.addLogin(new)
     return xml.pack()
 }
+
+internal fun addCookieManifest(data: ByteArray, pkg: String): ByteArray = ManifestXml(data).also { it.addLogin(pkg) }.pack()
 
 /** Renames the package in resources.arsc, or getIdentifier() finds nothing. */
 internal fun patchResources(data: ByteArray, old: String, new: String): ByteArray {
