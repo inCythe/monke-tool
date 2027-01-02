@@ -248,8 +248,16 @@ internal fun buildLoginSupport(src: File, dst: File, parts: CloneParts) {
             val manifest = z.read("AndroidManifest.xml")
             pkg = readApkInfo(manifest).pkg
             replacement["AndroidManifest.xml"] = addCookieManifest(manifest, pkg)
-            var n = 2; while ("classes$n.dex" in z.names) n++
-            replacement["classes$n.dex"] = parts.loginDex
+            fun dexHash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            val known = setOf("331fc4c0e02415a7a5f4fce4a596b7931f10fa11c919b9e5b4183ec70d3858b8", dexHash(parts.loginDex))
+            if (hasCookieManifest(manifest, pkg)) {
+                val existing = z.names.filter { it.matches(Regex("classes[0-9]*\\.dex")) }.filter { dexHash(z.read(it)) in known }
+                if (existing.size != 1) throw CloneError("Unknown login provider version; rebuild this clone from the original APK")
+                replacement[existing.single()] = parts.loginDex
+            } else {
+                var n = 2; while ("classes$n.dex" in z.names) n++
+                replacement["classes$n.dex"] = parts.loginDex
+            }
         }
         writeApk(src, raw, replacement, emptySet(), emptySet(), null, {}, { false })
         sign(raw, dst, parts, {}, { false })

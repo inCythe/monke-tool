@@ -24,7 +24,18 @@ class CloneIntegrationTest {
         val directory = Files.createTempDirectory("monke-login-support-test-").toFile()
         try {
             val output = File(directory, "upgraded.apk")
-            buildLoginSupport(source!!, output, parts)
+            val previous = System.getenv("MONKE_TEST_PREVIOUS_MONKE_APK")?.let(::File)
+            if (previous?.isFile == true) {
+                val oldDex = ZipFile(previous).use { it.getInputStream(it.getEntry("assets/cloner/login.dex")).readBytes() }
+                val legacy = File(directory, "legacy.apk")
+                buildLoginSupport(source!!, legacy, parts.copy(loginDex = oldDex))
+                buildLoginSupport(legacy, output, parts)
+                ZipFile(output).use { after ->
+                    val dex = after.entries().asSequence().filter { it.name.matches(Regex("classes[0-9]*\\.dex")) }.map { after.getInputStream(it).readBytes() }.toList()
+                    assertEquals(1, dex.count { it.contentEquals(parts.loginDex) })
+                    assertEquals(0, dex.count { it.contentEquals(oldDex) })
+                }
+            } else buildLoginSupport(source!!, output, parts)
             ZipFile(source).use { before -> ZipFile(output).use { after ->
                 for (entry in before.entries()) if (entry.name != "AndroidManifest.xml" && !entry.name.startsWith("META-INF/"))
                     assertEquals("Existing clone payload changed: ${entry.name}", digest(before, entry.name), digest(after, entry.name))
@@ -32,6 +43,15 @@ class CloneIntegrationTest {
                     readApkInfo(after.getInputStream(after.getEntry("AndroidManifest.xml")).readBytes()).pkg)
             } }
             assertTrue(sourceHasTestKey(output))
+            // Reinstalling known login support replaces its DEX rather than adding
+            // a duplicate provider/class. This is the path used by 0.15.4 upgrades.
+            val again = File(directory, "upgraded-again.apk")
+            buildLoginSupport(output, again, parts)
+            ZipFile(output).use { before -> ZipFile(again).use { after ->
+                assertEquals(before.entries().asSequence().map { it.name }.toSet(), after.entries().asSequence().map { it.name }.toSet())
+                for (entry in before.entries()) if (!entry.name.startsWith("META-INF/"))
+                    assertEquals("Repeat login upgrade changed ${entry.name}", digest(before, entry.name), digest(after, entry.name))
+            } }
         } finally { directory.deleteRecursively() }
     }
     @Test fun originalContentSurvivesHeadlessAndFloatingCloneWithNewIcon() {

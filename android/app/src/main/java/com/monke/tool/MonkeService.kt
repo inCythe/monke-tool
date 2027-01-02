@@ -36,11 +36,13 @@ class MonkeService : Service() {
         super.onCreate()
         // A sticky/boot restart can monitor clients without opening the UI.
         RenderAdapter.start(applicationContext)
+        MemoryTrim.start(applicationContext)
     }
 
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         RenderAdapter.start(applicationContext)
+        MemoryTrim.start(applicationContext)
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         when (intent?.action) {
             ACTION_STOP -> {

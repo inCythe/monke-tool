@@ -31,7 +31,7 @@
   "exec_check": true,
   "exec_wait_s": 180,
   "low_mem_pct": 0,
-  "client_height": 720,
+  "client_height": 360,
   "card_refresh_ms": 1000,
   "card_live": false,
   "check_ban": false,

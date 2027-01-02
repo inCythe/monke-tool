@@ -160,6 +160,12 @@ internal fun Meters(model: AppModel, modifier: Modifier = Modifier) {
 
 @Composable
 private fun Meter(name: String, pct: Int) {
+    ResourceMeter(name, pct.takeIf { it >= 0 }?.toDouble())
+}
+
+@Composable
+internal fun ResourceMeter(name: String, percent: Double?, precise: Boolean = false) {
+    val pct = percent?.coerceIn(0.0, 100.0) ?: 0.0
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(name, color = Fg3, fontSize = MICRO, maxLines = 1)
         Spacer(Modifier.width(6.dp))
@@ -167,12 +173,13 @@ private fun Meter(name: String, pct: Int) {
             Modifier.width(26.dp).height(5.dp).drawBehind {
                 val r = CornerRadius(size.height / 2)
                 drawRoundRect(Track, cornerRadius = r)
-                drawRoundRect(loadColor(pct), size = size.copy(width = size.width * (pct / 100f).coerceIn(0f, 1f)), cornerRadius = r)
+                drawRoundRect(loadColor(pct.toInt()), size = size.copy(width = size.width * (pct / 100).toFloat()), cornerRadius = r)
             },
         )
         Spacer(Modifier.width(6.dp))
         // Room for three digits, so nothing beside it moves.
-        Text(if (pct < 0) "—" else "$pct%", Modifier.widthIn(min = 27.dp), color = Fg, fontSize = MICRO, fontWeight = FontWeight.Bold, maxLines = 1)
+        val label = if (percent == null) "—" else if (precise && pct < 10) String.format(java.util.Locale.ROOT, "%.1f%%", pct) else "${kotlin.math.round(pct).toInt()}%"
+        Text(label, Modifier.widthIn(min = 27.dp), color = Fg, fontSize = MICRO, fontWeight = FontWeight.Bold, maxLines = 1)
     }
 }
 

@@ -131,7 +131,7 @@ private class Action(
 /** Every action of a client, always in the same places. [all]: with Rejoin, which cards have no room for. */
 private fun actionsOf(model: AppModel, c: Client, all: Boolean): List<Action> {
     val user = c.user ?: return listOf(
-        Action("Cookie login", Ico.User, ui = { model.cookieClient = c }) { "" },
+        Action("Cookie login", Ico.User, ui = { model.cookieError = ""; model.cookieClient = c }) { "" },
         Action("Open", Ico.Play, enabled = !c.isOpen, main = true) { Native.openClient(c.pkg) },
         Action("Restart", Ico.Rotate, enabled = c.isOpen) { Native.openClient(c.pkg) },
         Action("Close", Ico.X, enabled = c.isOpen) { Native.closeClient(c.pkg) },
@@ -147,7 +147,7 @@ private fun actionsOf(model: AppModel, c: Client, all: Boolean): List<Action> {
         if (c.isOpen) Action("Close", Ico.X) { Native.stopAccount(user) } else Action("Open", Ico.Play) { Native.openAccount(user) },
         Action("Kill", Ico.Skull, ask = true, danger = true, enabled = c.isOpen) { Native.killAccount(user) },
         Action("Recheck", Ico.Check) { Native.checkAccount(user) },
-        Action("Cookie login", Ico.User, ui = { model.cookieClient = c }) { "" },
+        Action("Cookie login", Ico.User, ui = { model.cookieError = ""; model.cookieClient = c }) { "" },
         Action("Log out", Ico.LogOut, ask = true, danger = true) { Native.logoutAccount(user) },
         Action("Delete", Ico.Trash, ask = true, danger = true) { Native.deleteAccount(user) },
     )
@@ -563,11 +563,14 @@ internal fun State(model: AppModel, look: Look) = Timed(model, look.word, look.w
 internal fun ClientResourceInfo(pkg: String, shadow: Shadow? = null) {
     val usage = ClientResources.clients[pkg] ?: return
     if (usage.processes == 0 && usage.available) return
-    val text = if (!usage.available) "Stats: ${usage.reason.ifEmpty { "process access unavailable" }}" else {
-        val cpu = usage.cores?.let { String.format(java.util.Locale.ROOT, "%.2f cores", it) } ?: "measuring…"
-        "CPU $cpu · RAM ${usage.rssMiB} MiB RSS"
+    if (!usage.available) {
+        FitText("Stats: ${usage.reason.ifEmpty { "process access unavailable" }}", Fg2, MICRO, lineHeight = 14.sp, shadow = shadow)
+        return
     }
-    FitText(text, Fg2, MICRO, lineHeight = 14.sp, shadow = shadow)
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        ResourceMeter("RAM", usage.ramPct, precise = true)
+        ResourceMeter("CPU", usage.cpuPct, precise = true)
+    }
 }
 
 @Composable

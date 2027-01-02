@@ -190,7 +190,7 @@ internal data class Skin(
     val columns: Int = 0,
     /** Clients that need a look come first. */
     val troubleFirst: Boolean = false,
-    val buttons: CardButtons = CardButtons.Bottom,
+    val buttons: CardButtons = CardButtons.Right,
     val appNames: Boolean = true,
     /** "Account A" instead of the account's name, wherever Monke shows one. */
     val hideNames: Boolean = false,

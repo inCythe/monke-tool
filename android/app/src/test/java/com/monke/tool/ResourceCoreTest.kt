@@ -4,6 +4,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ResourceCoreTest {
+    @Test fun percentagesUseWholeDeviceCapacityAndHandleUnavailableDenominators() {
+        assertEquals(12.5, resourceShare(1.0, 8.0)!!, 0.0001)
+        assertEquals(6.25, resourceShare(512.0, 8192.0)!!, 0.0001)
+        assertNull(resourceShare(null, 8.0))
+        assertNull(resourceShare(1.0, 0.0))
+        assertNull(resourceShare(Double.NaN, 8.0))
+        assertEquals(100.0, resourceShare(9.0, 8.0)!!, 0.0001)
+    }
     private fun stat(name: String = "worker ) name", start: Long = 42, user: Long = 100, system: Long = 50): String {
         val fields = MutableList(22) { "0" }
         fields[0] = "R"; fields[11] = "$user"; fields[12] = "$system"; fields[19] = "$start"; fields[21] = "123"

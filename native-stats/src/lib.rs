@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use serde_json::Value;
+pub mod trim_policy;
 
 pub fn requested_uids(request:&Value)->HashSet<u32> {
     request["uids"].as_array().into_iter().flatten().take(128)

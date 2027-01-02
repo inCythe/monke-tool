@@ -18,7 +18,8 @@ install them. Existing saved clone settings remain available. Remove All clears
 the clone definitions; it does not uninstall clients or erase their data.
 
 - **Per-client CPU/RAM** — batched process CPU time and RSS every two seconds
-  while Monke is visible. CPU is occupied logical cores (1.00 = one full core);
+  while Monke is visible. Percentage bars match the header: CPU is the client's
+  share of total logical CPU capacity; RAM is its RSS share of device memory.
   RSS includes shared pages and is not unique memory/PSS. A small authenticated
   native root broker handles phones that deny the display helper access to client
   processes, without starting a shell for every sample. Unavailable metrics include
@@ -36,11 +37,21 @@ the clone definitions; it does not uninstall clients or erase their data.
   This preserves original packaged engine/DEX/assets and still requires phone
   checks for farming progress, rendering restoration and resource savings.
 - **Per-client cookie login** — choose Cookie login on a client and enter your
-  session in the masked dialog. Monke validates it with Roblox before changing
-  the selected client, then writes its session through Android CookieManager and
-  updates its account identity. Compatible test-signed clones can receive the
+  session in the themed, masked dialog. Monke saves it through the selected
+  client's Android CookieManager and lets Roblox authenticate after opening.
+  The previous account identity is cleared; Roblox supplies the real identity.
+  Compatible test-signed clones can receive or upgrade the
   login provider automatically while retaining app data; differently signed
   originals must be cloned first. See [provider details](client-login/README.md).
+- **Optional RAM trimming** — Settings → Performance offers Gentle, Balanced,
+  Strong and a custom MB target per client. Kernel reclaim is bounded and the
+  target is best effort. Smart pause stops work for low/unknown FPS, busy storage,
+  or low available memory and can be disabled. Kernel support varies; status shows
+  submitted requests and observed RSS changes. ZRAM/KSM controls are not included.
+  See [reclaim implementation and limits](native-stats/README.md).
+- **Lighter defaults** — 640 × 360 client displays, 240-pixel card pictures,
+  and card buttons on the right. Old standard display/picture defaults migrate
+  once; other selected sizes remain. Settings remembers its last section.
 
 - **Auto-rejoin** — per-client state from the Roblox client's own logcat
   output (in game / teleporting / disconnected / banned / dead), close →

@@ -19,8 +19,10 @@ internal object ProcBroker {
     var needed = false
     var problem = ""
         private set
+    var trimStatus = ""
+        private set
 
-    @Synchronized fun sample(ctx: Context, packages: List<String>): JSONArray? = runCatching {
+    @Synchronized fun sample(ctx: Context, packages: List<String>, trim: JSONObject? = null, memoryObserve: Boolean = false, updateBaseline: Boolean = true): JSONArray? = runCatching {
         val uids = packages.take(128).mapNotNull { pkg ->
             runCatching { pkg to ctx.packageManager.getApplicationInfo(pkg, 0).uid }.getOrNull()
         }.toMap()
@@ -47,10 +49,14 @@ internal object ProcBroker {
             }
         }
         val request = JSONObject().put("uids", JSONArray(uids.values.distinct()))
+        if (trim != null) request.put("trim", trim)
+        if (memoryObserve) request.put("memoryObserve", true)
+        socket!!.soTimeout = if (trim != null) 8_000 else 3_000
         socket!!.outputStream.write((request.toString() + "\n").toByteArray(Charsets.UTF_8))
         val raw = reader!!.readLine() ?: error("Root stats helper disconnected")
         check(raw.length < 2_000_000) { "Stats response too large" }
         val answer = JSONObject(raw); val hz = answer.getLong("hz"); val page = answer.getLong("page")
+        if (trim != null) trimStatus = answer.optJSONObject("trim")?.optString("status").orEmpty()
         check(hz > 0 && page > 0)
         val readings = HashMap<Int, ProcReading>()
         val members = HashMap<Int, MutableList<ProcReading>>()
@@ -75,11 +81,12 @@ internal object ProcBroker {
                 .put("processes", values.size).put("sampled", values.isNotEmpty() && cpu.all { it != null })
                 .put("cores", cpu.filterNotNull().sum()).put("rssBytes", values.sumOf { it.rssPages } * page))
         }
-        previous = readings; at = now; problem = ""
+        if (updateBaseline) { previous = readings; at = now }
+        problem = ""
         result
     }.getOrElse {
         runCatching { socket?.close() }; socket = null; reader = null
-        previous = emptyMap(); at = 0
+        if (updateBaseline) { previous = emptyMap(); at = 0 }
         problem = it.message?.take(80) ?: "Root stats unavailable"
         null
     }

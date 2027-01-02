@@ -1414,23 +1414,26 @@ fn pause_for_logout() -> crate::engine::LogoutPause {
 pub extern "system" fn Java_com_monke_tool_Native_loginCookie<'l>(mut env:JNIEnv<'l>,_:JClass<'l>,pkg:jni::objects::JString<'l>,cookie:jni::objects::JString<'l>)->jstring {
     let package=match package_arg(&mut env,&pkg) {Ok(p)=>p,Err(e)=>return jstring_out(&mut env,&e)};
     let supplied:String=env.get_string(&cookie).map(|s|s.into()).unwrap_or_default();
-    let session=match crate::cookie_login::verify(&supplied) {Ok(v)=>v,Err(e)=>return jstring_out(&mut env,&e)};
+    let session=match crate::cookie_login::prepare(&supplied) {Ok(v)=>v,Err(e)=>return jstring_out(&mut env,&e)};
     let _pause=pause_for_logout();
     let result=(||->Result<(),String> {
         let p=env.new_string(&package).map_err(|_|"Login could not start")?;
         let c=env.new_string(&session.cookie).map_err(|_|"Login could not start")?;
-        let i=env.new_string(session.identity.to_string()).map_err(|_|"Login could not start")?;
-        let value=env.call_static_method("com/monke/tool/CookieLogin","perform","(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",&[
-            jni::objects::JValue::Object(p.as_ref()),jni::objects::JValue::Object(c.as_ref()),jni::objects::JValue::Object(i.as_ref())])
+        let value=env.call_static_method("com/monke/tool/CookieLogin","perform","(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",&[
+            jni::objects::JValue::Object(p.as_ref()),jni::objects::JValue::Object(c.as_ref())])
             .map_err(|_|"Client login transaction failed")?.l().map_err(|_|"Client did not answer")?;
         let error:String=env.get_string(&jni::objects::JString::from(value)).map_err(|_|"Client did not answer")?.into();
         if !error.is_empty() {return Err(error)}
-        if let Some(name)=session.identity["name"].as_str() {crate::engine::replaced_login(name);}
-        let (cfg,_)=Config::update(|cfg|cfg.accounts.retain(|a|a.package_or_default()!=package)).map_err(|_|"Login saved, but Monke could not refresh account settings")?;
+        let (cfg,removed)=Config::update(|cfg| {
+            let removed:Vec<_>=cfg.accounts.iter().filter(|a|a.package_or_default()==package).map(|a|a.username.clone()).collect();
+            cfg.accounts.retain(|a|a.package_or_default()!=package);
+            removed
+        }).map_err(|_|"Cookie saved, but Monke could not refresh account settings")?;
+        for name in removed {crate::engine::replaced_login(&name);}
         let shared=shared_ref();
         {let mut s=crate::state::lock(&shared);crate::state::mirror_accounts(&mut s,&cfg.accounts);s.config=cfg;}
         crate::device::run_client_action(&crate::device::login_launch_script(&package)).map_err(|_|"Login saved; open the client to finish signing in")?;
-        crate::state::log(&shared,crate::model::Level::Action,format!("session installed for {package}; client opened"));
+        crate::state::log(&shared,crate::model::Level::Action,format!("cookie saved for {package}; client opened to authenticate"));
         Ok(())
     })();
     if env.exception_check().unwrap_or(false) {let _=env.exception_clear();}

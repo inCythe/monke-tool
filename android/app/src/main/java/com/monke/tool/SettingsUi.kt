@@ -63,14 +63,17 @@ private class SettingsForm {
     var execCheck by mutableStateOf(true)
     /** Saved but not shown: the engine does not use `max_failures` today. */
     var failures by mutableStateOf("5")
-    var lowMem by mutableStateOf("0")
+    var ramTrim by mutableStateOf(false)
+    var ramTrimLevel by mutableStateOf("gentle")
+    var ramTrimMb by mutableStateOf("512")
+    var smartPause by mutableStateOf(true)
     var checkBan by mutableStateOf(false)
     var checkLocked by mutableStateOf(true)
-    var clientHeight by mutableStateOf(720)
+    var clientHeight by mutableStateOf(360)
     var fpsCap by mutableStateOf("0")
     var cardRefresh by mutableStateOf("1000")
     var cardLive by mutableStateOf(false)
-    var cardPx by mutableStateOf("360")
+    var cardPx by mutableStateOf("240")
     var showPics by mutableStateOf(true)
     var showBar by mutableStateOf(true)
     var dimClosed by mutableStateOf(true)
@@ -112,14 +115,17 @@ private class SettingsForm {
         execWait = o.optLong("exec_wait_s", 180).toString()
         execCheck = o.optBoolean("exec_check", true)
         failures = o.optInt("max_failures", 5).toString()
-        lowMem = o.optInt("low_mem_pct", 0).toString()
+        ramTrim = o.optBoolean("ram_trim", false)
+        ramTrimLevel = o.optString("ram_trim_level", "gentle")
+        ramTrimMb = o.optInt("ram_trim_mb", 512).toString()
+        smartPause = o.optBoolean("ram_trim_smart_pause", true)
         checkBan = o.optBoolean("check_ban", false)
         checkLocked = o.optBoolean("check_locked", true)
-        clientHeight = o.optInt("client_height", 720)
+        clientHeight = o.optInt("client_height", 360)
         fpsCap = o.optInt("client_fps_cap", 0).toString()
         cardRefresh = (o.optLong("card_refresh_ms", 1000) / 1000).toString()
         cardLive = o.optBoolean("card_live", false)
-        cardPx = o.optInt("card_picture_px", 360).toString()
+        cardPx = o.optInt("card_picture_px", 240).toString()
         showPics = o.optBoolean("show_card_pictures", true)
         showBar = o.optBoolean("show_countdown_bar", true)
         dimClosed = o.optBoolean("dim_closed_cards", true)
@@ -166,14 +172,17 @@ private class SettingsForm {
             .put("exec_wait_s", l(execWait, 180))
             .put("exec_check", execCheck)
             .put("max_failures", i(failures, 5))
-            .put("low_mem_pct", i(lowMem, 0))
+            .put("ram_trim", ramTrim)
+            .put("ram_trim_level", ramTrimLevel)
+            .put("ram_trim_mb", i(ramTrimMb, 512).coerceIn(128, 16384))
+            .put("ram_trim_smart_pause", smartPause)
             .put("check_ban", checkBan)
             .put("check_locked", checkLocked)
             .put("client_height", clientHeight)
             .put("client_fps_cap", i(fpsCap, 0).let { if (it <= 0) 0 else it.coerceIn(5, 240) })
             .put("card_refresh_ms", l(cardRefresh, 1).coerceIn(0, 60) * 1000)
             .put("card_live", cardLive)
-            .put("card_picture_px", i(cardPx, 360).coerceIn(160, 640))
+            .put("card_picture_px", i(cardPx, 240).coerceIn(160, 640))
             .put("show_card_pictures", showPics)
             .put("show_countdown_bar", showBar)
             .put("dim_closed_cards", dimClosed)
@@ -290,7 +299,11 @@ internal fun SettingsPage(model: AppModel) {
     var displayBusy by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
     var sendingFile by remember { mutableStateOf(false) }
-    var group by rememberSaveable { mutableStateOf(Group.Game) }
+    val navigation = remember(ctx) { ctx.getSharedPreferences("settings-navigation", 0) }
+    var group by rememberSaveable {
+        mutableStateOf(Group.entries.find { it.name == navigation.getString("section", null) } ?: Group.Game)
+    }
+    LaunchedEffect(group) { navigation.edit().putString("section", group.name).apply() }
     val (armed, confirm) = rememberConfirm()
 
     /** [first]: the page already shows what was read a moment ago, and an edit since then stays. */
@@ -352,6 +365,10 @@ internal fun SettingsPage(model: AppModel) {
             Group.Performance -> {
                 Rows(
                     { if (BuildConfig.RENDER_ADAPTER_PROTOTYPE) SwitchRow("Native headless", "For compatible adapted clients. Reduces visual work while hidden; opening the live preview requests normal drawing. Verify farming progress.", RenderAdapter.enabled) { RenderAdapter.enable(it) } },
+                    { SwitchRow("RAM trimming", "Ask the kernel to reclaim eligible pages from open Roblox clients. Off by default. ${MemoryTrim.status}", f.ramTrim) { v -> edit { f.ramTrim = v } } },
+                    { if (f.ramTrim) ChoiceRow("Trimming level", "Soft targets per client: Gentle 1024 MB, Balanced 768 MB, Strong 512 MB.", listOf("gentle" to "Gentle", "balanced" to "Balanced", "strong" to "Strong", "custom" to "Custom"), f.ramTrimLevel) { v -> edit { f.ramTrimLevel = v } } },
+                    { if (f.ramTrim && f.ramTrimLevel == "custom") NumberRow("RAM target per client", "Best effort, not a hard cap. The game may need more memory.", f.ramTrimMb, "512", "MB") { v -> edit { f.ramTrimMb = v } } },
+                    { if (f.ramTrim) SwitchRow("Smart pause", "Pause RAM trimming when the game slows down, storage is busy, or available memory is low. Game checks need fresh FPS data.", f.smartPause) { v -> edit { f.smartPause = v } } },
                     { NumberRow("Client FPS cap", "For every client, at least 5. 0 is no cap of your own. Needs the executor. Used from the next start of monitoring.", f.fpsCap, "0", "FPS") { v -> edit { f.fpsCap = v } } },
                     {
                         ChoiceRow(
@@ -397,7 +414,6 @@ internal fun SettingsPage(model: AppModel) {
                 { SwitchRow("Check for locked accounts", "Ask Roblox now and then, and stop restarting an account it locked or signed out", f.checkLocked) { v -> edit { f.checkLocked = v } } },
                 { NumberRow("Teleport timeout", "Time a teleport may take", f.grace, "180", "s") { v -> edit { f.grace = v } } },
                 { NumberRow("Check clients every", "", f.poll, "3", "s") { v -> edit { f.poll = v } } },
-                { NumberRow("Low memory limit", "Restart a client when free RAM drops below this. 0 turns it off.", f.lowMem, "0", "%") { v -> edit { f.lowMem = v } } },
             )
             Group.Discord -> Rows(
                 { TextRow("Webhook URL", "Status messages and alerts go to this channel", f.webhook, "https://discord.com/api/webhooks/…") { v -> edit { f.webhook = v } } },

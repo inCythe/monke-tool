@@ -46,14 +46,16 @@ internal class RootStats {
                 .put("available", pkg !in failures).put("sampled", values.isNotEmpty() && cpu.all { it != null })
                 .put("cores", cpu.filterNotNull().sum()).put("rssBytes", values.sumOf { it.rssPages } * page))
         }
-        val globalCpu = runCatching { parseCpuStat(File("/proc/stat").readText()) }.getOrNull()
+        val cpuText = runCatching { File("/proc/stat").readText() }.getOrDefault("")
+        val globalCpu = parseCpuStat(cpuText)
+        val cpuCount = cpuText.lineSequence().count { it.startsWith("cpu") && it.getOrNull(3)?.isDigit() == true }
         val memory = runCatching { File("/proc/meminfo").useLines { lines -> lines.mapNotNull {
             val f = it.split(spaces); f.getOrNull(1)?.toLongOrNull()?.let { n -> f[0].removeSuffix(":") to n }
         }.toMap() } }.getOrDefault(emptyMap())
         val total = memory["MemTotal"] ?: 0
         val available = memory["MemAvailable"] ?: ((memory["MemFree"] ?: 0) + (memory["Buffers"] ?: 0) + (memory["Cached"] ?: 0))
         val answer = JSONObject().put("clients", clients).put("at", now).put("cpuPct", globalCpu?.let { cpuPercent(previousCpu, it) } ?: -1)
-            .put("memTotalKb", total).put("memUsedKb", (total - available).coerceAtLeast(0))
+            .put("memTotalKb", total).put("memUsedKb", (total - available).coerceAtLeast(0)).put("cpuCount", cpuCount)
         previous = readings; previousCpu = globalCpu; lastAt = now
         return answer.toString()
     }

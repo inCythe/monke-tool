@@ -344,6 +344,7 @@ private class ManifestXml(data: ByteArray) {
 
     fun addHeadless(pkg: String) = addControl(pkg, "astral.render.RenderControl", "render")
     fun addLogin(pkg: String) = addControl(pkg, "astral.login.CookieControl", "login")
+    fun hasLogin(pkg: String): Boolean = pool.indexOf("$pkg.monke.login") >= 0
     private fun addControl(pkg: String, name: String, suffix: String) {
         if (!has(A_NAME) || !has(A_EXPORTED) || !has(A_AUTH)) throw CloneError("Manifest cannot host the headless provider")
         if (pool.indexOf("$pkg.monke.$suffix") >= 0) throw CloneError("Client control provider already exists")
@@ -459,7 +460,14 @@ internal fun patchManifest(
     return xml.pack()
 }
 
-internal fun addCookieManifest(data: ByteArray, pkg: String): ByteArray = ManifestXml(data).also { it.addLogin(pkg) }.pack()
+internal fun addCookieManifest(data: ByteArray, pkg: String): ByteArray {
+    val xml = ManifestXml(data)
+    if (xml.hasLogin(pkg)) return data
+    xml.addLogin(pkg)
+    return xml.pack()
+}
+
+internal fun hasCookieManifest(data: ByteArray, pkg: String): Boolean = ManifestXml(data).hasLogin(pkg)
 
 /** Renames the package in resources.arsc, or getIdentifier() finds nothing. */
 internal fun patchResources(data: ByteArray, old: String, new: String): ByteArray {

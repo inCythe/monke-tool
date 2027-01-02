@@ -327,13 +327,6 @@ pub fn settings_page(ui: &mut egui::Ui, cfg: &mut Config) -> bool {
         tile(&mut c[1], "Launch timeout", "How long a client may take to join", |ui| {
             dirty |= stepper(ui, &mut cfg.launch_timeout, 30, 600, 10, " s");
         });
-        tile(&mut c[2], "Low memory limit", "Restart under this free-memory percent (0 = off)", |ui| {
-            let mut low = cfg.low_mem_pct as u64;
-            if stepper(ui, &mut low, 0, 50, 1, " %") {
-                cfg.low_mem_pct = low as u32;
-                dirty = true;
-            }
-        });
     });
     ui.add_space(GAP);
     ui.columns(3, |c| {

@@ -644,6 +644,7 @@ internal fun InlineField(
     suffix: String = "",
     modifier: Modifier = Modifier.width(110.dp),
     secret: Boolean = false,
+    enabled: Boolean = true,
     onDone: (() -> Unit)? = null,
     onChange: (String) -> Unit,
 ) {
@@ -656,6 +657,7 @@ internal fun InlineField(
     ) {
         BasicTextField(
             value = value,
+            enabled = enabled,
             onValueChange = { v -> onChange(if (number) v.filter { it.isDigit() } else v) },
             singleLine = true,
             textStyle = LocalTextStyle.current.merge(TextStyle(color = Fg, fontSize = BODY)),

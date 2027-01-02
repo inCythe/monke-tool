@@ -47,13 +47,10 @@ public final class CookieControl extends ContentProvider {
     @Override public synchronized Bundle call(String method, String arg, Bundle extras) {
         if (!authorized()) throw new SecurityException("Untrusted login caller");
         Bundle result = new Bundle();
-        if ("support".equals(method)) { result.putBoolean("supported", true); return result; }
+        if ("support".equals(method)) { result.putBoolean("supported", true); result.putInt("protocol", 2); return result; }
         if (!"login".equals(method) || extras == null) throw new IllegalArgumentException("Unsupported login request");
         String cookie = extras.getString("cookie", "");
-        long id = extras.getLong("id", 0);
-        String name = extras.getString("name", "");
-        String display = extras.getString("displayName", name);
-        if (id <= 0 || name.isEmpty() || name.length() > 100 || cookie.length() < 32 || cookie.length() > 16384 ||
+        if (cookie.length() < 32 || cookie.length() > 16384 ||
             !cookie.chars().allMatch(c -> c >= 33 && c <= 126 && c != ';' && c != ',' && c != '"' && c != '\\')) {
             result.putString("error", "Invalid session input"); return result;
         }
@@ -72,7 +69,7 @@ public final class CookieControl extends ContentProvider {
                         if (!active.get()) return;
                         if (!Boolean.TRUE.equals(accepted)) throw new IllegalStateException();
                         manager.flush();
-                        writeIdentity(id, name, display);
+                        clearIdentity();
                         result.putBoolean("saved", true);
                     } catch (Exception ignored) { result.putString("error", "Client could not save its login storage"); }
                     finally { done.countDown(); }
@@ -91,19 +88,18 @@ public final class CookieControl extends ContentProvider {
         }
         return result;
     }
-    private void writeIdentity(long id, String name, String display) throws Exception {
+    private void clearIdentity() throws Exception {
         File directory = new File(getContext().getFilesDir(), "appData/LocalStorage");
         if (!directory.isDirectory() && !directory.mkdirs()) throw new IllegalStateException();
         File file = new File(directory, "appStorage.json");
         JSONObject storage = file.isFile() ? new JSONObject(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8)) : new JSONObject();
-        // Preserve unrelated settings. The cookie itself belongs in CookieManager.
-        storage.put("UserId", storage.opt("UserId") instanceof Number ? id : Long.toString(id));
-        storage.put("Username", name); storage.put("DisplayName", display);
+        // Roblox fills its identity after authenticating the imported session.
+        storage.remove("UserId"); storage.remove("Username"); storage.remove("DisplayName");
         AtomicFile atomic = new AtomicFile(file);
         FileOutputStream output = null;
         try { output = atomic.startWrite(); output.write(storage.toString().getBytes(StandardCharsets.UTF_8)); atomic.finishWrite(output); }
         catch (Exception e) { if (output != null) atomic.failWrite(output); throw e; }
-        if (!getContext().getSharedPreferences("prefs", 0).edit().putLong("userid_long", id).putString("username", name).putString("displayName", display).commit()) throw new IllegalStateException();
+        if (!getContext().getSharedPreferences("prefs", 0).edit().remove("userid_long").remove("username").remove("displayName").commit()) throw new IllegalStateException();
     }
     @Override public Cursor query(Uri u,String[] p,String s,String[] a,String o) { throw new UnsupportedOperationException(); }
     @Override public String getType(Uri u) { return null; }

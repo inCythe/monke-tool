@@ -3,6 +3,9 @@ package com.monke.tool
 /** Kernel process identity prevents PID reuse/restarts from producing CPU spikes. */
 internal data class ProcReading(val pid: Int, val start: Long, val ticks: Long, val rssPages: Long)
 internal data class CpuReading(val total: Long, val idle: Long)
+/** Device-wide shares, matching the denominator of the header meters. */
+internal fun resourceShare(used: Double?, total: Double): Double? =
+    used?.takeIf { it.isFinite() && it >= 0 && total.isFinite() && total > 0 }?.let { (it * 100 / total).coerceIn(0.0, 100.0) }
 private val STAT_SPACES = Regex("\\s+")
 
 internal fun parseProcStat(pid: Int, text: String): ProcReading? = runCatching {

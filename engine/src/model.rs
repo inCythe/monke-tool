@@ -195,7 +195,7 @@ fn d_max_failures() -> u32 {
 }
 
 /// 1: ban check and memory limit off (2026-12-27).
-const DEFAULTS_REV: u32 = 2;
+const DEFAULTS_REV: u32 = 3;
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
@@ -257,7 +257,7 @@ pub struct Config {
     pub webhook_device: bool,
     /// Send a full status webhook when an account drops / rejoins / is banned.
     pub webhook_events: bool,
-    /// Restart a client when free memory stays under this percent; 0 = off.
+    /// Legacy config compatibility only; memory-pressure restarts were removed.
     pub low_mem_pct: u32,
     /// Stop restarting an account that logs an experience ban.
     pub check_ban: bool,
@@ -267,6 +267,11 @@ pub struct Config {
     /// Height in pixels of each client's screen inside Monke (always 16:9).
     /// Smaller is lighter for the phone.
     pub client_height: u32,
+    /// Optional, bounded per-client reclaim; these are soft RSS targets, never kills.
+    pub ram_trim: bool,
+    pub ram_trim_level: String,
+    pub ram_trim_mb: u32,
+    pub ram_trim_smart_pause: bool,
     /// Which changed defaults this file already has, see [`Config::parse`].
     /// Missing means none.
     #[serde(default)]
@@ -353,14 +358,18 @@ impl Default for Config {
             low_mem_pct: 0,
             check_ban: false,
             check_locked: true,
-            client_height: 720,
+            client_height: 360,
+            ram_trim: false,
+            ram_trim_level: "gentle".into(),
+            ram_trim_mb: 512,
+            ram_trim_smart_pause: true,
             defaults_rev: DEFAULTS_REV,
             launch_in_game_delay_s: 10,
             card_refresh_ms: 1000,
             card_live: false,
             client_fps_cap: 0,
             start_on_open: false,
-            card_picture_px: 360,
+            card_picture_px: 240,
             show_card_pictures: true,
             show_countdown_bar: true,
             dim_closed_cards: true,
@@ -450,6 +459,10 @@ impl Config {
             for key in ["ground", "round", "panel"] {
                 cfg.look.remove(key);
             }
+        }
+        if cfg.defaults_rev < 3 {
+            if cfg.client_height == 720 { cfg.client_height = 360; }
+            if cfg.card_picture_px == 360 { cfg.card_picture_px = 240; }
         }
         cfg.defaults_rev = DEFAULTS_REV;
         if crate::vault::is_sealed(&cfg.webhook_url) {
@@ -750,6 +763,17 @@ pub fn without_webhook(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lighter_defaults_migrate_once_and_keep_other_sizes() {
+        let old = Config::parse(r#"{"client_height":720,"card_picture_px":360,"defaults_rev":2}"#).unwrap();
+        assert_eq!((old.client_height, old.card_picture_px), (360, 240));
+        let chosen = Config::parse(r#"{"client_height":540,"card_picture_px":480,"defaults_rev":2}"#).unwrap();
+        assert_eq!((chosen.client_height, chosen.card_picture_px), (540, 480));
+        let again = Config::parse(r#"{"client_height":720,"card_picture_px":360,"defaults_rev":3}"#).unwrap();
+        assert_eq!((again.client_height, again.card_picture_px), (720, 360));
+        assert!(!old.ram_trim);
+        assert!(old.ram_trim_smart_pause);
+    }
     use super::*;
 
     /// The only test that sets the process's key; others must not depend on it.

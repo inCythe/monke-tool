@@ -1,4 +1,4 @@
-//! Starts the optional read-only broker. Command text never contains credentials.
+//! Starts the stats/optional bounded-reclaim broker. Commands contain no credentials.
 pub fn start(exe:&str,socket:&str,uid:u32,build:u32)->Result<(),String> {
     let safe=|s:&str| s.starts_with("/data/user/0/com.monke.tool/files/") || s.starts_with("/data/data/com.monke.tool/files/");
     if uid<10000 || !safe(exe) || !safe(socket) || !exe.ends_with("/monke-proc") || !socket.ends_with("/monke-proc.sock") || [exe,socket].iter().any(|s|s.contains(['\'', '\n', '\r'])) {

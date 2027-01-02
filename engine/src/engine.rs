@@ -894,8 +894,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
     let health_map: Arc<
         std::sync::Mutex<std::collections::HashMap<String, crate::device::Health>>,
     > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut low_mem: std::collections::HashMap<String, LowMemory> =
-        std::collections::HashMap::new();
     let mut last_health = Instant::now() - Duration::from_secs(60);
     let mut overruled_told: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let mut window_told: std::collections::HashSet<i64> = std::collections::HashSet::new();
@@ -1223,22 +1221,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
 
             for (pad, items) in by_pad {
                 let visible_clients = fg_by_pad.get(&pad).cloned().unwrap_or_default();
-                // Too little memory: one client starts anew, the one that has played longest.
-                let hungry = health_now.get(&pad).is_some_and(|h| {
-                    cfg.low_mem_pct > 0 && low_mem.entry(pad.clone()).or_default().take(h, cfg.low_mem_pct)
-                });
-                let make_room = hungry.then(|| {
-                    let g = lock(&shared);
-                    items
-                        .iter()
-                        .filter(|(id, _)| matches!(probes.get(id), Some(Ok(p)) if p.state == crate::device::ClientState::InGame))
-                        .filter_map(|(id, _)| {
-                            let rt = g.accounts.iter().find(|rt| rt.account.user_id.trim().parse() == Ok(*id))?;
-                            (rt.status == Status::Online).then_some((rt.online_since?, *id))
-                        })
-                        .min()
-                        .map(|(_, id)| id)
-                }).flatten();
                 for (id, pkg) in items {
                     let visible = visible_clients.iter().any(|v| v == &pkg);
                     let probe = match probes.get(&id) {
@@ -1499,9 +1481,6 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                     }
                     if h.is_stuck(&pkg) {
                         force_reason = Some("not responding".into());
-                    }
-                    if make_room == Some(id) {
-                        force_reason = Some("low memory".into());
                     }
                     let launch_limit = cfg.launch_timeout + launch_extra;
                     let launch_timer = launch_since
@@ -2973,30 +2952,6 @@ fn launch_worker(cfg: Config, shared: SharedRef, stop: Arc<AtomicBool>, resume: 
     }
 }
 
-/// Free memory under the limit, counted per reading (one every 30 s).
-#[derive(Default)]
-struct LowMemory {
-    last_kb: u64,
-    low: u32,
-}
-
-impl LowMemory {
-    /// True when three readings in a row were too low; then it counts anew, so
-    /// a restarted client has time to free something.
-    fn take(&mut self, h: &crate::device::Health, limit_pct: u32) -> bool {
-        if h.mem_total_kb == 0 || h.mem_available_kb == self.last_kb {
-            return false;
-        }
-        self.last_kb = h.mem_available_kb;
-        self.low = if 100.0 - h.mem_used_pct() < limit_pct as f32 { self.low + 1 } else { 0 };
-        if self.low < 3 {
-            return false;
-        }
-        self.low = 0;
-        true
-    }
-}
-
 fn warn_not_placed(shared: &SharedRef, launched: &Result<String, String>) {
     if let Some(pkg) = launched.as_ref().ok().and_then(|out| crate::device::not_placed(out)) {
         log(shared, Level::Warn, format!("{pkg} may not fill its screen: it did not close in time"));
@@ -3342,21 +3297,6 @@ mod tests {
         // A fresh start takes them all.
         super::launch_all(&cfg, &shared, &stop, false, true);
         assert_eq!(now(0), super::Status::Launching);
-    }
-
-    #[test]
-    fn low_memory_counts_readings_and_starts_over() {
-        let h = |free: u64| crate::device::Health { mem_total_kb: 1000, mem_available_kb: free, ..Default::default() };
-        let mut m = super::LowMemory::default();
-        assert!(!m.take(&h(50), 10));
-        for _ in 0..5 {
-            assert!(!m.take(&h(50), 10), "the same reading again");
-        }
-        assert!(!m.take(&h(51), 10));
-        assert!(m.take(&h(52), 10));
-        assert!(!m.take(&h(53), 10), "one client at a time");
-        assert!(!m.take(&h(500), 10));
-        assert_eq!(m.low, 0);
     }
 
     #[test]

@@ -6,9 +6,8 @@ import androidx.compose.runtime.mutableStateMapOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import kotlin.math.round
 
-internal data class ClientUsage(val processes: Int, val available: Boolean, val cores: Double?, val rssMiB: Long, val reason: String = "")
+internal data class ClientUsage(val processes: Int, val available: Boolean, val cores: Double?, val rssMiB: Long, val reason: String = "", val cpuPct: Double? = null, val ramPct: Double? = null)
 
 /** One caller while UI is visible. Root helper batches every client's proc reads. */
 internal object ClientResources {
@@ -44,8 +43,10 @@ internal object ClientResources {
                 row.put("available", false).put("reason", "Client process not visible to stats helper")
             }
             values[pkg] = ClientUsage(row.optInt("processes"), row.optBoolean("available"),
-                if (row.optBoolean("sampled")) round(row.optDouble("cores") * 100) / 100 else null,
-                row.optLong("rssBytes") / (1024 * 1024), row.optString("reason"))
+                if (row.optBoolean("sampled")) row.optDouble("cores") else null,
+                row.optLong("rssBytes") / (1024 * 1024), row.optString("reason"),
+                resourceShare(if (row.optBoolean("sampled")) row.optDouble("cores") else null, json.optInt("cpuCount").toDouble()),
+                resourceShare(row.optLong("rssBytes").toDouble(), json.optLong("memTotalKb") * 1024.0))
         }
         val at = json.optLong("at")
         if (at - lastDisk >= 10_000 || lastDisk == 0L) {

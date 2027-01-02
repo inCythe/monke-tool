@@ -371,7 +371,7 @@ internal object Screens {
     /** New pictures of these clients, off the main thread; the others' are dropped. */
     /** Width the card pictures are scaled to, set from the settings. */
     @Volatile
-    var pictureWidth = 360
+    var pictureWidth = 240
 
     fun refresh(pkgs: Set<String>) = synchronized(pairs) {
         val to = helper

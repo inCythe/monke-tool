@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.Uri
 import android.os.Bundle
 import java.io.File
-import org.json.JSONObject
 
 /** Invoked by the native login transaction while monitor launch workers are paused. */
 internal object CookieLogin {
@@ -16,7 +15,11 @@ internal object CookieLogin {
         check(provider.packageName == pkg && provider.name == "astral.login.CookieControl") {
             "Another app owns this client's login authority"
         }
-        return true
+        return runCatching {
+            app.contentResolver.acquireUnstableContentProviderClient(Uri.parse("content://$pkg.monke.login"))?.use {
+                it.call("support", null, null)?.getInt("protocol", 0) ?: 0
+            }?.let { it >= 2 } ?: false
+        }.getOrDefault(false)
     }
 
     private fun ensureProvider(pkg: String) {
@@ -41,17 +44,15 @@ internal object CookieLogin {
     }
 
     /** The session never enters shell commands, filenames, preferences or Monke's logs. */
-    @JvmStatic fun perform(pkg: String, cookie: String, identity: String): String = try {
+    @JvmStatic fun perform(pkg: String, cookie: String): String = try {
         ensureProvider(pkg)
         val closed = Native.closeClient(pkg)
         check(closed.isEmpty()) { closed }
-        val user = JSONObject(identity)
         val provider = app.contentResolver.acquireUnstableContentProviderClient(Uri.parse("content://$pkg.monke.login"))
             ?: error("Client login service unavailable")
         try {
             val answer = provider.call("login", null, Bundle().apply {
-                putString("cookie", cookie); putLong("id", user.getLong("id"))
-                putString("name", user.getString("name")); putString("displayName", user.getString("displayName"))
+                putString("cookie", cookie)
             })
             check(answer?.getBoolean("saved") == true) { answer?.getString("error") ?: "Client did not confirm saving the session" }
         } finally {

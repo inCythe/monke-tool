@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         Native.load()
         CookieLogin.initialize(applicationContext)
+        MemoryTrim.start(applicationContext)
         ClonerWork.load(this)
         RenderAdapter.start(applicationContext)
         // The service keeps the process, so closing Monke does not end it: ask again for every new page.
@@ -147,10 +148,11 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
     var found by mutableStateOf<List<Acc>>(emptyList())
     var scanning by mutableStateOf(false)
     var cookieClient by mutableStateOf<Client?>(null)
+    var cookieError by mutableStateOf("")
 
     fun cookieSignIn(client: Client, cookie: String) = run(client.pkg, "Cookie login", { Native.loginCookie(client.pkg, cookie) }) { error ->
-        if (error.isEmpty()) { cookieClient = null; toast("Session saved. Confirm sign-in in the client.") }
-        else toast(error, error = true)
+        if (error.isEmpty()) { cookieClient = null; cookieError = ""; toast("Cookie saved. Confirm sign-in in the client.") }
+        else cookieError = error
     }
 
     var stat by mutableStateOf(Stat())
@@ -163,7 +165,7 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
     /** New card pictures as soon as there are any, whatever [cardRefreshMs] says. */
     var cardLive by mutableStateOf(false)
     /** Width the card pictures are scaled to. */
-    var cardPicturePx by mutableStateOf(360)
+    var cardPicturePx by mutableStateOf(240)
     /** FPS cap of the clients, 0 = none. */
     var fpsCap by mutableStateOf(0)
     var showPictures by mutableStateOf(true)
@@ -404,7 +406,7 @@ internal class AppModel private constructor(private val ctx: Context, val scope:
             execCheck = ec
             cardRefreshMs = cfg?.optLong("card_refresh_ms", 1000L)?.coerceIn(0L, 60_000L) ?: 1000L
             cardLive = cfg?.optBoolean("card_live", false) ?: false
-            cardPicturePx = cfg?.optInt("card_picture_px", 360)?.coerceIn(160, 640) ?: 360
+            cardPicturePx = cfg?.optInt("card_picture_px", 240)?.coerceIn(160, 640) ?: 240
             fpsCap = cfg?.optInt("client_fps_cap", 0) ?: 0
             showPictures = cfg?.optBoolean("show_card_pictures", true) ?: true
             showBar = cfg?.optBoolean("show_countdown_bar", true) ?: true
