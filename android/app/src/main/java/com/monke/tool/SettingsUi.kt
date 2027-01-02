@@ -365,10 +365,19 @@ internal fun SettingsPage(model: AppModel) {
             Group.Performance -> {
                 Rows(
                     { if (BuildConfig.RENDER_ADAPTER_PROTOTYPE) SwitchRow("Native headless", "For compatible adapted clients. Reduces visual work while hidden; opening the live preview requests normal drawing. Verify farming progress.", RenderAdapter.enabled) { RenderAdapter.enable(it) } },
-                    { SwitchRow("RAM trimming", "Ask the kernel to reclaim eligible pages from open Roblox clients. Off by default. ${MemoryTrim.status}", f.ramTrim) { v -> edit { f.ramTrim = v } } },
-                    { if (f.ramTrim) ChoiceRow("Trimming level", "Soft targets per client: Gentle 1024 MB, Balanced 768 MB, Strong 512 MB.", listOf("gentle" to "Gentle", "balanced" to "Balanced", "strong" to "Strong", "custom" to "Custom"), f.ramTrimLevel) { v -> edit { f.ramTrimLevel = v } } },
-                    { if (f.ramTrim && f.ramTrimLevel == "custom") NumberRow("RAM target per client", "Best effort, not a hard cap. The game may need more memory.", f.ramTrimMb, "512", "MB") { v -> edit { f.ramTrimMb = v } } },
-                    { if (f.ramTrim) SwitchRow("Smart pause", "Pause RAM trimming when the game slows down, storage is busy, or available memory is low. Game checks need fresh FPS data.", f.smartPause) { v -> edit { f.smartPause = v } } },
+                    {
+                        SwitchRow("RAM trimming", "Ask the kernel to reclaim eligible pages from open Roblox clients. Off by default. ${MemoryTrim.status}", f.ramTrim) { v -> edit { f.ramTrim = v } }
+                        if (f.ramTrim) {
+                            Divider()
+                            ChoiceRow("Trimming level", "Soft targets per client: Gentle 1024 MB, Balanced 768 MB, Strong 512 MB.", listOf("gentle" to "Gentle", "balanced" to "Balanced", "strong" to "Strong", "custom" to "Custom"), f.ramTrimLevel) { v -> edit { f.ramTrimLevel = v } }
+                            if (f.ramTrimLevel == "custom") {
+                                Divider()
+                                NumberRow("RAM target per client", "Best effort, not a hard cap. The game may need more memory.", f.ramTrimMb, "512", "MB") { v -> edit { f.ramTrimMb = v } }
+                            }
+                            Divider()
+                            SwitchRow("Smart pause", "Pause RAM trimming when the game slows down, storage is busy, or available memory is low. Game checks need fresh FPS data.", f.smartPause) { v -> edit { f.smartPause = v } }
+                        }
+                    },
                     { NumberRow("Client FPS cap", "For every client, at least 5. 0 is no cap of your own. Needs the executor. Used from the next start of monitoring.", f.fpsCap, "0", "FPS") { v -> edit { f.fpsCap = v } } },
                     {
                         ChoiceRow(
