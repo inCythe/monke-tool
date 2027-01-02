@@ -36,6 +36,10 @@ internal fun loadCloneParts(open: (String) -> InputStream): CloneParts {
     fun bytes(name: String) = open(name).use { it.readBytes() }
     return CloneParts(
         floatDex = bytes("floating.dex"),
+        headlessDex = bytes("headless.dex"),
+        headlessLibrary = bytes("libmonke_visual_jobs.so"),
+        supportedEngines = bytes("profiles.tsv").toString(Charsets.UTF_8).lineSequence()
+            .filter { it.isNotBlank() && !it.startsWith("#") }.map { it.split(Regex("\\s+"))[0] }.toSet(),
         key = KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(bytes("testkey.pk8"))),
         cert = bytes("testkey.x509.pem").inputStream().use {
             CertificateFactory.getInstance("X.509").generateCertificate(it) as X509Certificate
@@ -167,12 +171,41 @@ internal fun buildClone(
             progress("Preparing", 0f)
             val replace = LinkedHashMap<String, ByteArray>()
             ApkZip(src).use { z ->
+                if ("cloneSettings.json" in z.names) throw CloneError("This APK already contains App Cloner modifications. Choose the original Delta APK to avoid nesting clone runtimes.")
+                if (job.headless) {
+                    if (parts.headlessDex.isEmpty() || parts.headlessLibrary.isEmpty()) throw CloneError("Headless assets are missing")
+                    val digest = java.util.zip.ZipFile(src).use { zip ->
+                        val entry = zip.getEntry("lib/arm64-v8a/libroblox.so") ?: throw CloneError("Headless requires the ARM64 Roblox engine")
+                        val md = MessageDigest.getInstance("SHA-256")
+                        zip.getInputStream(entry).use { input ->
+                            val buffer = ByteArray(65536)
+                            while (true) {
+                                if (stop()) throw CancellationException()
+                                val n = input.read(buffer); if (n < 0) break; md.update(buffer, 0, n)
+                            }
+                        }
+                        md.digest().joinToString("") { "%02x".format(it) }
+                    }
+                    if (digest !in parts.supportedEngines) throw CloneError("This engine has no verified headless profile. Disable Native headless or choose a supported original APK.")
+                    if (z.names.any { it.startsWith("lib/") && it.endsWith("/libroblox.so") && it != "lib/arm64-v8a/libroblox.so" })
+                        throw CloneError("Headless currently supports ARM64-only APKs")
+                }
                 val images = if (job.keepIcon) emptyMap() else icons.replacements(z.names, z::read, job.number)
                 val manifest = z.read("AndroidManifest.xml")
                 val old = readApkInfo(manifest).pkg
+                if (old != ROBLOX) throw CloneError("Choose the original com.roblox.client APK instead of cloning an existing clone")
+                val resources = patchResources(z.read("resources.arsc"), old, job.pkg)
+                val icon = images.keys.singleOrNull()?.let { addCloneIconResource(resources, job.pkg, it) }
                 replace["AndroidManifest.xml"] =
-                    patchManifest(manifest, job.pkg, job.label, !job.regular, job.targetSdk, job.floating, images.isNotEmpty())
-                replace["resources.arsc"] = patchResources(z.read("resources.arsc"), old, job.pkg)
+                    patchManifest(manifest, job.pkg, job.label, !job.regular, job.targetSdk, job.floating, images.isNotEmpty(), icon?.second, job.headless)
+                replace["resources.arsc"] = icon?.first ?: resources
+                if (job.headless) {
+                    var n = 2; while ("classes$n.dex" in z.names) n++
+                    // writeApk reserves the first free DEX for floating code.
+                    if (job.floating) n++
+                    replace["classes$n.dex"] = parts.headlessDex
+                    replace["lib/arm64-v8a/libmonke_visual_jobs.so"] = parts.headlessLibrary
+                }
                 replace.putAll(images)
                 if (stop()) throw CancellationException()
                 job.folder?.let { replace.putAll(folderReplacements(z.names, z::read, it)) }

@@ -1,0 +1,39 @@
+# Optional native visual adapter
+
+This is a render-disabled prototype, not a full null graphics backend. It skips
+paired RenderView prepare/draw methods in supported ARM64 engines while leaving
+the outer job/handoff and traced script dispatcher call sites intact. GPU and
+render resources remain allocated; visual-state-dependent scripts can behave
+differently. Farming throughput still requires phone testing.
+
+`profiles.tsv` is the audited engine SHA-256/build-ID/vtable/method allowlist.
+The cloner streams the original engine hash before adding this adapter. At runtime
+the adapter checks the build ID, RELRO range and original method pointers. An
+unknown engine or pairing fault leaves normal drawing enabled. Original engine
+instruction bytes, DEX and packaged assets are preserved in the APK.
+
+Monke renews a six-second background lease every two seconds. Opening a client
+requests normal drawing; loss of Monke control expires the lease. A complete first
+pair initializes each render view. There is no 30-second or stable-game gate.
+Skipped pairs are paced at no more than about 15 per second to replace lost GPU
+backpressure. This affects render-thread timing and is not an independent
+simulation scheduler. Restoration occurs at a subsequent complete pair.
+
+The provider accepts Monke's pinned signing certificate, the same UID and root.
+It exposes bounded mode/status calls, not a script or command executor. Do not
+remove its caller checks. Home and Recents are not routed through this adapter.
+
+Run `python native-headless/build_assets.py --monke-apk <controller.apk>` from the
+repository root to build the packaged assets. The controller APK is only used to
+verify/extract its public signer fingerprint. Android SDK/NDK, JDK and Rust tools
+are required. The native source is mirrored from the adjacent AppCloner project;
+keep `native/`, `profiles.tsv` and provider source synchronized when changing it.
+No proprietary APK or engine is included here.
+
+Checks: `cargo test --manifest-path native-headless/native/Cargo.toml --offline`
+and `python -m unittest discover native-headless/tests`. ABI tests require
+Capstone, Unicorn and the configured NDK; packaged-code checks require a native
+Android build first. Android unit tests cover stats math, preview geometry and
+clone option persistence. With `MONKE_TEST_APK` pointing to a supplied supported
+original APK, they additionally build/sign/check a floating headless clone and
+verify all original DEX/assets/native bytes plus resource/icon resolution.

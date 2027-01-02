@@ -1,6 +1,8 @@
 package com.monke.tool
 
 import androidx.compose.animation.core.Animatable
+import androidx.compose.foundation.background
+import androidx.compose.material3.Text
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -61,6 +63,12 @@ internal fun LiveView(pkg: String, screen: ClientScreen, modifier: Modifier) {
                 },
             )
         }
+        if (Screens.visible[pkg] != true) {
+            Box(Modifier.fillMaxSize().background(Night), contentAlignment = Alignment.Center) {
+                Text(if (Screens.visible[pkg] == false) "Client is not in front on its display" else "Waiting for client display…", color = Fg3)
+            }
+        }
+
     }
 }
 
@@ -170,6 +178,7 @@ private fun Wide(model: AppModel, c: Client, look: Look, width: Dp, height: Dp, 
         Live(model, c, look, picture)
         Column(Modifier.weight(1f).height(high)) {
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), Arrangement.spacedBy(gap)) {
+                ClientResourceInfo(c.pkg)
                 RenderAdapterInfo(c.pkg)
                 Actions(model, c, BODY, button, gap, all = true)
                 if (c.user != null) {
@@ -200,6 +209,7 @@ private fun Tall(model: AppModel, c: Client, look: Look, width: Dp, show: (Strin
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), Arrangement.spacedBy(GAP)) {
         // The tiles above the page do the same.
         if (model.clients.size > 1 && !Style.skin.tiles) Switcher(model, c.pkg, Modifier.fillMaxWidth(), show)
+        ClientResourceInfo(c.pkg)
         RenderAdapterInfo(c.pkg)
         Live(model, c, look, width)
         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {

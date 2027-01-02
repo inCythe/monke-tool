@@ -18,11 +18,11 @@ private const val LAST_CLONE = 702 // ZZ, the last one the settings file can nam
 
 /** In the order in which an error text lists them. */
 internal val CLONE_OPTIONS: Set<String> =
-    linkedSetOf("folder", "floating", "regular", "label", "package", "keep_icon", "target_sdk")
+    linkedSetOf("folder", "floating", "regular", "label", "package", "keep_icon", "target_sdk", "headless")
 
 internal val DEFAULT_CLONE_SET = CloneSet(
-    linkedMapOf("floating" to true, "folder" to "shared"),
-    sortedMapOf(1 to emptyMap(), 2 to emptyMap(), 3 to mapOf("folder" to "own")),
+    linkedMapOf("floating" to false, "regular" to false, "folder" to "shared"),
+    sortedMapOf(1 to emptyMap(), 2 to emptyMap(), 3 to emptyMap()),
 )
 
 /** 1 = A, 26 = Z, 27 = AA. */
@@ -85,6 +85,7 @@ internal fun jobOf(number: Int, o: CloneOptions): CloneJob {
         regular = regular,
         keepIcon = o["keep_icon"] == true,
         targetSdk = targetSdk,
+        headless = o["headless"] == true,
     )
 }
 

@@ -20,7 +20,7 @@ import java.util.Locale
 
 private data class VisualSample(val pid: Int, val at: Long, val cpu: Long, val prepare: Long, val skipped: Long)
 
-/** Only compiled-on by -PrenderAdapterPrototype=true; off until enabled here. */
+/** Renewable background leases for compatible, already-running clients. */
 internal object RenderAdapter {
     var enabled by mutableStateOf(false)
         private set
@@ -30,6 +30,7 @@ internal object RenderAdapter {
     @Volatile private var foreground = false
     @Volatile private var on = false
     private var started = false
+    private var prefs: android.content.SharedPreferences? = null
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -37,6 +38,7 @@ internal object RenderAdapter {
         if (!BuildConfig.RENDER_ADAPTER_PROTOTYPE) return
         enabled = value
         on = value
+        prefs?.edit()?.putBoolean("native_headless", value)?.apply()
         wake.trySend(Unit)
     }
     fun front(value: Boolean) { foreground = value; wake.trySend(Unit) }
@@ -46,10 +48,13 @@ internal object RenderAdapter {
         if (!BuildConfig.RENDER_ADAPTER_PROTOTYPE || started) return
         started = true
         val app = ctx.applicationContext
+        prefs = app.getSharedPreferences(MonkeService.PREFS, Context.MODE_PRIVATE)
+        enabled = prefs!!.getBoolean("native_headless", true)
+        on = enabled
         scope.launch {
             val clients = HashMap<String, ContentProviderClient>()
             val retry = HashMap<String, Long>()
-            val settled = HashMap<String, Long>()
+
             val samples = HashMap<String, VisualSample>()
             while (true) {
                 val targets = if (on && Native.load()) runCatching { Native.renderAdapterTargets() }.getOrDefault("")
@@ -69,9 +74,10 @@ internal object RenderAdapter {
                 }
                 for ((pkg, background) in targets) {
                     val now = SystemClock.elapsedRealtime()
-                    if (!background) settled.remove(pkg)
-                    val stableSince = if (background) settled.getOrPut(pkg) { now } else now
-                    val suppress = background && now - stableSince >= 30_000
+                    // Resolve without acquiring: an ordinary client must not be
+                    // started just to discover it has no adapter.
+                    if (app.packageManager.resolveContentProvider("$pkg.monke.render", 0) == null) continue
+                    val suppress = background
                     if (now < (retry[pkg] ?: 0L)) { fresh[pkg] = "Native adapter unavailable"; continue }
                     val result = runCatching {
                         val client = clients[pkg] ?: app.contentResolver.acquireUnstableContentProviderClient(Uri.parse("content://$pkg.monke.render"))
@@ -89,15 +95,14 @@ internal object RenderAdapter {
                             val valid = before != null && before.pid == sample.pid && sample.at > before.at && sample.cpu >= before.cpu && sample.prepare >= before.prepare && sample.skipped >= before.skipped
                             val metrics = if (valid && before != null) {
                                 val elapsed = (sample.at - before.at).toDouble()
-                                String.format(Locale.ROOT, "CPU %.2f cores · %.0f prep/s · %.0f skip/s", (sample.cpu - before.cpu) / elapsed, (sample.prepare - before.prepare) * 1000.0 / elapsed, (sample.skipped - before.skipped) * 1000.0 / elapsed)
-                            } else "Measuring client CPU…"
+                                String.format(Locale.ROOT, "%.0f prep/s · %.0f skip/s", (sample.prepare - before.prepare) * 1000.0 / elapsed, (sample.skipped - before.skipped) * 1000.0 / elapsed)
+                            } else "Measuring visual jobs…"
                             val label = when {
                                 status.optBoolean("unsupported") -> "Drawing normal · adapter error ${status.optInt("errorCode")}"
                                 !status.optBoolean("attached") -> "Drawing normal · waiting for engine"
                                 status.optBoolean("reduced") && valid && before != null && sample.skipped > before.skipped -> "Visual jobs skipped · prototype"
                                 status.optBoolean("reduced") -> "Visual skip requested · no new skips"
                                 !background -> "Drawing normal · visual prototype"
-                                !suppress -> "Drawing normal · waiting for stable game"
                                 else -> "Drawing normal · warming up"
                             }
                             "$label\n$metrics"
@@ -106,7 +111,6 @@ internal object RenderAdapter {
                             status.optBoolean("reduced") && status.optLong("skipped") > 0 -> "GLES draws reduced · prototype"
                             status.optBoolean("reduced") -> "GLES reduction requested"
                             !background -> "Drawing normal · prototype"
-                            !suppress -> "Drawing normal · waiting for stable game"
                             status.optLong("glesSwaps") == 0L -> "Drawing normal · waiting for GLES"
                             else -> "Drawing normal · warming up"
                         }
@@ -118,7 +122,6 @@ internal object RenderAdapter {
                     }
                 }
                 retry.keys.retainAll(targets.keys)
-                settled.keys.retainAll(targets.keys)
                 samples.keys.retainAll(targets.keys)
                 withContext(Dispatchers.Main) {
                     words.keys.retainAll(fresh.keys)

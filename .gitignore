@@ -1,6 +1,8 @@
 # Rust / cargo
 /engine/target/
 **/*.rs.bk
+/native-headless/native/target/
+**/__pycache__/
 
 # Android / Gradle
 /android/.gradle/

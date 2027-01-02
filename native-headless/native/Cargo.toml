@@ -1,0 +1,17 @@
+[package]
+name = "monke-visual-jobs"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "monke_visual_jobs"
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+libc = "0.2"
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+strip = true

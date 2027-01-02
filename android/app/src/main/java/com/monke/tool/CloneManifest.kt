@@ -342,6 +342,22 @@ private class ManifestXml(data: ByteArray) {
         chunks = out
     }
 
+    fun addHeadless(pkg: String) {
+        if (!has(A_NAME) || !has(A_EXPORTED) || !has(A_AUTH)) throw CloneError("Manifest cannot host the headless provider")
+        if (pool.indexOf("$pkg.monke.render") >= 0) throw CloneError("Headless provider already exists")
+        val app = chunks.indexOfFirst { it.kind == XML_START && tag(it) == "application" }
+        if (app < 0) throw CloneError("No application in manifest")
+        chunks.addAll(app + 1, element("provider", Triple(A_NAME, T_STRING, "astral.render.RenderControl"),
+            Triple(A_EXPORTED, T_BOOL, NONE), Triple(A_AUTH, T_STRING, "$pkg.monke.render")))
+        val visible = element("package", Triple(A_NAME, T_STRING, "com.monke.tool"))
+        val queries = chunks.indexOfFirst { it.kind == XML_START && tag(it) == "queries" }
+        if (queries >= 0) chunks.addAll(queries + 1, visible)
+        else {
+            val pair = element("queries")
+            chunks.addAll(app, listOf(pair[0]) + visible + pair[1])
+        }
+    }
+
     private fun addFirst(c: XmlChunk, attr: ByteArray) {
         val b = c.bytes
         val count = b.u16(28)
@@ -391,6 +407,8 @@ internal fun patchManifest(
     targetSdk: Int?,
     floating: Boolean,
     oneIcon: Boolean,
+    replacementIcon: Int? = null,
+    headless: Boolean = false,
 ): ByteArray {
     val xml = ManifestXml(data)
     val old = xml.packageName()
@@ -418,10 +436,11 @@ internal fun patchManifest(
             }
             s in own && (a.id in A_PERMS || a.id == A_NAME && "permission" in tag) -> xml.put(a, renamed(s!!))
             a.id == A_AFFINITY && !s.isNullOrEmpty() -> xml.put(a, renamed(s))
-            a.id == A_LABEL && tag == "application" && !label.isNullOrEmpty() -> {
+            a.id == A_LABEL && tag in setOf("application", "activity", "activity-alias") && !label.isNullOrEmpty() -> {
                 xml.put(a, label)
                 labelled = true
             }
+            (a.id == A_ICON || a.id == A_ROUND_ICON) && tag in setOf("application", "activity", "activity-alias") && replacementIcon != null -> xml.put(a, T_REF, replacementIcon)
             a.id == A_ICON && tag == "application" -> icon = a.value
             // Roblox's other launcher icons
             (a.id == A_ICON || a.id == A_ROUND_ICON) && (tag == "activity" || tag == "activity-alias") && oneIcon && icon != 0 ->
@@ -433,6 +452,7 @@ internal fun patchManifest(
     if (!label.isNullOrEmpty() && !labelled) throw CloneError("the application has no label to replace")
     xml.setAppFlag(MULTI_RESUME)
     if (floating) xml.makeFloating(old, new)
+    if (headless) xml.addHeadless(new)
     return xml.pack()
 }
 

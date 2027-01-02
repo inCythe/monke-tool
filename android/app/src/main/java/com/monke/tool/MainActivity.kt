@@ -49,6 +49,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Native.load()
+        ClonerWork.load(this)
         RenderAdapter.start(applicationContext)
         // The service keeps the process, so closing Monke does not end it: ask again for every new page.
         if (savedInstanceState == null) Vault.lock()
@@ -111,13 +112,12 @@ class MainActivity : ComponentActivity() {
 
 internal enum class Tab(val label: String, val icon: Ico) {
     Clients("Clients", Ico.Grid),
-    // Kept only so Android can deserialize a saved pre-0.15.2 tab selection.
-    Cloner("Clients", Ico.Grid),
+    Cloner("Client Cloner", Ico.Copy),
     Activity("Activity", Ico.Activity),
     Settings("Settings", Ico.Settings),
 }
 
-internal val VISIBLE_TABS = Tab.entries.filter { it != Tab.Cloner }
+internal val VISIBLE_TABS = Tab.entries
 
 internal data class Notice(val text: String, val error: Boolean, val id: Long = SystemClock.elapsedRealtime())
 
@@ -434,7 +434,6 @@ private fun App() {
     val model = remember { AppModel.get(ctx) }
     // Saved: a new resolution or text size starts the activity anew.
     var tab by rememberSaveable { mutableStateOf(Tab.Clients) }
-    LaunchedEffect(tab) { if (tab == Tab.Cloner) tab = Tab.Clients }
     var opened by rememberSaveable { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
@@ -450,12 +449,10 @@ private fun App() {
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             while (true) {
-                // Each reading starts a root shell: only while someone looks.
                 if (MainActivity.shown) {
-                    val lt = readLiveTel()
-                    withContext(Dispatchers.Main) { model.live = lt }
+                    ClientResources.refresh(model)
                 }
-                delay(3_000)
+                delay(2_000)
             }
         }
     }
@@ -468,6 +465,14 @@ private fun App() {
             while (true) {
                 if (MainActivity.shown) runCatching { Screens.look(model.clients.filter { it.open && !it.outside }.map { it.pkg }.toSet()) }
                 delay(5_000)
+            }
+        }
+    }
+    LaunchedEffect(opened) {
+        if (opened != null) withContext(Dispatchers.IO) {
+            while (true) {
+                if (MainActivity.shown) Screens.refreshVisibility()
+                delay(500)
             }
         }
     }
@@ -509,8 +514,12 @@ private fun App() {
         opened = null
         tab = t
     }
-    // The phone's Back button goes back within Monke first.
-    BackHandler(opened != null || tab != Tab.Clients) { if (opened != null) opened = null else tab = Tab.Clients }
+    // Only Back goes to a visible live client. Home/Recents remain Android's.
+    BackHandler(opened != null || tab != Tab.Clients) {
+        val pkg = opened
+        if (pkg != null && Screens.visible[pkg] == true) Screens.key(pkg, android.view.KeyEvent.KEYCODE_BACK)
+        else if (pkg != null) opened = null else tab = Tab.Clients
+    }
     // Only the opened client, or the frame would be made anew whenever any of them changes.
     val client = model.watch(opened) { clients.find { it.pkg == opened } }
     // Uninstalled while it was open: the page is back, and its pictures go on.
@@ -543,7 +552,7 @@ private fun App() {
                         ) {
                             when (tab) {
                                 Tab.Clients -> ClientsPage(model) { opened = it }
-                                Tab.Cloner -> ClientsPage(model) { opened = it }
+                                Tab.Cloner -> ClonerPage()
                                 Tab.Settings -> SettingsPage(model)
                                 Tab.Activity -> ActivityPage(model)
                             }

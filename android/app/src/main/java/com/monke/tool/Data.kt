@@ -35,7 +35,7 @@ internal data class Acc(
 
 internal data class LogLine(val at: String, val level: String, val msg: String)
 
-internal data class LiveTel(val usedMb: Int = 0, val totalMb: Int = 0, val ramPct10: Int = 0, val cpuPct: Int = 0, val diskPct: Int = 0)
+internal data class LiveTel(val usedMb: Int = 0, val totalMb: Int = 0, val ramPct10: Int = 0, val cpuPct: Int = -1, val diskPct: Int = 0)
 
 /** [full] is what it counted from. Countdown anchored to the last timer value the engine sent; the UI ticks it
  *  locally so it counts down smoothly instead of jumping every poll. */

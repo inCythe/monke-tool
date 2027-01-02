@@ -147,6 +147,15 @@ internal object ClonerWork {
         if (selected == number) selected = 0
     }
 
+    /** Only clone definitions/results; never uninstall an app or erase its data. */
+    fun removeAll() {
+        if (running) return
+        keep(set.copy(clones = sortedMapOf()))
+        results.clear()
+        selected = 0
+        loads++
+    }
+
     /** Another set instead of this one. */
     fun replace(new: CloneSet) {
         keep(new)
@@ -273,7 +282,10 @@ internal object ClonerWork {
         val apk = if (there.canRead()) there else copy(s, "check.apk")
         try {
             return ApkZip(apk).use { z ->
-                SourceCheck(readApkInfo(z.read("AndroidManifest.xml")), sourceHasTestKey(apk))
+                if ("cloneSettings.json" in z.names) throw CloneError("Choose the original APK. This file already contains an App Cloner runtime.")
+                val info = readApkInfo(z.read("AndroidManifest.xml"))
+                if (info.pkg != ROBLOX) throw CloneError("Choose the original com.roblox.client APK instead of an existing clone")
+                SourceCheck(info, sourceHasTestKey(apk))
             }
         } finally {
             if (apk != there) apk.delete()

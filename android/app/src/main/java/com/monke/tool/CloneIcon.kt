@@ -27,9 +27,6 @@ private const val SEEN = 72 * UNIT
 private const val LOGO = 50 * UNIT
 private const val MIDDLE = SIDE / 2f
 private val DOT = Color.rgb(255, 77, 77)
-private val ICON_FILE = Regex("""res/mipmap-\w+/ic_launcher(|_round|_background|_foreground)\.png""")
-private val ICON_KINDS = setOf("", "_round", "_background", "_foreground")
-private val PNG_START = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82)
 
 /**
  * The clones' app icon: the Astral logo with the clone's number in a dot.
@@ -39,31 +36,15 @@ private val PNG_START = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1
 internal class CloneIconMaker(logo: Bitmap) : CloneIcons {
     private val shape = logoShape(logo)
 
-    /** The background has no number, so its files (by size) are the same for every clone. */
-    private val backgrounds = HashMap<Int, ByteArray>()
 
     override fun replacements(names: List<String>, read: (String) -> ByteArray, number: Int): Map<String, ByteArray> {
-        val kinds = names.mapNotNull { name -> ICON_FILE.matchEntire(name)?.let { name to it.groupValues[1] } }.toMap()
-        if (kinds.values.toSet() != ICON_KINDS) return emptyMap()
-        val widths = kinds.keys.associateWith { pngWidth(it, read(it)) }
-        fun sizes(kind: String) = widths.filterKeys { kinds[it] == kind }.values.toSet()
-
-        val missing = sizes("_background") - backgrounds.keys
-        if (missing.isNotEmpty()) background().use { backgrounds += pngs(it, missing) }
-        val made = foreground(number).use { front ->
-            mapOf(
-                "_background" to backgrounds,
-                "_foreground" to pngs(front, sizes("_foreground")),
-                "" to whole(front, SEEN * 0.24f).use { pngs(it, sizes("")) },
-                "_round" to whole(front, SEEN / 2f).use { pngs(it, sizes("_round")) },
-            )
+        val bytes = foreground(number).use { front ->
+            whole(front, SEEN * 0.24f).use { png(it, 512) }
         }
-        return widths.mapValues { (name, width) -> made.getValue(kinds.getValue(name)).getValue(width) }
+        return mapOf("res/drawable/monke_clone_icon_$number.png" to bytes)
     }
 
-    private fun pngs(art: Bitmap, sizes: Set<Int>) = sizes.associateWith { png(art, it) }
 
-    private fun background(): Bitmap = canvas(SIDE) { it.drawPaint(night(MIDDLE)) }
 
     private fun foreground(number: Int): Bitmap = canvas(SIDE) { c ->
         val text = number.toString()
@@ -163,13 +144,6 @@ private fun png(art: Bitmap, size: Int): ByteArray {
         .use { it.compress(Bitmap.CompressFormat.PNG, 100, out) }
     if (!ok) throw CloneError("Android could not write the clone's icon.")
     return out.toByteArray()
-}
-
-private fun pngWidth(name: String, png: ByteArray): Int {
-    if (png.size < 24 || PNG_START.indices.any { png[it] != PNG_START[it] }) throw CloneError("$name in the APK is damaged.")
-    val width = (16..19).fold(0L) { n, i -> n shl 8 or (png[i].toLong() and 255) }
-    if (width !in 1..SIDE) throw CloneError("$name in the APK has an impossible size: $width.")
-    return width.toInt()
 }
 
 private fun premultiplied(c: Int): Int {

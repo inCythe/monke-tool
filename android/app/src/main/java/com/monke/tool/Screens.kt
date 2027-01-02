@@ -57,6 +57,8 @@ internal object Screens {
         private set
     /** The last small picture of each client. */
     val pictures = mutableStateMapOf<String, ImageBitmap>()
+    /** true = this app is foreground; null = task lookup unavailable. */
+    val visible = mutableStateMapOf<String, Boolean?>()
 
     private val main = Handler(Looper.getMainLooper())
     private val me = Binder()
@@ -151,6 +153,7 @@ internal object Screens {
         if (runCatching { binder.linkToDeath({ repairs.execute { lost(binder) } }, 0) }.isFailure) return false
         synchronized(pairs) { pairs.clear() }
         helper = binder
+        ask(binder, ScreenHelper.CAPTURE) { writeInt(if (inFront) 1 else 0) }
         hellos.clear()
         return true
     }
@@ -237,6 +240,7 @@ internal object Screens {
      */
     fun look(open: Set<String>) {
         val to = helper ?: return
+        refreshVisibility()
         steady.keys.retainAll(open)
         val now = all
         val ask = open.filter { it in now && kinds[it].let { k -> k != null && k != "1" } }
@@ -247,7 +251,7 @@ internal object Screens {
             val (l, t, r, b) = entry.substringAfter('=').split(',').mapNotNull { it.toIntOrNull() }.takeIf { it.size == 4 } ?: continue
             val a = Area(l.coerceIn(0, s.w), t.coerceIn(0, s.h), r.coerceIn(0, s.w), b.coerceIn(0, s.h))
             // Something small, or moved out of the way, is not the game to look at.
-            if (a.w < s.w / 4 || a.h < s.h / 4) continue
+            if (visible[p] != true || !stablePreviewArea(a, s.w, s.h, kinds[p] == "2")) continue
             if (a.w == s.w && a.bottom == s.h && a.top < s.h / 4) gaps[p] = a.top
             if (a == s.game) {
                 steady[p] = (steady[p] ?: 0) + 1
@@ -262,6 +266,18 @@ internal object Screens {
                 // Unless it got another screen meanwhile.
                 if (all[p] == s) all = all + (p to s.copy(seen = a))
             }
+        }
+    }
+
+    fun refreshVisibility() {
+        val to = helper ?: return
+        val states = ask(to, ScreenHelper.VISIBLE)
+        if (!states.startsWith("ERR")) {
+            val next = states.split(';').mapNotNull { entry ->
+                val p = entry.substringBefore('='); val v = entry.substringAfter('=').toIntOrNull() ?: return@mapNotNull null
+                p to when (v) { 1 -> true; 0 -> false; else -> null }
+            }.toMap()
+            main.post { visible.keys.retainAll(next.keys); visible.putAll(next) }
         }
     }
 
@@ -297,11 +313,18 @@ internal object Screens {
         }
     }
 
+    /** Batched helper sampling; no per-client su processes. */
+    fun stats(packages: List<String>): String? {
+        val to = helper ?: return null
+        return ask(to, ScreenHelper.STATS) { writeStringList(packages.take(128)) }.takeUnless { it.startsWith("ERR") }
+    }
+
     // ---- pictures ---------------------------------------------------------
 
     /** Monke is on the phone's screen or not. Hidden, it takes no pictures. */
     fun front(on: Boolean) {
         inFront = on
+        helper?.let { to -> calls.execute { ask(to, ScreenHelper.CAPTURE) { writeInt(if (on) 1 else 0) } } }
         RenderAdapter.front(on)
         views.toMap().forEach { (p, v) -> output(p, if (on) v else null) }
     }
@@ -378,6 +401,11 @@ internal object Screens {
             pictures.putAll(new)
         }
         Unit
+    }
+
+    fun key(pkg: String, code: Int) {
+        val to = helper ?: return
+        calls.execute { ask(to, ScreenHelper.KEY) { writeString(pkg); writeInt(code) } }
     }
 
     private fun touch(pkg: String, e: MotionEvent, width: Int, height: Int) {

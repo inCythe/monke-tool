@@ -12,8 +12,25 @@ executor, using a native Rust engine and a Kotlin/Compose UI.
 
 ## Features
 
-Client Cloner is temporarily removed from Monke 0.15.2. Install client APKs separately;
-Monke continues detecting and monitoring installed clients.
+Client Cloner returns in 0.15.3 with an optional native headless prototype for
+supported ARM64 engines. Choose an original APK, configure clones, and save or
+install them. Existing saved clone settings remain available. Remove All clears
+the clone definitions; it does not uninstall clients or erase their data.
+
+- **Per-client CPU/RAM** — batched process CPU time and RSS every two seconds
+  while Monke is visible. CPU is occupied logical cores (1.00 = one full core);
+  RSS includes shared pages and is not unique memory/PSS. Unavailable metrics
+  are labelled rather than reported as zero.
+- **Live preview navigation** — Back goes to a visible live client. Android
+  Home and Recents act on Monke normally. Recents miniature bounds cannot become
+  the preview's permanent crop. Foreground gating hides unrelated apps behind a
+  placeholder; this is best-effort display capture, not private task-layer capture.
+- **Optional native headless** — enable Native headless in the clone's options,
+  then use the Native drawing prototype switch on Clients. Compatible running
+  clients can reduce visual work during startup without a stable-game delay.
+  Opening requests normal drawing. See [adapter source and limits](native-headless/README.md).
+  This preserves original packaged engine/DEX/assets and still requires phone
+  checks for farming progress, rendering restoration and resource savings.
 
 - **Auto-rejoin** — per-client state from the Roblox client's own logcat
   output (in game / teleporting / disconnected / banned / dead), close →
@@ -44,6 +61,7 @@ Monke continues detecting and monitoring installed clients.
 │   ├── src/            state machine, device control, JNI bridge, icons
 │   ├── android-res/    launcher icons used by cargo-apk
 │   └── icons/          Lucide SVG sources
+├── native-headless/    Optional Rust visual-job adapter, provider, builder/tests
 ├── examples/           sanitized example monke-config.json
 
 ├── README.md

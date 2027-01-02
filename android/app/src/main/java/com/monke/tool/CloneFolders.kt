@@ -55,7 +55,7 @@ internal fun folderReplacements(names: List<String>, read: (String) -> ByteArray
     return mapOf(name to patchFolder(data, target))
 }
 
-private const val OTHER_WAY = "this version finds its folder in another way"
+private const val OTHER_WAY = "this APK does not support per-clone executor folders. Choose Shared. Android private app storage stays separate for each package"
 
 /** Returns the code file with all executor files in this folder, made by [folderName]. */
 internal fun patchFolder(dex: ByteArray, target: String): ByteArray = checked {

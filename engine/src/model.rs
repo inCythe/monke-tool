@@ -652,6 +652,8 @@ pub struct AccountRuntime {
     /// When the monitor last began to read a log that says in game.
     pub in_game_at: Option<Instant>,
     pub last_check: Option<Instant>,
+    /// Last PID from the existing monitor probe; never persisted.
+    pub client_pid: u32,
     /// Executor heartbeat for the current session: None = not checked yet,
     /// Some(true) = heartbeat seen, Some(false) = missing (client restarted).
     pub exec: Option<bool>,
@@ -685,6 +687,7 @@ impl AccountRuntime {
             relaunched: None,
             in_game_at: None,
             last_check: None,
+            client_pid: 0,
             exec: None,
             fps: None,
             place_id: String::new(),

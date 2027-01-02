@@ -12,12 +12,12 @@ android {
         applicationId = "com.monke.tool"
         minSdk = 26
         targetSdk = 34
-        versionCode = 90
-        versionName = "0.15.2"
+        versionCode = 91
+        versionName = "0.15.3"
         val visualJobs = providers.gradleProperty("visualJobsPrototype").orNull == "true"
         val renderPrototype = visualJobs || providers.gradleProperty("renderAdapterPrototype").orNull == "true"
         if (renderPrototype) versionName = versionName + if (visualJobs) "-visual-jobs-prototype" else "-render-prototype"
-        buildConfigField("boolean", "RENDER_ADAPTER_PROTOTYPE", renderPrototype.toString())
+        buildConfigField("boolean", "RENDER_ADAPTER_PROTOTYPE", "true")
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
@@ -51,4 +51,6 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("com.android.tools.build:apksig:8.7.3")
+    testImplementation("junit:junit:4.13.2")
 }

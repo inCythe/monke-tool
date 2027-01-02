@@ -118,6 +118,9 @@ private fun ReadyHead(checked: Checked, there: Map<String, Taken>?) {
         if (work.source == null && !work.looking) "$ROBLOX is not installed. Install it or choose an APK."
         else if (all == 0) "Tap Add clone, or make several with Quick set" else "Saved APKs go to Download/Monke Clones",
     ) {
+        GhostButton(if (armed == "remove-all") "Clear the whole list?" else "Remove All", Ico.X, enabled = all > 0) {
+            if (confirm("remove-all")) work.removeAll()
+        }
         GhostButton("Save APKs", Ico.Download, enabled = ready) { work.build(install = false) }
         if (checked.ok && !sourceOk() && work.selected != ORIGINAL) {
             PrimaryButton("Choose APK", Ico.Phone, danger = false, busy = false) { work.selected = ORIGINAL }
@@ -381,12 +384,13 @@ private fun Options(number: Int, checked: Checked) {
             if (all) (if (o["floating"] == true) "astral.float{}" else "astral.{}") else job?.pkg ?: "Same as all",
         ) { v -> v.filterNot(Char::isWhitespace) }
         Divider()
+        OnOff("headless", "Native headless", "Skip visual jobs while hidden in Monke; opening requests normal rendering. Supported ARM64 engines only")
+        Divider()
         OnOff("keep_icon", "Roblox icon", "Off gives each clone the Astral icon with its number")
         Divider()
-        SettingRow("Executor folder", "For its scripts and files. Clones with the same folder share them", stack) {
+        SettingRow("Executor folder", "Shared preserves the source app's external folder. Own/Named require a supported folder mapping", stack) {
             Folder(o["folder"] as? String, folderKind(shared["folder"] as? String) ?: "shared", all) { put("folder", it) }
         }
-        Divider()
         Divider()
         SettingRow("Target SDK", "The Android version it says it is made for. ${origin(all, "target_sdk" in o, "unchanged")}", stack) {
             val usual = (shared["target_sdk"] as? Int)?.toString()

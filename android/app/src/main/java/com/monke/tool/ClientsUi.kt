@@ -503,6 +503,7 @@ private fun ClientCard(model: AppModel, c: Client, modifier: Modifier, open: () 
             Badge(c.letter, look.tone, 34.dp)
             Column(Modifier.weight(1f)) {
                 FitText(c.name, Fg, BODY, fontWeight = FontWeight.Bold, lineHeight = 17.sp, shadow = SHADOW)
+                ClientResourceInfo(c.pkg, SHADOW)
                 RenderAdapterInfo(c.pkg, SHADOW)
                 Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
                     Timed(model, look.word, look.wordTimer, look.tone.word, META, FontWeight.SemiBold, SHADOW)
@@ -556,6 +557,17 @@ internal fun appName(pkg: String): String {
 internal fun State(model: AppModel, look: Look) = Timed(model, look.word, look.wordTimer, look.tone.word, META, FontWeight.SemiBold)
 
 /** What else there is to say, if anything. */
+@Composable
+internal fun ClientResourceInfo(pkg: String, shadow: Shadow? = null) {
+    val usage = ClientResources.clients[pkg] ?: return
+    if (usage.processes == 0 && usage.available) return
+    val text = if (!usage.available) "Client CPU/RAM unavailable" else {
+        val cpu = usage.cores?.let { String.format(java.util.Locale.ROOT, "%.2f cores", it) } ?: "measuring…"
+        "CPU $cpu · RAM ${usage.rssMiB} MiB RSS"
+    }
+    FitText(text, Fg2, MICRO, lineHeight = 14.sp, shadow = shadow)
+}
+
 @Composable
 internal fun RenderAdapterInfo(pkg: String, shadow: Shadow? = null) {
     if (BuildConfig.RENDER_ADAPTER_PROTOTYPE) RenderAdapter.words[pkg]?.lineSequence()?.forEach {

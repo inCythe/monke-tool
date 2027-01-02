@@ -21,6 +21,7 @@ import android.os.SystemClock
 import android.system.Os
 import android.view.InputDevice
 import android.view.InputEvent
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import java.lang.reflect.InvocationTargetException
@@ -59,6 +60,10 @@ internal object ScreenHelper {
      *  the picture as RGB 565, or "same". */
     const val PICTURE = 6
     const val STOP = 7
+    const val STATS = 8
+    const val KEY = 9
+    const val VISIBLE = 10
+    const val CAPTURE = 11
 
     private const val NAME = "--nice-name=monke_screens"
     private const val SYSTEM = 1000
@@ -87,6 +92,8 @@ internal object ScreenHelper {
 
     /** Starts itself again as the system user, so Android never sees root behind the screens. */
     private fun becomeSystem(args: Array<String>) {
+        // READPROC supplementary group lets the system helper read client metrics.
+        runCatching { Os::class.java.getMethod("setgroups", IntArray::class.java).invoke(null, intArrayOf(SYSTEM, 3009)) }
         Os.setgid(SYSTEM)
         Os.setuid(SYSTEM)
         val env = System.getenv().map { "${it.key}=${it.value}" }.toTypedArray()
@@ -152,16 +159,19 @@ internal object ScreenHelper {
         private var newest: Image? = null
         private var number = 0
         private var closed = false
+        private var sampling = true
+        private var rowBuffer = ByteArray(0)
 
         private val reader = runCatching {
-            ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3).apply {
+            ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2).apply {
                 setOnImageAvailableListener({ r ->
                     synchronized(this@Spare) {
+                        // Free the held image first so acquireLatest has both slots.
+                        newest?.close()
+                        newest = null
                         val image = if (closed) null else runCatching { r.acquireLatestImage() }.getOrNull()
                         if (image != null) {
-                            newest?.close()
-                            newest = image
-                            number = numbers.incrementAndGet()
+                            if (sampling) { newest = image; number = numbers.incrementAndGet() } else image.close()
                         }
                     }
                 }, handler)
@@ -179,7 +189,9 @@ internal object ScreenHelper {
             val step = ((part.w + want - 1) / want).coerceAtLeast(1)
             val w = part.w / step
             val h = part.h / step
-            val row = ByteArray(w * step * 4)
+            val need = w * step * 4
+            if (rowBuffer.size != need) rowBuffer = ByteArray(need)
+            val row = rowBuffer
             val out = ByteArray(w * h * 2)
             var o = 0
             for (y in 0 until h) {
@@ -212,6 +224,11 @@ internal object ScreenHelper {
             texture?.release()
         }
 
+        fun sampling(enabled: Boolean) = synchronized(this) {
+            sampling = enabled
+            if (!enabled) { newest?.close(); newest = null }
+        }
+
         companion object {
             /** Counts across all screens, so no number ever means two pictures. */
             private val numbers = java.util.concurrent.atomic.AtomicInteger()
@@ -221,14 +238,18 @@ internal object ScreenHelper {
     private class Screen(val display: VirtualDisplay, var w: Int, var h: Int, @Volatile var spare: Spare) {
         val number: Int = display.display.displayId
         var shown: Surface? = null
+        var visible: Boolean? = null
         var downAt = 0L
         @Volatile
         var game: Area? = null
     }
 
     private class Remote(private val monke: Int, private val build: String) : Binder() {
+        private val stats = RootStats()
+        private val focus by lazy { DisplayFocus() }
         private val screens = sortedMapOf<String, Screen>()
         private var owner: IBinder? = null
+        private var capturing = false
 
         @Volatile
         var alone = true
@@ -243,19 +264,37 @@ internal object ScreenHelper {
         private val setDisplay = InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
 
         init {
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor().scheduleWithFixedDelay({
+                // No extra task work while no screen has been created.
+                val active = synchronized(this) { screens.isNotEmpty() && capturing && !alone }
+                if (active) {
+                    val top = runCatching { focus.packages() }.getOrNull()
+                    synchronized(this) {
+                        for ((pkg, s) in screens) {
+                            val visible = top?.get(s.number)?.let { it == pkg }
+                            if (s.visible != visible) {
+                                s.visible = visible
+                                runCatching { route(s) }
+                            }
+                        }
+                    }
+                }
+            }, 0, 300, java.util.concurrent.TimeUnit.MILLISECONDS)
             val type = Class.forName("android.hardware.input.InputManager")
             input = type.getMethod("getInstance").invoke(null)!!
             inject = type.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
         }
 
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-            if (code !in ATTACH..STOP) return super.onTransact(code, data, reply, flags)
+            if (code !in ATTACH..CAPTURE) return super.onTransact(code, data, reply, flags)
             if (getCallingUid() != monke) return false
             // What follows is the helper's own doing, not Monke's.
             val caller = clearCallingIdentity()
             var small: Small? = null
             val answer = try {
-                if (code == PICTURE) {
+                if (code == STATS) {
+                    stats.sample(data.createStringArrayList().orEmpty())
+                } else if (code == PICTURE) {
                     // Copying takes a few milliseconds; touches don't wait for it.
                     val s = synchronized(this) { screen(data) }
                     small = s.spare.small(data.readInt(), data.readInt().coerceIn(160, 640), s.game)
@@ -289,7 +328,7 @@ internal object ScreenHelper {
                     val old = screens[pkg]
                     if (old == null) {
                         val spare = Spare(w, h, handler)
-                        screens[pkg] = Screen(create(w, h, dpi, spare.surface), w, h, spare)
+                        screens[pkg] = Screen(create(w, h, dpi, spare.surface), w, h, spare).also { route(it) }
                     } else if (resize && (old.w != w || old.h != h)) {
                         val spare = Spare(w, h, handler)
                         old.display.resize(w, h, dpi)
@@ -300,17 +339,34 @@ internal object ScreenHelper {
                         old.game = null
                         old.w = w
                         old.h = h
+                        route(old)
                     }
                     return "OK ${list()}"
                 }
                 SHOW -> {
                     val s = screen(data)
                     val surface = if (data.readInt() == 1) Surface.CREATOR.createFromParcel(data) else null
-                    s.display.surface = surface ?: s.spare.surface
                     s.shown?.release()
                     s.shown = surface
+                    route(s)
                 }
                 TOUCH -> touch(screen(data), data)
+                KEY -> {
+                    val s = screen(data)
+                    val key = data.readInt()
+                    require(key == KeyEvent.KEYCODE_BACK)
+                    val now = SystemClock.uptimeMillis()
+                    for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                        val event = KeyEvent(now, SystemClock.uptimeMillis(), action, key, 0, 0, android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
+                            KeyEvent.FLAG_FROM_SYSTEM or KeyEvent.FLAG_VIRTUAL_HARD_KEY, InputDevice.SOURCE_KEYBOARD)
+                        send(s, event)
+                    }
+                }
+                CAPTURE -> {
+                    capturing = data.readInt() == 1
+                    screens.values.forEach { route(it) }
+                }
+                VISIBLE -> return screens.entries.joinToString(";") { (p, s) -> "$p=${when (s.visible) { true -> 1; false -> 0; null -> -1 }}" }
                 AREA -> screen(data).game = List(4) { data.readInt() }.let { (l, t, r, b) -> Area(l, t, r, b) }
                 STOP -> {
                     screens.values.forEach { it.display.release() }
@@ -320,6 +376,11 @@ internal object ScreenHelper {
                 }
             }
             return "OK"
+        }
+
+        private fun route(s: Screen) {
+            s.display.surface = if (capturing && s.visible == true) s.shown ?: s.spare.surface else s.spare.surface
+            s.spare.sampling(capturing && s.shown == null && s.visible == true)
         }
 
         private fun screen(data: Parcel): Screen {
@@ -334,8 +395,10 @@ internal object ScreenHelper {
         private fun left(who: IBinder) = synchronized(this) {
             if (owner !== who) return@synchronized
             owner = null
+            capturing = false
             screens.values.forEach { s ->
                 runCatching { s.display.surface = s.spare.surface }
+                s.spare.sampling(false)
                 s.shown?.release()
                 s.shown = null
             }

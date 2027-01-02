@@ -1601,6 +1601,7 @@ fn run(shared: SharedRef, stop: Arc<AtomicBool>, resume: bool) {
                                 rt.restarting = false;
                             }
                             rt.last_check = Some(now);
+                            rt.client_pid = probe.pid;
                         }
                     }
                     let blocked = crate::locks::Block::from_detail(&view.detail);

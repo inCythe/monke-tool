@@ -13,9 +13,9 @@ pub const MAX_LOGS: usize = 500;
 pub fn render_adapter_targets(s: &Shared) -> String {
     if !s.running { return String::new(); }
     s.accounts.iter().filter(|rt| {
-        !rt.account.skip && rt.status.is_online()
+        !rt.account.skip && rt.client_pid != 0 && rt.status != crate::model::Status::Idle
             && rt.last_check.is_some_and(|t| t.elapsed() <= std::time::Duration::from_secs(6))
-    }).map(|rt| format!("{}\t{}", rt.account.package_or_default(), u8::from(rt.detail == "in game")))
+    }).map(|rt| format!("{}\t{}", rt.account.package_or_default(), 1))
         .collect::<Vec<_>>().join("\n")
 }
 
@@ -23,14 +23,17 @@ pub fn render_adapter_targets(s: &Shared) -> String {
 mod render_adapter_tests {
     use super::*;
     #[test]
-    fn only_fresh_in_game_verdicts_allow_reduction() {
+    fn only_fresh_running_processes_allow_reduction_during_startup() {
         let mut s = Shared::default(); s.running = true;
         let mut rt = AccountRuntime::new(Account { package: "astral.test".into(), ..Default::default() });
-        rt.status = crate::model::Status::Online; rt.detail = "in game".into(); rt.last_check = Some(Instant::now());
+        rt.client_pid = 42; rt.status = crate::model::Status::Launching; rt.detail = "in game".into(); rt.last_check = Some(Instant::now());
         s.accounts.push(rt);
         assert_eq!(render_adapter_targets(&s), "astral.test\t1");
         s.accounts[0].detail = "teleporting".into();
-        assert_eq!(render_adapter_targets(&s), "astral.test\t0");
+        assert_eq!(render_adapter_targets(&s), "astral.test\t1");
+        s.accounts[0].client_pid = 0;
+        assert_eq!(render_adapter_targets(&s), "");
+        s.accounts[0].client_pid = 42;
         s.accounts[0].last_check = Some(Instant::now() - std::time::Duration::from_secs(7));
         assert_eq!(render_adapter_targets(&s), "");
         s.accounts[0].last_check = Some(Instant::now()); s.accounts[0].account.skip = true;

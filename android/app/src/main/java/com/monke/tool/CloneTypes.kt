@@ -36,6 +36,7 @@ internal data class CloneJob(
     val regular: Boolean,
     val keepIcon: Boolean,
     val targetSdk: Int?,
+    val headless: Boolean = false,
 )
 
 /** The cloner's own files, from assets/cloner. */
@@ -43,6 +44,9 @@ internal class CloneParts(
     val floatDex: ByteArray,
     val key: PrivateKey,
     val cert: X509Certificate,
+    val headlessDex: ByteArray = byteArrayOf(),
+    val headlessLibrary: ByteArray = byteArrayOf(),
+    val supportedEngines: Set<String> = emptySet(),
 )
 
 /** Makes the icon files of clone [number]: file name to PNG. Empty when this version keeps its icon elsewhere. */

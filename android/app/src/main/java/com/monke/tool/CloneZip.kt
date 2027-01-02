@@ -299,6 +299,7 @@ internal fun writeApk(
                         }
                     }
                 }
+                for ((name, bytes) in replace) if (name !in a.names) changed(name, if (name.endsWith(".so")) STORED else DEFLATED, bytes)
                 if (add != null) {
                     var n = 2
                     while ("classes$n.dex" in a.names) n++

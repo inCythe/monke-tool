@@ -172,7 +172,7 @@ private fun Meter(name: String, pct: Int) {
         )
         Spacer(Modifier.width(6.dp))
         // Room for three digits, so nothing beside it moves.
-        Text("$pct%", Modifier.widthIn(min = 27.dp), color = Fg, fontSize = MICRO, fontWeight = FontWeight.Bold, maxLines = 1)
+        Text(if (pct < 0) "—" else "$pct%", Modifier.widthIn(min = 27.dp), color = Fg, fontSize = MICRO, fontWeight = FontWeight.Bold, maxLines = 1)
     }
 }
 
