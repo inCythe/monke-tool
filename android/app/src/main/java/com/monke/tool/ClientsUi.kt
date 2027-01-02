@@ -542,11 +542,13 @@ private val appNames = HashMap<String, String>()
 internal fun appName(pkg: String): String {
     val apps = LocalContext.current.packageManager
     // Reads the app's own file, so not on the screen's thread, and only once.
-    return produceState(appNames[pkg].orEmpty(), pkg) {
-        if (value.isEmpty()) value = withContext(Dispatchers.IO) {
+    var label by remember(pkg) { mutableStateOf(appNames[pkg].orEmpty()) }
+    LaunchedEffect(pkg) {
+        if (label.isEmpty()) label = withContext(Dispatchers.IO) {
             runCatching { apps.getApplicationInfo(pkg, 0).loadLabel(apps).toString().trim() }.getOrDefault("")
         }.ifEmpty { pkg }.also { appNames[pkg] = it }
-    }.value
+    }
+    return label
 }
 
 // ---- words about a client, each redrawn on its own --------------------------

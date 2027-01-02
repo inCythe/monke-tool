@@ -61,8 +61,9 @@ private class Checked(set: CloneSet) {
 @Composable
 private fun takenBy(checked: Checked): Map<String, Taken>? {
     val pkgs = checked.jobs.values.mapNotNull { it.getOrNull()?.pkg }
-    val found by produceState<Pair<List<String>, Map<String, Taken>>?>(null, pkgs, ClonerWork.running) {
-        value = pkgs to withContext(Dispatchers.IO) { ClonerWork.taken(pkgs) }
+    var found by remember { mutableStateOf<Pair<List<String>, Map<String, Taken>>?>(null) }
+    LaunchedEffect(pkgs, ClonerWork.running) {
+        found = pkgs to withContext(Dispatchers.IO) { ClonerWork.taken(pkgs) }
     }
     return found?.takeIf { it.first == pkgs }?.second
 }
