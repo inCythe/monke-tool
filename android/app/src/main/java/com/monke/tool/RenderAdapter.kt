@@ -7,6 +7,7 @@ import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -18,6 +19,15 @@ internal object RenderAdapter {
         private set
     val reports = mutableStateMapOf<String, HeadlessReport>()
     val reduced = mutableStateMapOf<String, Boolean>()
+    var compatibility by mutableStateOf(true)
+        private set
+    @Volatile private var compatible = true
+    var warmupSeconds by mutableIntStateOf(30)
+        private set
+    var warmupPrepares by mutableIntStateOf(120)
+        private set
+    @Volatile private var warmupDelayMs = 30_000L
+    @Volatile private var prepareMinimum = 120L
     @Volatile private var selected: String? = null
     @Volatile private var foreground = false
     @Volatile private var on = false
@@ -37,6 +47,18 @@ internal object RenderAdapter {
         prefs?.edit()?.putBoolean("native_headless", value)?.apply()
         wake.trySend(Unit)
     }
+    fun compatibility(value: Boolean) {
+        compatibility = value; compatible = value
+        prefs?.edit()?.putBoolean("native_headless_compat", value)?.apply()
+        wake.trySend(Unit)
+    }
+    fun configureWarmup(seconds: Int, prepares: Int) {
+        warmupSeconds = seconds.coerceIn(0, 300)
+        warmupPrepares = prepares.coerceIn(0, 10_000)
+        warmupDelayMs = warmupSeconds * 1000L; prepareMinimum = warmupPrepares.toLong()
+        prefs?.edit()?.putInt("native_headless_warmup_seconds", warmupSeconds)?.putInt("native_headless_warmup_prepares", warmupPrepares)?.apply()
+        wake.trySend(Unit)
+    }
     fun front(value: Boolean) { foreground = value; if (value) restoreSelected(); wake.trySend(Unit) }
     fun opened(pkg: String?) { selected = pkg; restoreSelected(); wake.trySend(Unit) }
 
@@ -46,13 +68,20 @@ internal object RenderAdapter {
         val app = ctx.applicationContext
         prefs = app.getSharedPreferences(MonkeService.PREFS, Context.MODE_PRIVATE)
         enabled = prefs!!.getBoolean("native_headless", true); on = enabled
+        compatibility = prefs!!.getBoolean("native_headless_compat", true); compatible = compatibility
+        configureWarmup(prefs!!.getInt("native_headless_warmup_seconds", 30), prefs!!.getInt("native_headless_warmup_prepares", 120))
         scope.launch {
             val clients = handles
             val samples = HashMap<String, VisualSample>()
             val retry = HashMap<String, Long>()
+            val warmup = HashMap<String, HeadlessWarmup>()
+            var priorCompatibility = compatible
             while (isActive) {
-                val monitored = if (on && Native.load()) runCatching { Native.renderAdapterTargets() }.getOrDefault("")
-                    .lineSequence().mapNotNull { it.split('\t').takeIf { p -> p.size == 2 }?.first() }.toSet() else emptySet()
+                if (priorCompatibility != compatible) { warmup.clear(); priorCompatibility = compatible }
+                val verdicts = if (on && Native.load()) runCatching { Native.renderAdapterTargets() }.getOrDefault("")
+                    .lineSequence().map { it.split('\t') }.filter { it.size >= 2 && it[0].isNotEmpty() }.toList() else emptyList()
+                val monitored = verdicts.map { it[0] }.toSet()
+                val inGame = verdicts.filter { it.getOrNull(2) == "1" }.map { it[0] }.toSet()
                 var live = if (on) Screens.runningClients() else emptyMap()
                 val adapted = if (on) Screens.all.keys.filter { pkg ->
                     app.packageManager.resolveContentProvider("$pkg.monke.render", 0)?.packageName == pkg
@@ -90,17 +119,29 @@ internal object RenderAdapter {
                         Screens.thumbnails(pkg, true)
                         continue
                     }
+                    if (!background || pkg !in inGame) warmup.remove(pkg)
+                    if (compatible && background && pkg !in inGame) {
+                        // Match the known-working prototype: don't install hooks
+                        // during startup just to discover the renderer isn't ready.
+                        runCatching { clients[pkg]?.let { synchronized(it) { it.call("mode", "normal", null) } } }
+                        Screens.thumbnails(pkg, true)
+                        fresh[pkg] = HeadlessReport(HeadlessPhase.Starting, "Waiting for stable game", "Needs a fresh in-game monitor state", now)
+                        reducedNow[pkg] = false
+                        continue
+                    }
                     if (background && now < (retry[pkg] ?: 0)) {
                         fresh[pkg] = HeadlessReport(HeadlessPhase.Unavailable, "Headless reconnecting", at = now)
                         continue
                     }
                     val result = runCatching {
                         val began = SystemClock.elapsedRealtime()
+                        val newHandle = !clients.containsKey(pkg)
                         val client = clients[pkg] ?: app.contentResolver.acquireUnstableContentProviderClient(Uri.parse("content://$pkg.monke.render"))
                             ?.also { clients[pkg] = it } ?: error("Adapter not available")
                         var suppress = background
                         val answer = synchronized(client) {
                             suppress = background && !(foreground && selected == pkg)
+                            if (compatible) suppress = suppress && !newHandle && compatibleHeadlessReady(warmup[pkg], samples[pkg], SystemClock.elapsedRealtime(), warmupDelayMs, prepareMinimum)
                             client.call("mode", if (suppress) "background" else "normal", null)
                         }
                         check(answer?.getBoolean("available") == true)
@@ -113,16 +154,23 @@ internal object RenderAdapter {
                         val suppressed = suppress && status.optBoolean("reduced") && !status.optBoolean("unsupported")
                         reducedNow[pkg] = suppressed
                         Screens.thumbnails(pkg, !suppressed)
-                        val report = if (api == 2) {
+                        var report = if (api == 2) {
                             check(status.optString("kind") == "visual-jobs")
                             val sample = VisualSample(pid, status.getLong("sampleUptimeMs"), status.getLong("prepareCalls"), status.getLong("drawCalls"), status.getLong("skippedPrepare"), status.getLong("skippedDraw"))
                             // Adapter timestamps are relative to its own load time.
                             // Freshness uses RPC duration; counter deltas use that relative clock.
                             check(SystemClock.elapsedRealtime() - began <= 3000)
-                            visualReport(samples.put(pkg, sample), sample, suppress, suppressed, status.optBoolean("attached"), status.optBoolean("unsupported"), status.optInt("errorCode"))
+                            val before = samples.put(pkg, sample)
+                            if (compatible && background && !(foreground && selected == pkg) && status.optBoolean("attached") && warmup[pkg]?.pid != pid) warmup[pkg] = HeadlessWarmup(pid, SystemClock.elapsedRealtime(), sample.prepare - sample.skippedPrepare)
+                            visualReport(before, sample, suppress, suppressed, status.optBoolean("attached"), status.optBoolean("unsupported"), status.optInt("errorCode"))
                         } else {
                             HeadlessReport(if (suppress) HeadlessPhase.Waiting else HeadlessPhase.Normal,
                                 if (suppress) "Legacy drawing reduction" else "Drawing restored", "Visual-job adapter required for confirmed headless")
+                        }
+                        if (compatible && background && !(foreground && selected == pkg) && report.phase == HeadlessPhase.Normal) {
+                            val remaining = warmup[pkg]?.let { ((warmupDelayMs - (SystemClock.elapsedRealtime() - it.since)).coerceAtLeast(0) + 999) / 1000 } ?: warmupDelayMs / 1000
+                            val normal = samples[pkg]?.let { it.prepare - it.skippedPrepare - (warmup[pkg]?.normalStart ?: 0) }?.coerceIn(0, prepareMinimum) ?: 0
+                            report = HeadlessReport(HeadlessPhase.Starting, "Headless warming up", "${remaining}s · $normal/$prepareMinimum normal prepares")
                         }
                         report.copy(at = SystemClock.elapsedRealtime())
                     }
@@ -132,10 +180,12 @@ internal object RenderAdapter {
                         Screens.thumbnails(pkg, true)
                         runCatching { clients.remove(pkg)?.close() }
                         samples.remove(pkg)
+                        warmup.remove(pkg)
                         retry[pkg] = now + 4000
                     }
                 }
                 samples.keys.retainAll(targets.keys); retry.keys.retainAll(targets.keys)
+                warmup.keys.retainAll(targets.keys)
                 withContext(Dispatchers.Main) {
                     reports.keys.retainAll(fresh.keys); reports.putAll(fresh)
                     reduced.keys.retainAll(reducedNow.keys); reduced.putAll(reducedNow)

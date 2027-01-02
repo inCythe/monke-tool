@@ -284,6 +284,36 @@ private fun Head(state: () -> String, onReload: () -> Unit) {
     ) { GhostButton("Reload", Ico.Refresh, onClick = onReload) }
 }
 
+@Composable
+private fun HeadlessSettings() {
+    if (!BuildConfig.RENDER_ADAPTER_PROTOTYPE) return
+    SwitchRow("Native headless", "For adapted clients. Opening the live client restores drawing; card indicators confirm actual visual skips.", RenderAdapter.enabled) { RenderAdapter.enable(it) }
+    if (!RenderAdapter.enabled) return
+    Divider()
+    ChoiceRow("Headless startup", "Compatibility waits for an in-game monitor state and the warm-up below. Immediate uses the render-view initialization guard.",
+        listOf(true to "Compatibility", false to "Immediate"), RenderAdapter.compatibility) { RenderAdapter.compatibility(it) }
+    if (RenderAdapter.compatibility) {
+        var seconds by remember { mutableStateOf(RenderAdapter.warmupSeconds.toString()) }
+        var prepares by remember { mutableStateOf(RenderAdapter.warmupPrepares.toString()) }
+        Divider()
+        NumberRow("Warm-up time", "0–300 seconds. Both warm-up checks must finish before skips are requested.", seconds, "30", "s") { value ->
+            seconds = value
+            value.toIntOrNull()?.let { n ->
+                val valid = n.coerceIn(0, 300); seconds = valid.toString()
+                RenderAdapter.configureWarmup(valid, RenderAdapter.warmupPrepares)
+            }
+        }
+        Divider()
+        NumberRow("Normal prepare calls", "0–10000 normal calls during the warm-up. Skipped and historical calls do not count.", prepares, "120", "calls") { value ->
+            prepares = value
+            value.toIntOrNull()?.let { n ->
+                val valid = n.coerceIn(0, 10_000); prepares = valid.toString()
+                RenderAdapter.configureWarmup(RenderAdapter.warmupSeconds, valid)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SettingsPage(model: AppModel) {
@@ -364,7 +394,7 @@ internal fun SettingsPage(model: AppModel) {
             )
             Group.Performance -> {
                 Rows(
-                    { if (BuildConfig.RENDER_ADAPTER_PROTOTYPE) SwitchRow("Native headless", "For compatible adapted clients. Reduces visual work while hidden; opening the live preview requests normal drawing. Verify farming progress.", RenderAdapter.enabled) { RenderAdapter.enable(it) } },
+                    { HeadlessSettings() },
                     {
                         SwitchRow("RAM trimming", "Ask the kernel to reclaim eligible pages from open Roblox clients. Off by default. ${MemoryTrim.status}", f.ramTrim) { v -> edit { f.ramTrim = v } }
                         if (f.ramTrim) {

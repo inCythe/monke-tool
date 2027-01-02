@@ -14,13 +14,25 @@ instruction bytes, DEX and packaged assets are preserved in the APK.
 
 Monke renews a six-second background lease every two seconds. Opening a client
 requests normal drawing; loss of Monke control expires the lease. A complete first
-pair initializes each render view. There is no 30-second or stable-game gate.
+pair initializes each render view. The native library itself has no timed gate;
+the controller's default Compatibility policy supplies configurable warm-up.
 Skipped pairs are paced at no more than about 15 per second to replace lost GPU
 backpressure. This affects render-thread timing and is not an independent
 simulation scheduler. Restoration occurs at a subsequent complete pair.
 
-Monke 0.15.6 controls running clients on its virtual displays independently of
-whether the rejoin monitor is enabled. The existing system helper supplies live
+Monke 0.15.6 discovers running clients on its virtual displays independently of
+whether the rejoin monitor is enabled. Compatibility mode is the default,
+restoring the user-confirmed working prototype's delayed activation: require a
+fresh in-game monitor verdict, then warm up normally for 30 seconds and at least
+120 normal prepare calls. Settings exposes both thresholds (0–300 seconds,
+0–10000 calls); both must finish. Only normal calls after this warm-up begins
+count, excluding historical skipped work. Opening the live client, leaving the
+in-game state or restarting the process resets the compatibility warm-up.
+Immediate mode retains startup activation using the first-pair guard and can
+operate without monitoring. This is a configurable policy change, not proof
+that early activation caused a reported phone regression.
+
+The existing system helper supplies live
 PID inventory; its native stats broker is a read-only fallback. Monitoring's fresh
 targets are a fallback only when no live inventory is available. Missing adapters
 are labelled, not silently omitted. Existing handles request normal drawing on

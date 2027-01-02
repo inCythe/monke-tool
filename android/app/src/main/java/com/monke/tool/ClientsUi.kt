@@ -206,7 +206,7 @@ internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
         val wide = maxWidth
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
             Head(model)
-            if (ClientResources.cpuBreakdown.isNotEmpty()) Text(ClientResources.cpuBreakdown, Modifier.padding(top = 5.dp), color = Fg3, fontSize = MICRO, lineHeight = 14.sp)
+            CpuBreakdown()
             Spacer(Modifier.height(8.dp))
             Problems(model)
             Found(model)
@@ -249,6 +249,12 @@ internal fun ClientsPage(model: AppModel, open: (String) -> Unit) {
 }
 
 /** How many are in the game, and what to do if there is nobody. */
+@Composable
+private fun CpuBreakdown() {
+    val text = ClientResources.cpuBreakdown
+    if (text.isNotEmpty()) Text(text, Modifier.padding(top = 5.dp), color = Fg3, fontSize = MICRO, lineHeight = 14.sp)
+}
+
 private fun AppModel.headline(): Pair<String, String> {
     if (accounts.isEmpty()) return "No accounts yet" to "Sign in to Roblox in a client and Monke adds it here."
     val total = accounts.count { !it.skipped || !running }

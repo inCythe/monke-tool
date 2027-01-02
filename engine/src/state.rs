@@ -15,7 +15,7 @@ pub fn render_adapter_targets(s: &Shared) -> String {
     s.accounts.iter().filter(|rt| {
         !rt.account.skip && rt.client_pid != 0 && rt.status != crate::model::Status::Idle
             && rt.last_check.is_some_and(|t| t.elapsed() <= std::time::Duration::from_secs(6))
-    }).map(|rt| format!("{}\t{}", rt.account.package_or_default(), 1))
+    }).map(|rt| format!("{}\t1\t{}", rt.account.package_or_default(), u8::from(rt.status.is_online() && rt.detail == "in game")))
         .collect::<Vec<_>>().join("\n")
 }
 
@@ -28,9 +28,12 @@ mod render_adapter_tests {
         let mut rt = AccountRuntime::new(Account { package: "astral.test".into(), ..Default::default() });
         rt.client_pid = 42; rt.status = crate::model::Status::Launching; rt.detail = "in game".into(); rt.last_check = Some(Instant::now());
         s.accounts.push(rt);
-        assert_eq!(render_adapter_targets(&s), "astral.test\t1");
+        assert_eq!(render_adapter_targets(&s), "astral.test\t1\t0");
         s.accounts[0].detail = "teleporting".into();
-        assert_eq!(render_adapter_targets(&s), "astral.test\t1");
+        assert_eq!(render_adapter_targets(&s), "astral.test\t1\t0");
+        s.accounts[0].status = crate::model::Status::Online;
+        s.accounts[0].detail = "in game".into();
+        assert_eq!(render_adapter_targets(&s), "astral.test\t1\t1");
         s.accounts[0].client_pid = 0;
         assert_eq!(render_adapter_targets(&s), "");
         s.accounts[0].client_pid = 42;

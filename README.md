@@ -35,9 +35,11 @@ the clone definitions; it does not uninstall clients or erase their data.
   placeholder; this is best-effort display capture, not private task-layer capture.
 - **Optional native headless** — enable Native headless in the clone's options,
   then turn on **Settings → Performance → Native headless**. Compatible running
-  clients can reduce visual work during startup without a stable-game delay,
-  including when monitoring is off. The first complete prepare/draw pair still
-  initializes each render view. Opening requests normal drawing. A green
+  clients default to Compatibility startup: a fresh in-game monitor verdict,
+  30 seconds of warm-up and 120 normal prepare calls. Both warm-up thresholds are
+  configurable; Immediate mode can start without the in-game delay or monitoring.
+  The first complete prepare/draw pair still initializes each render view.
+  Opening requests normal drawing. A green
   **Headless active** indicator requires fresh increases in both native skip
   counters; missing/unsupported adapters and stale status are labelled. Card
   capture pauses and shows a placeholder during reduction, clearing retained

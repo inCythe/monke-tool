@@ -16,6 +16,11 @@ internal fun cardMinimumHeight(count: Int, side: Boolean, pictures: Boolean, ico
 internal enum class HeadlessPhase { Normal, Starting, Active, Waiting, Missing, Unsupported, Unavailable }
 internal data class VisualSample(val pid: Int, val at: Long, val prepare: Long, val draw: Long, val skippedPrepare: Long, val skippedDraw: Long)
 internal data class HeadlessReport(val phase: HeadlessPhase, val label: String, val detail: String = "", val at: Long = 0)
+internal data class HeadlessWarmup(val pid: Int, val since: Long, val normalStart: Long = 0)
+internal fun compatibleHeadlessReady(warmup: HeadlessWarmup?, sample: VisualSample?, now: Long, delayMs: Long = 30_000, prepareCalls: Long = 120): Boolean =
+    warmup != null && sample != null && warmup.pid == sample.pid && now >= warmup.since &&
+        now - warmup.since >= delayMs.coerceAtLeast(0) &&
+        sample.prepare - sample.skippedPrepare - warmup.normalStart >= prepareCalls.coerceAtLeast(0)
 
 internal fun visualReport(previous: VisualSample?, current: VisualSample, background: Boolean, reduced: Boolean, attached: Boolean, unsupported: Boolean, error: Int): HeadlessReport {
     if (unsupported) return HeadlessReport(HeadlessPhase.Unsupported, "Headless unsupported", "Adapter error $error")
