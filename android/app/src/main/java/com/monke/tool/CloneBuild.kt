@@ -202,7 +202,7 @@ internal fun buildClone(
                 if (job.headless) {
                     var n = 2; while ("classes$n.dex" in z.names) n++
                     // writeApk reserves the first free DEX for floating code.
-                    if (job.floating) n++
+                    if (job.floating) { n++; while ("classes$n.dex" in z.names) n++ }
                     replace["classes$n.dex"] = parts.headlessDex
                     replace["lib/arm64-v8a/libmonke_visual_jobs.so"] = parts.headlessLibrary
                 }
