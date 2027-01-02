@@ -583,7 +583,8 @@ internal fun ClientResourceInfo(pkg: String, shadow: Shadow? = null) {
         return
     }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        ResourceMeter("RAM", usage.ramPct, precise = true)
+        val ramDetail = if (usage.rssMiB >= 1024) String.format(java.util.Locale.ROOT, "%.1f GB", usage.rssMiB / 1024.0) else "${usage.rssMiB} MB"
+        ResourceMeter("RAM", usage.ramPct, precise = true, detail = ramDetail)
         ResourceMeter("CPU", usage.cpuPct, precise = true)
     }
 }
