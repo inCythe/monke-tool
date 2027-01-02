@@ -32,6 +32,12 @@ import javax.crypto.spec.SecretKeySpec
  * clients and launches them again; Stop closes them.
  */
 class MonkeService : Service() {
+    override fun onCreate() {
+        super.onCreate()
+        // A sticky/boot restart can monitor clients without opening the UI.
+        RenderAdapter.start(applicationContext)
+    }
+
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         RenderAdapter.start(applicationContext)
