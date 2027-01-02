@@ -1885,9 +1885,9 @@ pub fn launcher_step(pkg: &str) -> String {
 const FLAGS_FILE: &str = "/data/local/tmp/ClientAppSettings.json";
 const FPS_FLAG: &str = "DFIntTaskSchedulerTargetFps";
 
-/// What Lite mode (0.12.0 to 0.14.1, removed) put into the file. Only taken out again,
-/// or a phone that had it on would keep the lowest graphics.
-const OLD_LITE_FLAGS: [(&str, &str); 12] = [
+/// Optional low-detail graphics flags written when `low_detail_flags` is enabled,
+/// and removed again when disabled (leaving other flags untouched).
+const LOW_DETAIL_FLAGS: [(&str, &str); 12] = [
     ("DFIntDebugFRMQualityLevelOverride", "1"),
     ("DFFlagTextureQualityOverrideEnabled", "True"),
     ("DFIntTextureQualityOverride", "0"),
@@ -1902,9 +1902,9 @@ const OLD_LITE_FLAGS: [(&str, &str); 12] = [
     ("DFIntCSGLevelOfDetailSwitchingDistanceL34", "0"),
 ];
 
-/// The flags file with the FPS cap (0: without) in it.
+/// The flags file with the FPS cap (0: without) and optional low-detail flags.
 /// Flags someone else put there stay. `None`: nothing to change.
-fn flags_with(old: &str, cap: u32) -> Option<String> {
+fn flags_with(old: &str, cap: u32, low_detail: bool) -> Option<String> {
     let mut flags: serde_json::Map<String, Value> = if old.trim().is_empty() {
         Default::default()
     } else {
@@ -1917,19 +1917,24 @@ fn flags_with(old: &str, cap: u32) -> Option<String> {
     } else {
         flags.insert(FPS_FLAG.into(), cap.to_string().into());
     }
-    for (name, value) in OLD_LITE_FLAGS {
-        if flags.get(name).and_then(Value::as_str) == Some(value) {
-            flags.remove(name);
+    if low_detail {
+        for (name, value) in LOW_DETAIL_FLAGS {
+            flags.insert(name.into(), value.into());
+        }
+    } else {
+        for (name, value) in LOW_DETAIL_FLAGS {
+            if flags.get(name).and_then(Value::as_str) == Some(value) {
+                flags.remove(name);
+            }
         }
     }
     (flags != before).then(|| Value::Object(flags).to_string())
 }
 
-/// Puts the FPS cap where Roblox reads it at its next start. The script in the
-/// game ([`heartbeat_lua`]) sets it as well and measures the result.
+/// Puts the FPS cap and optional low-detail flags where Roblox reads them at its next start.
 pub fn write_flags(cfg: &Config, pad_code: &str) -> Result<(), String> {
     let old = run_script(cfg, pad_code, &format!("cat {FLAGS_FILE} 2>/dev/null; true"))?;
-    let Some(new) = flags_with(&old, cfg.client_fps_cap) else { return Ok(()) };
+    let Some(new) = flags_with(&old, cfg.client_fps_cap, cfg.low_detail_flags) else { return Ok(()) };
     let script = if new == "{}" {
         format!("rm -f {FLAGS_FILE}; echo ok")
     } else {
@@ -2400,7 +2405,7 @@ mod tests {
 
     #[test]
     fn fps_flag_leaves_other_flags_alone() {
-        let f = |old: &str, cap| super::flags_with(old, cap);
+        let f = |old: &str, cap| super::flags_with(old, cap, false);
         assert_eq!(f("", 15).unwrap(), r#"{"DFIntTaskSchedulerTargetFps":"15"}"#);
         assert_eq!(f("", 0), None);
         assert_eq!(f(r#"{"DFIntTaskSchedulerTargetFps":"15"}"#, 15), None);
@@ -2410,13 +2415,17 @@ mod tests {
     }
 
     #[test]
-    fn flags_of_the_old_lite_mode_are_taken_out() {
-        let mut map: serde_json::Map<String, super::Value> = super::OLD_LITE_FLAGS.iter().map(|(n, v)| (n.to_string(), (*v).into())).collect();
-        assert_eq!(super::flags_with(&super::Value::Object(map.clone()).to_string(), 0).unwrap(), "{}");
+    fn low_detail_flags_toggle_cleanly() {
+        let written = super::flags_with("", 0, true).unwrap();
+        let parsed: serde_json::Map<String, super::Value> = serde_json::from_str(&written).unwrap();
+        assert_eq!(parsed.len(), super::LOW_DETAIL_FLAGS.len());
+        assert_eq!(super::flags_with(&written, 0, true), None);
+        let mut map = parsed;
+        assert_eq!(super::flags_with(&super::Value::Object(map.clone()).to_string(), 0, false).unwrap(), "{}");
         map.insert("FFlagX".into(), "True".into());
         map.insert("FIntDebugForceMSAASamples".into(), "4".into());
         let left: serde_json::Map<String, super::Value> =
-            serde_json::from_str(&super::flags_with(&super::Value::Object(map).to_string(), 0).unwrap()).unwrap();
+            serde_json::from_str(&super::flags_with(&super::Value::Object(map).to_string(), 0, false).unwrap()).unwrap();
         assert_eq!(left.len(), 2, "{left:?}");
         assert_eq!(left["FIntDebugForceMSAASamples"], "4", "someone's own value stays");
     }

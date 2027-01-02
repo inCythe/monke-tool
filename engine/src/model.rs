@@ -272,6 +272,8 @@ pub struct Config {
     pub ram_trim_level: String,
     pub ram_trim_mb: u32,
     pub ram_trim_smart_pause: bool,
+    /// Optional low-detail FastFlags written to ClientAppSettings.json (off by default).
+    pub low_detail_flags: bool,
     /// Which changed defaults this file already has, see [`Config::parse`].
     /// Missing means none.
     #[serde(default)]
@@ -363,6 +365,7 @@ impl Default for Config {
             ram_trim_level: "gentle".into(),
             ram_trim_mb: 512,
             ram_trim_smart_pause: true,
+            low_detail_flags: false,
             defaults_rev: DEFAULTS_REV,
             launch_in_game_delay_s: 10,
             card_refresh_ms: 1000,

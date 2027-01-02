@@ -67,6 +67,7 @@ private class SettingsForm {
     var ramTrimLevel by mutableStateOf("gentle")
     var ramTrimMb by mutableStateOf("512")
     var smartPause by mutableStateOf(true)
+    var lowDetailFlags by mutableStateOf(false)
     var checkBan by mutableStateOf(false)
     var checkLocked by mutableStateOf(true)
     var clientHeight by mutableStateOf(360)
@@ -119,6 +120,7 @@ private class SettingsForm {
         ramTrimLevel = o.optString("ram_trim_level", "gentle")
         ramTrimMb = o.optInt("ram_trim_mb", 512).toString()
         smartPause = o.optBoolean("ram_trim_smart_pause", true)
+        lowDetailFlags = o.optBoolean("low_detail_flags", false)
         checkBan = o.optBoolean("check_ban", false)
         checkLocked = o.optBoolean("check_locked", true)
         clientHeight = o.optInt("client_height", 360)
@@ -176,6 +178,7 @@ private class SettingsForm {
             .put("ram_trim_level", ramTrimLevel)
             .put("ram_trim_mb", i(ramTrimMb, 512).coerceIn(128, 16384))
             .put("ram_trim_smart_pause", smartPause)
+            .put("low_detail_flags", lowDetailFlags)
             .put("check_ban", checkBan)
             .put("check_locked", checkLocked)
             .put("client_height", clientHeight)
@@ -400,6 +403,7 @@ internal fun SettingsPage(model: AppModel) {
                         }
                     },
                     { NumberRow("Client FPS cap", "For every client, at least 5. 0 is no cap of your own. Needs the executor. Used from the next start of monitoring.", f.fpsCap, "0", "FPS") { v -> edit { f.fpsCap = v } } },
+                    { SwitchRow("Low-detail FastFlags", "Writes lowest graphics flags to ClientAppSettings.json (off by default). Used from the next start of monitoring; newer Roblox builds may ignore some flags.", f.lowDetailFlags) { v -> edit { f.lowDetailFlags = v } } },
                     {
                         ChoiceRow(
                             "Client screen size", "Of each client’s own screen. Smaller is lighter for the phone. Used from the next start of monitoring.",
