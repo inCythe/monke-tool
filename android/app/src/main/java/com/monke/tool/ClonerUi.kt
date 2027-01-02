@@ -243,8 +243,8 @@ private fun sourceState(): Pair<String, Color> {
         work.checkError.isNotEmpty() -> "Can’t be used" to Err
         c == null -> "Checking…" to Fg3
         !isRoblox(c) -> "Not the original Roblox" to Warn
-        !c.sameHwid -> "Clones get another HWID" to Warn
-        else -> "${c.info.versionName}, clones keep its HWID" to Fg3
+        !c.sameSigner -> "Source uses a different signing certificate" to Warn
+        else -> "${c.info.versionName}, matching clone certificate" to Fg3
     }
 }
 
@@ -447,8 +447,8 @@ private fun Original() {
         if (c != null) {
             add(if (isRoblox(c)) "Contains ${c.info.pkg}" to Fg3 else "Contains ${c.info.pkg}, not the original Roblox. Clones of it may not work." to Warn)
             add(
-                if (c.sameHwid) "Clones keep the HWID of this APK." to Ok
-                else "Clones get another HWID, because this APK is not signed with the test key. They still share one HWID with each other." to Warn,
+                if (c.sameSigner) "The source and clones use the same signing certificate. App-specific device identity still needs testing." to Ok
+                else "Clones use a different signing certificate. Android ID and other identity-dependent behavior may change; this does not guarantee any particular HWID." to Warn,
             )
         }
     }

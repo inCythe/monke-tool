@@ -24,8 +24,8 @@ import java.security.spec.PKCS8EncodedKeySpec
 import java.util.concurrent.CancellationException
 
 /**
- * The public AOSP test key. ANDROID_ID depends on this certificate, so every clone signed with it
- * reports the same HWID as the original.
+ * The public AOSP test certificate used by this cloner. Signing identity can
+ * affect ANDROID_ID; an executor's own HWID algorithm is not assumed here.
  */
 private const val CERT_SHA256 = "a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc"
 
@@ -123,7 +123,7 @@ private fun certificates(apk: File, progress: (Float) -> Unit = {}, cancelled: (
         r.signerCertificates.map(::sha256).toSet()
     }
 
-/** Without the test key the clones' HWID differs from the original's; the clones still match each other. */
+/** Reports certificate equality, not a guarantee about an executor's device ID. */
 internal fun sourceHasTestKey(apk: File): Boolean = readable { certificates(apk) == setOf(CERT_SHA256) }
 
 /** Whatever a damaged APK or a full disk sets off becomes a [CloneError]. */

@@ -30,7 +30,7 @@ internal data class CloneSource(val app: Boolean, val path: String, val bytes: L
 }
 
 /** What the chosen APK turned out to be. */
-internal class SourceCheck(val info: ApkInfo, val sameHwid: Boolean)
+internal class SourceCheck(val info: ApkInfo, val sameSigner: Boolean)
 
 /** The installed app that has a clone's package. [client]: a Roblox client, which a clone may replace. */
 internal class Taken(val name: String, val client: Boolean)
