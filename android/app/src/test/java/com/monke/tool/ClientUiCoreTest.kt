@@ -52,12 +52,12 @@ class ClientUiCoreTest {
     }
     @Test fun compatibilityWaitsForBothConfiguredTimeAndNormalCalls() {
         val warm = HeadlessWarmup(42, 1000, 100)
-        val sample = VisualSample(42, 30_000, 320, 320, 100, 100) // 120 new normal prepares
-        assertFalse(compatibleHeadlessReady(warm, sample, 30_999))
-        assertTrue(compatibleHeadlessReady(warm, sample, 31_000))
-        assertFalse(compatibleHeadlessReady(warm, sample.copy(prepare = 319), 31_000))
-        assertFalse(compatibleHeadlessReady(warm, sample.copy(pid = 99), 31_000))
+        val sample = VisualSample(42, 10_000, 320, 320, 100, 100) // 120 new normal prepares
+        assertFalse(compatibleHeadlessReady(warm, sample, 10_999))
+        assertTrue(compatibleHeadlessReady(warm, sample, 11_000))
+        assertFalse(compatibleHeadlessReady(warm, sample.copy(prepare = 319), 11_000))
+        assertFalse(compatibleHeadlessReady(warm, sample.copy(pid = 99), 11_000))
         assertTrue(compatibleHeadlessReady(warm, sample, 6000, delayMs = 5000, prepareCalls = 50))
-        assertFalse(compatibleHeadlessReady(warm, sample.copy(skippedPrepare = 220), 31_000))
+        assertFalse(compatibleHeadlessReady(warm, sample.copy(skippedPrepare = 220), 11_000))
     }
 }

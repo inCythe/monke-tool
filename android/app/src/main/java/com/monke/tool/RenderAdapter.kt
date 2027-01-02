@@ -19,14 +19,14 @@ internal object RenderAdapter {
         private set
     val reports = mutableStateMapOf<String, HeadlessReport>()
     val reduced = mutableStateMapOf<String, Boolean>()
-    var compatibility by mutableStateOf(true)
+    var compatibility by mutableStateOf(false)
         private set
-    @Volatile private var compatible = true
-    var warmupSeconds by mutableIntStateOf(30)
+    @Volatile private var compatible = false
+    var warmupSeconds by mutableIntStateOf(10)
         private set
     var warmupPrepares by mutableIntStateOf(120)
         private set
-    @Volatile private var warmupDelayMs = 30_000L
+    @Volatile private var warmupDelayMs = 10_000L
     @Volatile private var prepareMinimum = 120L
     @Volatile private var selected: String? = null
     @Volatile private var foreground = false
@@ -68,8 +68,8 @@ internal object RenderAdapter {
         val app = ctx.applicationContext
         prefs = app.getSharedPreferences(MonkeService.PREFS, Context.MODE_PRIVATE)
         enabled = prefs!!.getBoolean("native_headless", true); on = enabled
-        compatibility = prefs!!.getBoolean("native_headless_compat", true); compatible = compatibility
-        configureWarmup(prefs!!.getInt("native_headless_warmup_seconds", 30), prefs!!.getInt("native_headless_warmup_prepares", 120))
+        compatibility = prefs!!.getBoolean("native_headless_compat", false); compatible = compatibility
+        configureWarmup(prefs!!.getInt("native_headless_warmup_seconds", 10), prefs!!.getInt("native_headless_warmup_prepares", 120))
         scope.launch {
             val clients = handles
             val samples = HashMap<String, VisualSample>()
