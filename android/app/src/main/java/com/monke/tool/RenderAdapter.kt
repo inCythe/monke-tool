@@ -71,6 +71,7 @@ internal object RenderAdapter {
             val samples = HashMap<String, VisualSample>()
             val retry = HashMap<String, Long>()
             val warmup = HashMap<String, HeadlessWarmup>()
+            val warmed = HashMap<String, Int>()
             var priorCompatibility = compatible
             while (isActive) {
                 if (priorCompatibility != compatible) { warmup.clear(); priorCompatibility = compatible }
@@ -115,10 +116,18 @@ internal object RenderAdapter {
                         Screens.thumbnails(pkg, true)
                         continue
                     }
-                    if (!background || pkg !in inGame) warmup.remove(pkg)
-                    if (compatible && background && pkg !in inGame) {
+                    val warmedPid = warmed[pkg]
+                    val sameWarmedProcess = warmedPid != null && live?.get(pkg)?.contains(warmedPid) == true
+                    if (!background) {
+                        warmup.remove(pkg)
+                    } else if (pkg !in inGame && !sameWarmedProcess) {
+                        warmup.remove(pkg)
+                        warmed.remove(pkg)
+                    }
+                    if (compatible && background && pkg !in inGame && !sameWarmedProcess) {
                         // Match the known-working prototype: don't install hooks
                         // during startup just to discover the renderer isn't ready.
+                        // Keep already-warmed processes headless across teleports.
                         runCatching { clients[pkg]?.let { synchronized(it) { it.call("mode", "normal", null) } } }
                         Screens.thumbnails(pkg, true)
                         fresh[pkg] = HeadlessReport(HeadlessPhase.Starting, "Waiting for stable game", "Needs a fresh in-game monitor state", now)
@@ -137,7 +146,7 @@ internal object RenderAdapter {
                         var suppress = background
                         val answer = synchronized(client) {
                             suppress = background && !(foreground && selected == pkg)
-                            if (compatible) suppress = suppress && !newHandle && compatibleHeadlessReady(warmup[pkg], samples[pkg], SystemClock.elapsedRealtime(), warmupDelayMs)
+                            if (compatible && !sameWarmedProcess) suppress = suppress && !newHandle && compatibleHeadlessReady(warmup[pkg], samples[pkg], SystemClock.elapsedRealtime(), warmupDelayMs)
                             client.call("mode", if (suppress) "background" else "normal", null)
                         }
                         check(answer?.getBoolean("available") == true)
@@ -148,6 +157,7 @@ internal object RenderAdapter {
                         val expected = live?.get(pkg)
                         check(api == 1 || expected.isNullOrEmpty() || pid in expected) { "Client restarted" }
                         val suppressed = suppress && status.optBoolean("reduced") && !status.optBoolean("unsupported")
+                        if (suppressed && pid > 0) warmed[pkg] = pid
                         reducedNow[pkg] = suppressed
                         Screens.thumbnails(pkg, !suppressed)
                         var report = if (api == 2) {
@@ -176,11 +186,12 @@ internal object RenderAdapter {
                         runCatching { clients.remove(pkg)?.close() }
                         samples.remove(pkg)
                         warmup.remove(pkg)
+                        warmed.remove(pkg)
                         retry[pkg] = now + 4000
                     }
                 }
                 samples.keys.retainAll(targets.keys); retry.keys.retainAll(targets.keys)
-                warmup.keys.retainAll(targets.keys)
+                warmup.keys.retainAll(targets.keys); warmed.keys.retainAll(targets.keys)
                 withContext(Dispatchers.Main) {
                     reports.keys.retainAll(fresh.keys); reports.putAll(fresh)
                     reduced.keys.retainAll(reducedNow.keys); reduced.putAll(reducedNow)
