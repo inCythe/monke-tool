@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
-import android.graphics.SurfaceTexture
 import android.hardware.display.DisplayManager
 import android.os.Binder
 import android.os.Handler
@@ -18,7 +17,6 @@ import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.MotionEvent
 import android.view.Surface
-import android.view.TextureView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
